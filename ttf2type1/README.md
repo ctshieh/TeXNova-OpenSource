@@ -178,6 +178,8 @@ CWTEXQ_TOOL=ttf2type1/ttf2type1.py CWTEXQ_NOTES=ttf2type1/cwtexq-fonts.md \
 
 ## 相關
 
+- [`texmf-local/`](texmf-local/)：把 cwTeX Q 五套字型（`cwming` `cwkai` `cwhei` `cwyuan` `cwfs`）建成 texmf 樹，並用 sudo 腳本裝進 MacTeX 的 `texmf-local`。
+
 這支腳本是 TeXNova 字型轉換的參考實作：App 內現有的 cwTeX Q 轉換器（Swift）與 cwTeX Q preset 逐位元組相同，規劃中的 Rust 工具 novatex-fonttool 也將以它為準移植。
 
 ---
@@ -302,5 +304,7 @@ The tool is GPL-2.0-or-later. Converted fonts are derivatives of the original an
 BMP only; no hints, kerning, ligatures or OpenType layout; TFM parameters are CJK defaults (interword space 1/3 em), for CJKutf8, not for a Latin main font. pdfLaTeX/CJKutf8 only: XeLaTeX and LuaLaTeX use TTFs directly.
 
 ### Related
+
+- [`texmf-local/`](texmf-local/): build the five cwTeX Q families (`cwming` `cwkai` `cwhei` `cwyuan` `cwfs`) as a texmf tree and install it into MacTeX's `texmf-local` with a sudo script.
 
 This script is the reference implementation of TeXNova's font conversion: the app's current cwTeX Q converter (Swift) matches the cwTeX Q preset byte for byte, and the planned Rust tool, novatex-fonttool, is to be ported from it.
