@@ -173,7 +173,7 @@ fn collect<'m>(
             // Placed as the pdfTeX-mode writer places it; the page's origin
             // is TeX's (0, 0), y upwards.
             &Mark::Image { h, v, object, width, height } => {
-                if let Some(text) = settings.and_then(|settings| crate::pdf::image_placement(settings, object, width, height, i64::from(h + drift), -i64::from(v))) {
+                if let Some(text) = settings.and_then(|settings| crate::pdf::image_placement(settings, object, width, height, i64::from(h + drift), -i64::from(v), true)) {
                     ops.push(Op::Image { object, text });
                 }
             }

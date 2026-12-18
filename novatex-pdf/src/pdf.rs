@@ -1981,7 +1981,7 @@ fn page_content<'a>(
                 if !resources.images.contains(&object) {
                     resources.images.push(object);
                 }
-                content.out.extend(image_placement(settings, object, width, height, x, y).unwrap_or_default());
+                content.out.extend(image_placement(settings, object, width, height, x, y, false).unwrap_or_default());
             }
             Mark::Form { h, v, object, marks } => {
                 // out_form.
@@ -2246,7 +2246,11 @@ fn image_name(image: &image::Image, index: i32) -> String {
 /// out_image: image `object` at `width` by `height` with its lower left
 /// at (x, y), in sp from the stream's origin; None for an object that is
 /// not an image.
-pub(crate) fn image_placement(settings: &PdfSettings, object: i32, width: i32, height: i32, x: i64, y: i64) -> Option<Vec<u8>> {
+/// A PDF page's Form is placed so that its box's lower-left corner
+/// (x0, y0) lands on the reference point. pdfTeX mode subtracts the
+/// corner in bp; XeTeX mode (`xetex`), as the XDV driver does, takes it
+/// as points, i.e. subtracts x0·72/72.27 bp, each axis by its own scale.
+pub(crate) fn image_placement(settings: &PdfSettings, object: i32, width: i32, height: i32, x: i64, y: i64, xetex: bool) -> Option<Vec<u8>> {
     let Some(PdfObject::Image { image, index, .. }) = settings.object(object) else {
         return None;
     };
@@ -2256,13 +2260,20 @@ pub(crate) fn image_placement(settings: &PdfSettings, object: i32, width: i32, h
         (image.width, image.height)
     };
     let text = match &image.kind {
-        image::ImageKind::Pdf(pdf) => format!(
-            "q\n{} 0 0 {} {} {} cm\n",
-            Real(i64::from(ext_xn_over_d(width, 1_000_000, img_w)), 6),
-            Real(i64::from(ext_xn_over_d(height, 1_000_000, img_h)), 6),
-            print_bp(x - i64::from(ext_xn_over_d(width, pdf.orig_x, img_w))),
-            print_bp(y - i64::from(ext_xn_over_d(height, pdf.orig_y, img_h))),
-        ),
+        image::ImageKind::Pdf(pdf) => {
+            let (orig_x, orig_y) = if xetex {
+                (ext_xn_over_d(pdf.orig_x, 7200, 7227), ext_xn_over_d(pdf.orig_y, 7200, 7227))
+            } else {
+                (pdf.orig_x, pdf.orig_y)
+            };
+            format!(
+                "q\n{} 0 0 {} {} {} cm\n",
+                Real(i64::from(ext_xn_over_d(width, 1_000_000, img_w)), 6),
+                Real(i64::from(ext_xn_over_d(height, 1_000_000, img_h)), 6),
+                print_bp(x - i64::from(ext_xn_over_d(width, orig_x, img_w))),
+                print_bp(y - i64::from(ext_xn_over_d(height, orig_y, img_h))),
+            )
+        }
         _ => format!(
             "q\n{} 0 0 {} {} {} cm\n",
             Real(i64::from(ext_xn_over_d(width, 1_000_000, ONE_HUNDRED_BP as i32)), 4),

@@ -2337,8 +2337,11 @@ fn xetex_images_as_the_xdv_driver_writes_them() {
                 let corners = [(bbox[0], bbox[1]), (bbox[2], bbox[1]), (bbox[0], bbox[3]), (bbox[2], bbox[3])];
                 let px = corners.iter().map(|&(a, b)| m[0] * a + m[2] * b + m[4]).fold(f64::MAX, f64::min);
                 let py = corners.iter().map(|&(a, b)| m[1] * a + m[3] * b + m[5]).fold(f64::MAX, f64::min);
-                x += cm[0] * px;
-                y += cm[3] * py;
+                // The box's own lower left (x0, y0), taken as points:
+                // the origin is the reference point less (x0, y0)·72/72.27,
+                // each axis by its own scale.
+                x += cm[0] * px * 72.0 / 72.27;
+                y += cm[3] * py * 72.0 / 72.27;
             }
             let (want_x, want_y) = (f64::from(mark[0]) / 65781.76, -f64::from(mark[1]) / 65781.76);
             assert!((x - want_x).abs() < 0.002 && (y - want_y).abs() < 0.002, "{name} {shown}: ({x}, {y}) for ({want_x}, {want_y})");
@@ -2731,4 +2734,100 @@ fn a_jpeg_has_one_length() {
         assert!(dict.contains(&format!("/Length {}\n", jpeg.len())) && dict.contains("/Filter /DCTDecode"), "{dict}");
         assert_eq!(data, jpeg);
     }
+}
+
+/// A PDF of empty pages, each given by its own dictionary entries.
+fn pages_pdf(pages: &[&str]) -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    let mut object = |out: &mut Vec<u8>, text: String| {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n{text}\nendobj\n", offsets.len()).as_bytes());
+    };
+    object(&mut out, "<< /Type /Catalog /Pages 2 0 R >>".into());
+    let kids: String = (0..pages.len()).map(|i| format!("{} 0 R ", 4 + i)).collect();
+    object(&mut out, format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", pages.len()));
+    object(&mut out, "<< /Length 0 >>\nstream\n\nendstream".into());
+    for entries in pages {
+        object(&mut out, format!("<< /Type /Page /Parent 2 0 R /Contents 3 0 R /Resources << >> {entries} >>"));
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes());
+    for offset in &offsets {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offsets.len() + 1).as_bytes());
+    out
+}
+
+/// A cropped PDF page's Form: its origin is the reference point less
+/// the box's own lower left (x0, y0), each axis by its own scale; in
+/// XeTeX mode (x0, y0) are taken as points (·72/72.27), in pdfTeX mode
+/// as bp. A rotated page shifts as an unrotated one. Each cropped page
+/// is compared with a page of the same shown size whose box is at (0, 0).
+#[test]
+fn a_cropped_page_is_placed_by_its_box_corner() {
+    let pdf = pages_pdf(&[
+        "/MediaBox [0 0 200 300]",
+        "/MediaBox [0 0 400 500] /CropBox [10 20 210 320]",
+        "/MediaBox [0 0 140 70] /Rotate 90",
+        "/MediaBox [0 0 300 300] /CropBox [10 20 150 90] /Rotate 90",
+    ]);
+    let bp = |n: f64| (n * 65781.76).round() as i32;
+    // (reference page, cropped page, width bp, height bp, sx, sy)
+    let cases = [(1, 2, 100.0, 150.0, 0.5, 0.5), (1, 2, 100.0, 600.0, 0.5, 2.0), (3, 4, 140.0, 70.0, 2.0, 0.5)];
+    for xetex in [false, true] {
+        let mut job = Job::new(4);
+        job.blob(4, &pdf);
+        job.settings(Settings::default());
+        if xetex {
+            let at = job.messages.iter().position(|(kind, _)| *kind == wire::SETTINGS).unwrap();
+            job.messages[at].1[0] = 1;
+        }
+        for page in 1..=4u32 {
+            let mut w = Writer::default();
+            w.u32(page).u8(3).bytes(b"").u32(page).u32(bp(100.0) as u32).u32(bp(100.0) as u32).u32(0);
+            w.bytes(b"./p.pdf").u32(4).u32(page).u8(0).u32(0).u8(crate::pdf::image::BOX_CROP).u32(0);
+            w.u32(0).u32(0).u32(0).u8(0);
+            job.send(wire::OBJECT, w);
+        }
+        let mut marks = Marks::default();
+        for (n, &(plain, cropped, width, height, ..)) in cases.iter().enumerate() {
+            let v = (200 + 200 * n as i32) * PT;
+            marks.image(0, v, plain, bp(width), bp(height));
+            marks.image(0, v, cropped, bp(width), bp(height));
+        }
+        job.page(0, &marks, None);
+        job.render(0, 0, 1);
+        let all = readable(&job.pdf());
+        let lines: Vec<&str> = all.lines().collect();
+        let placed: Vec<Vec<f64>> = lines
+            .windows(2)
+            .filter(|pair| pair[1].ends_with(" Do") && pair[0].ends_with(" cm"))
+            .map(|pair| pair[0].split_whitespace().take(6).map(|n| n.parse().unwrap()).collect())
+            .collect();
+        assert_eq!(placed.len(), 6, "xetex {xetex}: {all}");
+        let k = if xetex { 72.0 / 72.27 } else { 1.0 };
+        for (n, &(.., sx, sy)) in cases.iter().enumerate() {
+            let (plain, cropped) = (&placed[2 * n], &placed[2 * n + 1]);
+            assert!((cropped[0] - sx).abs() < 1e-6 && (cropped[3] - sy).abs() < 1e-6, "xetex {xetex} case {n}: {cropped:?}");
+            let shift = (cropped[4] - plain[4], cropped[5] - plain[5]);
+            let want = (-sx * 10.0 * k, -sy * 20.0 * k);
+            assert!((shift.0 - want.0).abs() < 0.0015 && (shift.1 - want.1).abs() < 0.0015, "xetex {xetex} case {n}: {shift:?} for {want:?}");
+        }
+    }
+}
+
+/// XeTeX mode's image XObjects by /Filter: a PNG and its SMask
+/// /FlateDecode, a JPEG /DCTDecode as it is.
+#[test]
+fn xetex_image_filters() {
+    let pdf = one_image(true, &fixture14("a.png"), "./a.png");
+    let (dict, _) = stream_object(&pdf, 1);
+    let smask: usize = dict.split("/SMask ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(dict.contains("/Filter /FlateDecode") && stream_object(&pdf, smask).0.contains("/Filter /FlateDecode"), "{dict}");
+    let jpeg = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ntpf15/a.jpg")).unwrap();
+    let (dict, data) = stream_object(&one_image(true, &jpeg, "./a.jpg"), 1);
+    assert!(dict.contains("/Filter /DCTDecode") && !dict.contains("FlateDecode"), "{dict}");
+    assert_eq!(data, jpeg);
 }

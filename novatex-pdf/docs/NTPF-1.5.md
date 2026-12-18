@@ -40,6 +40,15 @@ It writes them as XeTeX's XDV driver does, in these ways:
 - **Images.** No `/PTEX.*` keys, whatever suppress is. The page that
   shows an image has no page `/Group`. Positions are those of tag 5. The
   page's origin is TeX's (0, 0), as the driver places it.
+- A PDF page's Form is placed at `cm [sx 0 0 sy (h − sx·x0·k) (v − sy·y0·k)]`,
+  where (h, v) is tag 5's reference point and (x0, y0) is the lower-left
+  corner of the selected box itself (also for a page with `/Rotate`).
+  sx and sy are tag 5's width and height over the box's size as shown,
+  each applied on its own. The engine sends the reference point; the
+  backend subtracts the corner. In pdfTeX mode k = 1. In XeTeX mode
+  k = 72/72.27, because the XDV driver takes the corner as points.
+- Image XObjects in XeTeX mode: PNG samples and their `/SMask` are
+  `/FlateDecode`; a JPEG is copied as it is, `/DCTDecode`.
 - **Annotations.** A link (tag 7 kind 1) is `/Type /Annot /Subtype
   /Link`, its attr, `/Rect`, then `/A` and the action. A user action's
   text is the `/A` dictionary. An annotation of kind 0 is
