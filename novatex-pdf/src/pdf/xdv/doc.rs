@@ -266,7 +266,7 @@ impl Interp {
 
     /// One page: bop, the operations, eop.
     pub fn page(&mut self, ops: &[Op<'_>], tfm: &[TfmFace], native: &[NativeFace]) {
-        // CR-024 part 2 §3.2: the page starts at D; its specials, in
+        // As xdvipdfmx: the page starts at D; its specials, in
         // order, change it (and D: a papersize, or anything on page 1).
         let first = self.first_paper.is_none();
         let mut default = (self.paper.width, self.paper.height);

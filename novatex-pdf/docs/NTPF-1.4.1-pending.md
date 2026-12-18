@@ -1,8 +1,8 @@
 # NTPF 1.4.1 erratum: held items
 
-Not yet part of the protocol text. NTPF 1.4 stays frozen at e995503
-(NTPF-1.4.md sha256 566c663c…). These items go to review together once
-the 1.4 encoder is delivered.
+Not yet part of the protocol text. NTPF 1.4 stays as published
+(NTPF-1.4.md sha256 566c663c…). These items are to be folded into the
+protocol text together.
 
 ## 1. §3.11: `last` 0 (applies to every minor from 1.1)
 
@@ -14,7 +14,7 @@ Add after "SETTINGS' `last` turns the numbering on for the job; …":
 > fields, as resources 0, contents 0 and no node, and the backend ignores
 > them.
 
-Backend: commit 522b1fa; test
+Backend test
 `last_zero_numbers_nothing` (a XeTeX-mode job with cmr10 at minor 1 and 3).
 
 ## 2. §3.12 (new subsection): a Type 1 font's /ToUnicode in 1.4
@@ -47,7 +47,7 @@ Add, as §3.12.6:
 > (TeX Live 2026): cmr10, cmmi10, cmsy10 and cmex10 byte for byte;
 > ptmr8r, ecrm1000 and five constructed encodings by what they map.
 
-Backend: commit b8cd7d1; test `tounicode_as_pdftex`.
+Backend test: `tounicode_as_pdftex`.
 
 ## 3. §3.12 (with item 2): a builtin encoding has no /Encoding in 1.4
 
@@ -58,8 +58,8 @@ Backend: commit b8cd7d1; test `tounicode_as_pdftex`.
 > /Differences. Below 1.4 and in XeTeX mode such a font keeps the
 > /Encoding it had.
 
-Backend: commit a147e14; checked by
-`font_attr_keys_as_pdftex` (CR-041's key lists have no /Encoding).
+Checked by the backend test
+`font_attr_keys_as_pdftex` (pdfTeX's key lists, measured, have no /Encoding).
 
 ## 4. §3.12 (with item 2): FONT_ATTR on a line of its own in 1.4
 
@@ -70,5 +70,5 @@ Backend: commit a147e14; checked by
 > newline. The rest of the dictionary keeps its layout. Below 1.4 and in
 > XeTeX mode the text follows the last key after one space, as before.
 
-Backend: commit 5857937; test `font_attr_keys_as_pdftex`
-against CR-041's expected key lists (gen3 cleanroom/specs/CR-041).
+Backend test: `font_attr_keys_as_pdftex`, against key lists measured
+from pdfTeX (TeX Live 2026).

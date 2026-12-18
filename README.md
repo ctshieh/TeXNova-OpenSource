@@ -28,7 +28,14 @@ each backend version is also tagged `novatex-pdf-<version>-<commit>`.
 
 | TeXNova | Release | novatex-pdf | Source commit | Source tag |
 |---|---|---|---|---|
-| TeXNova Beta 0.1.3 (Gen-3 website edition) | `texnova-0.1.3` | 0.1.0 | TeXNova-macOS `a2c6854ed6c4ad2e095438b10d976c0d46596a55` | `novatex-pdf-0.1.0-a2c6854` |
+| TeXNova Beta 0.1.3 (website edition) | `texnova-0.1.3` | 0.1.0 | TeXNova-macOS `a2c6854ed6c4ad2e095438b10d976c0d46596a55` | `novatex-pdf-0.1.0-a2c6854` |
+
+### Updating novatex-pdf/
+
+`sh tools/export-novatex-pdf.sh PRIVATE_REPO COMMIT` replaces `novatex-pdf/`
+with the crate at that commit and runs `tools/check-public.sh`, which fails
+while the tree still names internal process references; reword them
+(comments and docs only), run `sh tools/check-public.sh` again, then commit.
 
 ## Building
 

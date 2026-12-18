@@ -183,19 +183,21 @@ mod tests {
         super::doc::write_document(&interp, &agl, 0..interp.pages.len(), None).unwrap()
     }
 
-    /// CR-024 part 2 §7: every page's paper, for its fixtures run through
-    /// `xetex -ini -no-pdf`, is the snapshot's (0.01 bp). NOVATEX_CR024: the
-    /// spec's tests directory; skipped without it or without xetex.
+    /// Every page's paper, for the paper-size fixtures run through
+    /// `xetex -ini -no-pdf`, is the snapshot's (0.01 bp). NOVATEX_PAPER_TESTS:
+    /// the fixtures' directory; skipped without it or without xetex.
     #[test]
     fn paper_as_xetex() {
-        let dir = std::env::var("NOVATEX_CR024")
-            .unwrap_or_else(|_| "/Volumes/SamsungPro990_4_APP/app_develp/TeXNova-Gen3/cleanroom/specs/CR-024/tests".to_owned());
+        let Ok(dir) = std::env::var("NOVATEX_PAPER_TESTS") else {
+            eprintln!("paper_as_xetex: NOVATEX_PAPER_TESTS not set, skipped");
+            return;
+        };
         let dir = Path::new(&dir);
         if !dir.join("fixtures").is_dir() {
             eprintln!("paper_as_xetex: {} not found, skipped", dir.display());
             return;
         }
-        let work = std::env::temp_dir().join(format!("novatex-cr024-{}", std::process::id()));
+        let work = std::env::temp_dir().join(format!("novatex-paper-{}", std::process::id()));
         std::fs::create_dir_all(&work).unwrap();
         for job in ["sizes", "first-size", "papersize", "pagesize", "first-pagesize", "mag", "offsets"] {
             if !dir.join("fixtures").join(format!("{job}.tex")).is_file() {

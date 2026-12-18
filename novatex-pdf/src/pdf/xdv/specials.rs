@@ -152,7 +152,7 @@ fn length(p: &[u8], at: &mut usize, mag: f64) -> Option<f64> {
     Some(value * unit)
 }
 
-/// What one special does to the paper (CR-024 part 2 §3.2–§3.6): the
+/// What one special does to the paper, as in xdvipdfmx: the
 /// page's `size`, the job's `default` (a `papersize` sets both; on the
 /// job's first page the two are one), and the offsets. `mag` is m, \mag /
 /// 1000: `pdf:pagesize` lengths (paper and origin, §3.9) are magnified

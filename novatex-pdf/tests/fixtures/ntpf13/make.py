@@ -3,7 +3,7 @@
 <job>.expected: the numbers the job writes to the terminal, then every
 object in object-number order, a stream's data left out unless it is a
 content stream (BT … ET) or a form's. Dates are pinned. A job with a
-`.content` file (expand-ship: CR-036's snapshot) is left out. NTPF-1.3.md
+`.content` file (expand-ship: a pdfTeX snapshot) is left out. NTPF-1.3.md
 cites these files. Usage: make.py [TEXLIVE_BIN]"""
 import os, re, subprocess, sys, tempfile, shutil, glob
 here = os.path.dirname(os.path.abspath(__file__))

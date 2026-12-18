@@ -401,7 +401,7 @@ between two expanded lines):
 
     /F1 9.9626 Tf 1.02 0 0 1 72 763.082 Tm [(A)109(V)109(A)109(V)-98(W)]TJ 1 0 0 1 72 751.127 Tm [(A)111(V)111(A)111(V)]TJ 1.02 0 0 1 72 739.172 Tm [(A)109(V)109(A)109(V)-98(W)]TJ
 
-Fixture `expand-ship` in `tests/fixtures/ntpf13/` (CR-036: an
+Fixture `expand-ship` in `tests/fixtures/ntpf13/` (an
 interword glue and a kern in an expanded line, with pdfTeX's content
 stream `expand-ship.content`):
 
@@ -707,8 +707,8 @@ refer to. The group is an object of its own even when the file gives it
 as a direct dictionary, and takes the number at its place in the list,
 whatever the copies of other images: the backend does not look it up
 among them. Images of one file may still give the same number at the
-group's place (pdfTeX's third and fourth image of one file in CR-031's
-ship-samefile both give 31); the group is then written once, by the
+group's place (pdfTeX's third and fourth image of one file in a measured
+ship-samefile job both give 31); the group is then written once, by the
 first image written, where pdfTeX writes it again for each, an allowed
 difference. Images of one file (the same file name and the same bytes)
 share every other copy: a number the list gives again for an object
@@ -757,7 +757,7 @@ the \pdfinfo text, as it is
 A job of 1.3 or earlier, a job that does not number, XeTeX mode and
 RENDER's mode 1 keep the dictionary of 1.3: the text, then the dates, on
 one line, and no /Producer, /Creator, /Trapped or banner. The cases are
-measured in CR-032's `info.dicts`, which `tests/fixtures/ntpf14/` holds
+measured from pdfTeX in `info.dicts`, which `tests/fixtures/ntpf14/` holds
 (`@PRODUCER@` and `@BANNER@` stand for the two fields).
 
 #### 3.14.6 Fixtures and limits

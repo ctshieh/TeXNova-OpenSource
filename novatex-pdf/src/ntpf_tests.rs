@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Whole NTPF jobs over TeX Live's fonts: the 1.1 jobs whose PDF must not
-//! change (their MD5s were taken from the 1.1 backend, 997a930), and the
+//! change (their MD5s were taken from the NTPF 1.1 backend), and the
 //! 1.3 additions. The tests need TeX Live (kpsewhich) and are ignored
 //! without it; run them with `cargo test -- --include-ignored`.
 //! With NTPF_CORPUS set to a directory, each job is also written there as
@@ -389,7 +389,7 @@ pub(crate) fn form_job(minor: u16, font_trailing: impl Fn(u32) -> Vec<u32>) -> J
     job
 }
 
-/// The 1.1 jobs and the MD5 of the PDF the 1.1 backend (997a930) gives.
+/// The 1.1 jobs and the MD5 of the PDF the NTPF 1.1 backend gives.
 pub(crate) fn corpus() -> Vec<(&'static str, Job, &'static str)> {
     let mut jobs = Vec::new();
     let mut job = fonts_job(1, false, |_| Vec::new());
@@ -772,7 +772,7 @@ fn gentounicode_needs_the_glyph_names_of_a_font_without_a_program() {
     assert!(!pdf.contains("/ToUnicode"));
 }
 
-// NTPF 1.3: included pages' fonts and the document's (CR-038).
+// NTPF 1.3: included pages' fonts and the document's.
 
 fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ntpf12").join(name)).unwrap()
@@ -829,7 +829,7 @@ fn font_file_objects(job: &mut Job, file: &str, descriptor: u32, name: u32) {
     job.send(wire::FONT_FILE_OBJECTS, w);
 }
 
-/// doc-same-page: `\x A` and one.pdf on one page (CR-038, measured with
+/// doc-same-page: `\x A` and one.pdf on one page (measured with
 /// pdfTeX of TeX Live 2026): 1 image, 2 probe, 3 resources, 4 page,
 /// 5 contents, 6 cmr10's dictionary, 7 pages, 8..=14 the image's
 /// objects, 15 probe.
@@ -890,7 +890,7 @@ fn included_fonts_take_the_numbers_the_job_gives() {
 }
 
 /// share: twofonts.pdf on page 1, one.pdf and direct.pdf on page 2,
-/// direct.pdf on page 3 (CR-038): one descriptor per font file.
+/// direct.pdf on page 3: one descriptor per font file.
 fn share() -> Job {
     let mut job = Job::new(3);
     job.blob(1, &need("cmr10.pfb")).blob(2, &need("cmbx10.pfb"));
@@ -942,7 +942,7 @@ fn included_fonts_of_one_file_share_a_descriptor() {
     }
 }
 
-/// doc-before: `\x A` on page 1, one.pdf on page 2 (CR-038): the
+/// doc-before: `\x A` on page 1, one.pdf on page 2: the
 /// document's font takes the descriptor the later image numbers.
 #[test]
 #[ignore = "needs TeX Live"]
@@ -1218,7 +1218,7 @@ fn printed_sp(text: &str) -> i32 {
     sign * (whole.parse::<i32>().unwrap() * 65536 + ((a + 1) / 2) as i32)
 }
 
-/// CR-036's expand-ship (fixture ntpf13/expand-ship.tex, its \showbox
+/// expand-ship (fixture ntpf13/expand-ship.tex, its \showbox
 /// and pdfTeX's content stream): an interword glue and a kern under an
 /// expanded font's text matrix.
 #[test]
@@ -1471,7 +1471,7 @@ fn copies_follow_the_list_and_groups_resolve() {
     groups_resolve(&pdf);
 }
 
-/// CR-032's info.dicts (pdfTeX of TeX Live 2026, `\pdfcompresslevel=0`),
+/// info.dicts (pdfTeX of TeX Live 2026, `\pdfcompresslevel=0`),
 /// with `@PRODUCER@` and `@BANNER@` for the producer and the banner.
 #[test]
 fn the_information_dictionary_as_pdftex() {
@@ -1638,7 +1638,7 @@ fn tounicode_as_pdftex() {
 
 /// A dictionary's keys in order (`text` from just after `<<`), and
 /// whether reading it stopped at an error (an unterminated string, a key
-/// that is not a name), as CR-041's .keys mark with `!`.
+/// that is not a name), as the expected .keys files mark with `!`.
 fn dict_keys(text: &str) -> (Vec<String>, bool) {
     const DELIMITERS: &[u8] = b" \t\r\n/[]()<>";
     fn space(bytes: &[u8], at: &mut usize) {
@@ -1764,14 +1764,17 @@ fn dict_keys(text: &str) -> (Vec<String>, bool) {
     }
 }
 
-/// CR-041 (gen3 cleanroom/specs/CR-041, R3-signed): the font dictionary's
-/// keys in pdfTeX's order, \pdffontattr's text after the backend's own
-/// keys on a line of its own (NTPF 1.4.1 item 3). The expected files are
-/// read from the gen3 checkout; without it the test says so and passes.
+/// The font dictionary's keys in pdfTeX's order, \pdffontattr's text after
+/// the backend's own keys on a line of its own (NTPF 1.4.1 item 3). The
+/// expected files (key lists measured from pdfTeX) are read from the
+/// directory NOVATEX_FONT_ATTR_EXPECTED names; without it the test says so
+/// and passes.
 #[test]
 fn font_attr_keys_as_pdftex() {
-    let dir = std::env::var("NOVATEX_CR041")
-        .unwrap_or_else(|_| "/Volumes/SamsungPro990_4_APP/app_develp/TeXNova-Gen3/cleanroom/specs/CR-041/tests/expected".to_owned());
+    let Ok(dir) = std::env::var("NOVATEX_FONT_ATTR_EXPECTED") else {
+        eprintln!("font_attr_keys_as_pdftex: NOVATEX_FONT_ATTR_EXPECTED not set, skipped");
+        return;
+    };
     if !std::path::Path::new(&dir).is_dir() {
         eprintln!("font_attr_keys_as_pdftex: {dir} not found, skipped");
         return;
@@ -1780,7 +1783,7 @@ fn font_attr_keys_as_pdftex() {
         let attrs = std::fs::read_to_string(format!("{dir}/{case}.attrs")).unwrap();
         let keys = std::fs::read_to_string(format!("{dir}/{case}.keys")).unwrap();
         // A line without a third field: no \pdffontattr; with one, even
-        // empty, the text (CR-041 v1.0.1 §5).
+        // empty, the text.
         let fonts: Vec<(String, Option<String>)> = attrs
             .lines()
             .map(|line| {
@@ -1865,7 +1868,7 @@ fn range_cost() {
     }
 }
 
-/// R3's O-2 (CR-042): NATIVE's file name, an absolute path that may hold
+/// NATIVE's file name, an absolute path that may hold
 /// the user's home, never reaches the PDF: not in /FontName, /BaseFont,
 /// the font file, a comment or metadata, compressed or not.
 #[test]

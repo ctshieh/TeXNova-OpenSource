@@ -395,7 +395,7 @@ between two expanded lines):
 
     /F1 9.9626 Tf 1.02 0 0 1 72 763.082 Tm [(A)109(V)109(A)109(V)-98(W)]TJ 1 0 0 1 72 751.127 Tm [(A)111(V)111(A)111(V)]TJ 1.02 0 0 1 72 739.172 Tm [(A)109(V)109(A)109(V)-98(W)]TJ
 
-Fixture `expand-ship` in `tests/fixtures/ntpf13/` (CR-036: an
+Fixture `expand-ship` in `tests/fixtures/ntpf13/` (an
 interword glue and a kern in an expanded line, with pdfTeX's content
 stream `expand-ship.content`):
 

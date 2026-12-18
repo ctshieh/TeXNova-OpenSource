@@ -1543,7 +1543,7 @@ fn font_objects<'a>(
         "<< /Type /Font /Subtype /Type1 /BaseFont /{} /FontDescriptor {descriptor} 0 R /FirstChar {first} /LastChar {last} /Widths [{widths}]{encoding}{mapping_entry}{} >>",
         base_font,
         // \pdffontattr after the backend's own keys; in 1.4 pdfTeX mode on
-        // a line of its own, as pdfTeX writes it (CR-041 §5).
+        // a line of its own, as pdfTeX writes it.
         attr.map_or_else(String::new, |text| format!("{}{}", if ptex_cmap { '\n' } else { ' ' }, String::from_utf8_lossy(text))),
     );
     match file {

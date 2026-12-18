@@ -50,14 +50,14 @@ Names without `.enc` are not yet measured (open).
 
 ## 3. PAGE: the paper and \mag in XeTeX mode (1.5)
 
-In a job in XeTeX mode, the engine decides each page's paper by Gen-3's
-CR-024 part 2 §3: `\pdfpagewidth` / `\pdfpageheight`, `papersize`,
+In a job in XeTeX mode, the engine decides each page's paper as XeTeX
+and xdvipdfmx do: `\pdfpagewidth` / `\pdfpageheight`, `papersize`,
 `pdf:pagesize`, `\mag`, and A4 by default. It sends the paper with the job's
 \mag. A 1.5 PAGE in XeTeX mode adds, after the numbering fields:
 
 | Field | Type | Meaning |
 |---|---|---|
-| paper | `opt<(width sp, height sp, mag i32)>` | the page's paper after CR-024 §3.2, \mag included, and \mag as fixed at the job's first page; absent: the backend decides as below |
+| paper | `opt<(width sp, height sp, mag i32)>` | the page's paper as xdvipdfmx decides it, \mag included, and \mag as fixed at the job's first page; absent: the backend decides as below |
 
 - **Numbering fields required.** A 1.5 PAGE always carries §3.11's
   numbering fields, so that the paper follows them. In a job that numbers
@@ -66,30 +66,29 @@ CR-024 part 2 §3: `\pdfpagewidth` / `\pdfpageheight`, `papersize`,
 - **Not in pdfTeX mode.** There the paper is the PAGE's own page width
   and height. A pdfTeX-mode PAGE has no paper field, and the backend
   ignores one sent.
-- **Width and height.** The core keeps them in bp (CR-024 §4.1). The engine
+- **Width and height.** The engine keeps them in bp and
   sends round(bp × 72.27 / 72 × 65536). One sp is 1.5 × 10⁻⁵ bp, well under
   the MediaBox's 0.01 bp.
 - **With the paper:**
   - The page's MediaBox is [0 0 *w* *h*], with *w* and *h* in bp (sp × 72
     / 72.27 / 65536), written to 0.01 bp.
   - The page's specials are not read for its size.
-  - Positions are magnified by *m* = mag / 1000, as CR-024 §3.6 says:
+  - Positions are magnified by *m* = mag / 1000, as xdvipdfmx does:
     the DVI coordinates, not the 72 bp origin.
   - `pdf:pagesize`'s `xoffset` and `yoffset` still move the origin, as
-    before. CR-024 §3.5 does not name them; not measured.
+    before; not measured.
   - The document's paper (/Pages' MediaBox) is page 0's. A page whose
     paper differs from it gets its own /MediaBox.
 - **Without it** (before 1.5, or absent), the backend decides the paper
-  itself from the page's specials, by CR-024 §3.2–§3.5, starting from A4.
+  itself from the page's specials, as xdvipdfmx does, starting from A4.
   - It has no \mag, so it takes m = 1. A 1.4 XeTeX-mode job with
     `\mag` ≠ 1000 is placed and sized wrong. This is why 1.5 sends mag.
-  - The backend's XDV path reads \mag from the XDV and follows CR-024
-    §3 in full (backend b0f025b; test `paper_as_xetex`, CR-024's 6
-    fixtures, 65 pages).
-- **Same result.** For CR-024's fixtures (65 pages, and the 16 pages of
-  its LaTeX documents), the MediaBox from the XDV path matches xetex's
+  - The backend's XDV path reads \mag from the XDV and follows xdvipdfmx
+    in full (test `paper_as_xetex`: 6 fixtures, 65 pages).
+- **Same result.** For those fixtures (65 pages, and the 16 pages of
+  their LaTeX documents), the MediaBox from the XDV path matches xetex's
   output to 0.01 bp, and so does the first glyph's origin. A 1.5 job whose
-  engine follows CR-024 §3 sends the same paper, so its MediaBox is the
+  engine follows the same rules sends the same paper, so its MediaBox is the
   same.
 
 ## 4. The 1.4.1 errata
@@ -106,7 +105,7 @@ Add after "SETTINGS' `last` turns the numbering on for the job; …":
 > fields, as resources 0, contents 0 and no node, and the backend ignores
 > them.
 
-Backend: commit 522b1fa; test
+Backend test
 `last_zero_numbers_nothing` (a XeTeX-mode job with cmr10 at minor 1 and 3).
 
 ### 4.2 §3.12 (new subsection): a Type 1 font's /ToUnicode in 1.4
@@ -139,7 +138,7 @@ Add, as §3.12.6:
 > (TeX Live 2026): cmr10, cmmi10, cmsy10 and cmex10 byte for byte;
 > ptmr8r, ecrm1000 and five constructed encodings by what they map.
 
-Backend: commit b8cd7d1; test `tounicode_as_pdftex`.
+Backend test: `tounicode_as_pdftex`.
 
 ### 4.3 §3.12 (with item 2): a builtin encoding has no /Encoding in 1.4
 
@@ -150,8 +149,8 @@ Backend: commit b8cd7d1; test `tounicode_as_pdftex`.
 > /Differences. Below 1.4 and in XeTeX mode such a font keeps the
 > /Encoding it had.
 
-Backend: commit a147e14; checked by
-`font_attr_keys_as_pdftex` (CR-041's key lists have no /Encoding).
+Checked by the backend test
+`font_attr_keys_as_pdftex` (pdfTeX's key lists, measured, have no /Encoding).
 
 ### 4.4 §3.12 (with item 2): FONT_ATTR on a line of its own in 1.4
 
@@ -162,8 +161,8 @@ Backend: commit a147e14; checked by
 > newline. The rest of the dictionary keeps its layout. Below 1.4 and in
 > XeTeX mode the text follows the last key after one space, as before.
 
-Backend: commit 5857937; test `font_attr_keys_as_pdftex`
-against CR-041's expected key lists (gen3 cleanroom/specs/CR-041).
+Backend test: `font_attr_keys_as_pdftex`, against key lists measured
+from pdfTeX (TeX Live 2026).
 
 ## 5. Changes
 
