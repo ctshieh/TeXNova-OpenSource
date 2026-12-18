@@ -2831,3 +2831,48 @@ fn xetex_image_filters() {
     assert!(dict.contains("/Filter /DCTDecode") && !dict.contains("FlateDecode"), "{dict}");
     assert_eq!(data, jpeg);
 }
+
+/// A restore without its save (a stray x:grestore). XeTeX mode drops it,
+/// as the XDV driver does, so the page's q and Q stay balanced; pdfTeX
+/// mode writes its Q as pdfTeX does (pdfTeX only warns "missing
+/// \pdfsave"). Neither panics.
+#[test]
+#[ignore = "needs TeX Live"]
+fn a_restore_without_a_save() {
+    let stray = |marks: &mut Marks| {
+        whatsit(marks, 100 * PT, 200 * PT, |w| {
+            w.u8(5);
+        });
+        marks.rule(100 * PT, 200 * PT, 50 * PT, 20 * PT);
+        whatsit(marks, 100 * PT, 200 * PT, |w| {
+            w.u8(4);
+        });
+        whatsit(marks, 100 * PT, 200 * PT, |w| {
+            w.u8(5);
+        });
+    };
+    let depths = |content: &str| {
+        let (mut depth, mut lowest) = (0i32, 0i32);
+        for token in content.split_whitespace() {
+            match token {
+                "q" => depth += 1,
+                "Q" => depth -= 1,
+                _ => {}
+            }
+            lowest = lowest.min(depth);
+        }
+        (depth, lowest)
+    };
+    let all = readable(&xetex_job(Settings::default(), |_| {}, stray).pdf());
+    let content_1 = all.split("\n%inflated\n").find(|part| part.contains(" re")).expect("the page's content").to_owned();
+    assert_eq!(depths(&content_1), (0, 0), "{content_1}");
+    let mut engine_0 = Job::new(5);
+    engine_0.settings(Settings::default());
+    let mut marks = Marks::default();
+    stray(&mut marks);
+    engine_0.page(0, &marks, None);
+    engine_0.render(0, 0, 1);
+    let pdf_0 = String::from_utf8_lossy(&engine_0.pdf()).into_owned();
+    let content_0 = pdf_0.split("stream\n").nth(1).unwrap().split("\nendstream").next().unwrap().to_owned();
+    assert_eq!(depths(&content_0), (-1, -1), "{content_0}");
+}
