@@ -96,13 +96,15 @@ pub(crate) struct Settings<'a> {
     pub(crate) outlines: (Option<i32>, i32),
     /// \pdfinfo's text, \pdfinfoomitdate > 0.
     pub(crate) info: (&'a [u8], bool),
+    /// \pdfcatalog's text.
+    pub(crate) catalog: &'a [u8],
     /// \pdfglyphtounicode's pairs, as `glyphtounicode.tex` gives them.
     pub(crate) glyph_unicode: &'a [(Vec<u8>, Vec<u8>)],
 }
 
 impl Default for Settings<'_> {
     fn default() -> Self {
-        Self { gen_to_unicode: false, glyph_lists: &[], numbering: None, outlines: (None, 0), info: (b"", false), glyph_unicode: &[] }
+        Self { gen_to_unicode: false, glyph_lists: &[], numbering: None, outlines: (None, 0), info: (b"", false), catalog: b"", glyph_unicode: &[] }
     }
 }
 
@@ -133,7 +135,7 @@ impl Job {
         w.u8(0).u32(0).u32(0).u32(0).u32(0).u8(0).u8(u8::from(settings.gen_to_unicode)).u8(u8::from(settings.info.1));
         w.bytes(b"D:20261217120000Z").bytes(b"D:20261217120000Z").bytes(b" XeTeX output 2026.12.17:1200");
         w.u8(0).u8(0).u32(0).u32(0);
-        w.bytes(b"").bytes(b"").bytes(settings.info.0).bytes(b"").bytes(b"");
+        w.bytes(b"").bytes(settings.catalog).bytes(settings.info.0).bytes(b"").bytes(b"");
         match settings.outlines.0 {
             Some(action) => w.u8(1).u32(action as u32),
             None => w.u8(0),
@@ -1949,17 +1951,25 @@ fn xetex_job(settings: Settings<'_>, objects: impl FnOnce(&mut Job), extra: impl
 /// The PDF's text with each Flate stream's data inflated after it, so
 /// the objects of object streams can be searched.
 fn readable(pdf: &[u8]) -> String {
+    let find = |from: usize, needle: &[u8]| pdf[from..].windows(needle.len()).position(|w| w == needle).map(|at| from + at);
     let mut text = String::from_utf8_lossy(pdf).into_owned();
     let mut from = 0;
-    while let Some(start) = pdf[from..].windows(7).position(|w| w == b"stream\n").map(|at| from + at + 7) {
-        let end = start + pdf[start..].windows(9).position(|w| w == b"endstream").unwrap();
+    while let Some(start) = find(from, b">>\nstream\n").map(|at| at + 10) {
+        let end = find(start, b"endstream").unwrap();
         if let Ok(data) = crate::pdf::inflate::inflate_zlib(&pdf[start..end], true) {
             text.push_str("\n%inflated\n");
             text.push_str(&String::from_utf8_lossy(&data));
         }
-        from = end + 9;
+        from = end;
     }
     text
+}
+
+/// With NTPF_PDF_DIR set, `pdf` is also written there as `<name>.pdf`.
+fn dump(name: &str, pdf: &[u8]) {
+    if let Some(dir) = std::env::var_os("NTPF_PDF_DIR") {
+        std::fs::write(std::path::Path::new(&dir).join(format!("{name}.pdf")), pdf).unwrap();
+    }
 }
 
 /// A XeTeX job without any of the records is written as before.
@@ -1971,4 +1981,176 @@ fn an_engine_1_job_without_records_keeps_its_bytes() {
     })
     .pdf();
     assert_eq!(md5_hex(&pdf), "ede75ef8811e28db8cb8b330d273281a");
+}
+
+/// Each object of the PDF's object streams, by number.
+fn compressed_objects(pdf: &[u8]) -> std::collections::HashMap<usize, String> {
+    let find = |from: usize, needle: &[u8]| pdf[from..].windows(needle.len()).position(|w| w == needle).map(|at| from + at);
+    let mut objects = std::collections::HashMap::new();
+    let mut from = 0;
+    while let Some(at) = find(from, b"/Type/ObjStm") {
+        let dict_start = pdf[..at].windows(2).rposition(|w| w == b"<<").unwrap();
+        let body = find(at, b">>\nstream\n").unwrap();
+        let dict = String::from_utf8_lossy(&pdf[dict_start..body]).into_owned();
+        let number = |key: &str| -> usize {
+            let rest = &dict[dict.find(key).unwrap() + key.len()..];
+            rest.trim_start().split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+        };
+        let (count, first) = (number("/N"), number("/First"));
+        let start = body + 10;
+        let end = find(start, b"endstream").unwrap();
+        let data = crate::pdf::inflate::inflate_zlib(&pdf[start..end], true).unwrap();
+        let head: Vec<usize> = String::from_utf8_lossy(&data[..first]).split_whitespace().map(|field| field.parse().unwrap()).collect();
+        for index in 0..count {
+            let offset = first + head[2 * index + 1];
+            let next = if index + 1 < count { first + head[2 * index + 3] } else { data.len() };
+            objects.insert(head[2 * index], String::from_utf8_lossy(&data[offset..next]).trim().to_owned());
+        }
+        from = end;
+    }
+    objects
+}
+
+/// The numbers of a `/Rect [..]` or a destination's `/XYZ x y`.
+fn numbers_after(text: &str, key: &str, count: usize) -> Vec<f64> {
+    let rest = &text[text.find(key).unwrap_or_else(|| panic!("{key} missing in {text}")) + key.len()..];
+    rest.split(|c: char| c.is_whitespace() || c == '[' || c == ']').filter(|field| !field.is_empty()).take(count).map(|field| field.parse().unwrap()).collect()
+}
+
+/// Links (tag 7), a named destination (tag 8), OBJECT 7 page references,
+/// outlines, \pdfinfo's /Title and the catalog's entries, in XeTeX mode:
+/// as the pdfTeX-mode writer writes them, at the page's xdvipdfmx geometry.
+#[test]
+#[ignore = "needs TeX Live"]
+fn engine_1_writes_links_destinations_outlines_and_info() {
+    let settings = Settings {
+        outlines: (Some(3), 13),
+        info: (b"/Title (XeTeX records)", false),
+        catalog: b"/PageMode /UseOutlines",
+        ..Settings::default()
+    };
+    let job = xetex_job(
+        settings,
+        |job| {
+            // As outlines_use_the_structured_actions_and_titles: 1..=3
+            // actions, 4..=6 titles, 7 the destination "sec", 8 page 1,
+            // 9..=12 annotations, 13..=15 the outline entries.
+            direct(job, 1, |w| {
+                w.u8(1).u8(1).u8(0).u8(1).bytes(b"sec").u8(0);
+            });
+            direct(job, 2, |w| {
+                w.u8(1).u8(2).u8(0).u32(1).bytes(b"/Fit").u8(0);
+            });
+            direct(job, 3, |w| {
+                w.u8(1).u8(2).u8(0).u32(1).bytes(b"/Fit").u8(0);
+            });
+            for (number, title) in [(4, &b"A"[..]), (5, b"C"), (6, b"B")] {
+                direct(job, number, |w| {
+                    w.u8(0).bytes(title);
+                });
+            }
+            let mut w = Writer::default();
+            w.u32(7).u8(8).u8(1).bytes(b"sec");
+            job.send(wire::OBJECT, w);
+            job.page_object(8, 1);
+            for number in 9..=12 {
+                let mut w = Writer::default();
+                w.u32(number).u8(2);
+                job.send(wire::OBJECT, w);
+            }
+            for (number, fields) in [(13, [1, 4, 1, 0, 15, 14, 14, 0]), (14, [2, 5, 0, 0, 0, 0, 0, 13]), (15, [2, 6, 0, 13, 0, 0, 0, 0])] {
+                let mut w = Writer::default();
+                w.u32(number).u8(6).u32(fields[0] as u32).u32(fields[1] as u32).u32(fields[2] as u32).bytes(b"");
+                for field in &fields[3..] {
+                    w.u32(*field as u32);
+                }
+                job.send(wire::OBJECT, w);
+            }
+        },
+        |marks| {
+            // A link to "sec" over (10pt, 40pt)..(50pt, 47pt), a URI link,
+            // and the destination "sec" at (10pt, 60pt).
+            marks.count += 1;
+            marks.out.u8(7).u8(1).u32(9).u32((10 * PT) as u32).u32((40 * PT) as u32).u32((50 * PT) as u32).u32((47 * PT) as u32);
+            marks.out.u8(1).bytes(b"/Border [0 0 0]").u8(1).u8(0).u8(1).bytes(b"sec").u8(0);
+            marks.count += 1;
+            marks.out.u8(7).u8(1).u32(10).u32(0).u32((70 * PT) as u32).u32((40 * PT) as u32).u32((77 * PT) as u32);
+            marks.out.u8(1).bytes(b"").u8(0).bytes(b"/A << /S /URI /URI (https://example.org) >>");
+            marks.count += 1;
+            marks.out.u8(8).u8(1).bytes(b"sec").u8(0).u8(0).u32((10 * PT) as u32).u32((60 * PT) as u32);
+            for _ in 0..4 {
+                marks.out.u32(0);
+            }
+        },
+    );
+    let pdf = job.pdf();
+    dump("engine1-links", &pdf);
+    let text = String::from_utf8_lossy(&pdf).into_owned();
+    let objects = compressed_objects(&pdf);
+    let flat = |number: usize| object_text(&text, number).split_whitespace().collect::<Vec<_>>().join(" ");
+    // The page is the job's object 8, with both annotations.
+    let page = objects.get(&8).unwrap_or_else(|| panic!("object 8 is not the page: {objects:?}"));
+    assert!(page.contains("/Type/Page"), "{page}");
+    assert!(page.contains("/Annots[9 0 R 10 0 R]"), "{page}");
+    assert_eq!(text.matches("/Type /Annot\n").count(), 2);
+    assert!(flat(9).contains("/Subtype /Link /Border [0 0 0]") && flat(9).contains("/A << /S /GoTo /D (sec) >>"), "{}", flat(9));
+    assert!(flat(10).contains("/URI (https://example.org)"), "{}", flat(10));
+    // xdvipdfmx's A4 with TeX's origin 72bp from the top left.
+    let x = |h: i32| 72.0 + f64::from(h) / 65781.76;
+    let y = |v: i32| 841.89 - 72.0 - f64::from(v) / 65781.76;
+    let rect: Vec<f64> = numbers_after(&flat(9), "/Rect", 4);
+    for (got, want) in rect.iter().zip([x(10 * PT), y(47 * PT), x(50 * PT), y(40 * PT)]) {
+        assert!((got - want).abs() < 0.002, "/Rect {rect:?}");
+    }
+    // The destination, its name in the name tree.
+    assert!(flat(7).starts_with("7 0 obj << /D [8 0 R /XYZ"), "{}", flat(7));
+    let xyz = numbers_after(&flat(7), "/XYZ", 2);
+    assert!((xyz[0] - x(10 * PT)).abs() < 0.002 && (xyz[1] - y(60 * PT)).abs() < 0.002, "/XYZ {xyz:?}");
+    assert!(text.contains("/Names [(sec) 7 0 R]"), "the name tree");
+    // The outlines and actions.
+    assert!(flat(1).ends_with("<< /S /GoTo /D (sec) >>"), "{}", flat(1));
+    assert!(flat(3).ends_with("<< /S /GoTo /D [8 0 R /Fit] >>"), "{}", flat(3));
+    assert!(flat(13).contains("/Title 4 0 R /A 1 0 R") && flat(13).contains("/First 14 0 R"), "{}", flat(13));
+    assert!(text.contains("/Type /Outlines"));
+    // The catalog and the information dictionary.
+    let catalog = objects.values().find(|object| object.contains("/Type/Catalog")).expect("a catalog");
+    for entry in ["/Outlines ", "/Names ", "/PageMode /UseOutlines", "/OpenAction 3 0 R"] {
+        assert!(catalog.contains(entry), "{entry} in {catalog}");
+    }
+    let info = objects.values().find(|object| object.contains("/Producer")).expect("an information dictionary");
+    assert!(info.contains("/Title (XeTeX records)") && info.contains("/CreationDate"), "{info}");
+    // The glyphs are xdvipdfmx's still.
+    assert!(readable(&pdf).contains("/Type/Font"), "the native font");
+}
+
+/// OBJECT 3 and an image mark (tag 5) in XeTeX mode: the image XObject,
+/// in the page's resources, placed by a Do at TeX's position.
+#[test]
+#[ignore = "needs TeX Live"]
+fn engine_1_writes_images() {
+    let job = xetex_job(
+        Settings::default(),
+        |job| {
+            job.blob(4, &fixture14("a.png"));
+            image14(job, 1, 4, "./a.png", &[], 0, 0);
+        },
+        |marks| {
+            marks.image(10 * PT, 50 * PT, 1, 6_578_176, 3_289_088);
+        },
+    );
+    let pdf = job.pdf();
+    dump("engine1-image", &pdf);
+    let text = String::from_utf8_lossy(&pdf).into_owned();
+    assert!(object_text(&text, 1).contains("/Subtype /Image"), "{}", object_text(&text, 1));
+    let objects = compressed_objects(&pdf);
+    let page = objects.values().find(|object| object.contains("/Type/Page") && !object.contains("/Type/Pages")).expect("a page");
+    let resources: usize = page.split("/Resources ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(objects[&resources].contains("/XObject<</Im1 1 0 R>>"), "{}", objects[&resources]);
+    let all = readable(&pdf);
+    let placed = all.find("/Im1 Do\nQ").expect("a Do of the image");
+    let cm = &all[all[..placed].rfind("q\n").unwrap()..placed];
+    // 100bp by 50bp, its lower left at (10pt, -50pt) from TeX's origin.
+    assert_eq!(cm, "q\n100 0 0 50 9.963 -49.813 cm\n");
+    // Text after the image is still shown.
+    assert!(all[placed..].contains("BT") || all[..placed].contains("BT"), "the glyphs");
 }

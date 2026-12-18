@@ -198,6 +198,9 @@ impl Recording {
     }
 }
 
+/// The first bytes of xdvipdfmx's PDF.
+pub(crate) const HEADER: &[u8] = b"%PDF-1.7\n%\xe4\xf0\xed\xf8\n";
+
 pub(crate) struct Writer {
     pub out: Vec<u8>,
     /// Per object number: (type, field 2, field 3).
@@ -211,9 +214,16 @@ const OBJSTM_MAX_OBJS: usize = 200;
 
 impl Writer {
     pub fn new() -> Self {
-        let mut out = b"%PDF-1.7\n".to_vec();
-        out.extend(b"%\xe4\xf0\xed\xf8\n");
-        Self { out, xref: vec![(0, 0, 0xffff)], objstm: None, line: 0, compress: true }
+        Self { out: HEADER.to_vec(), xref: vec![(0, 0, 0xffff)], objstm: None, line: 0, compress: true }
+    }
+
+    /// A document that starts with `data`, which begins with HEADER and
+    /// holds objects 1..=offsets.len() at their offsets; a number without
+    /// one is free unless written later.
+    pub fn with_prefix(data: Vec<u8>, offsets: &[Option<usize>]) -> Self {
+        let mut xref = vec![(0, 0, 0xffff)];
+        xref.extend(offsets.iter().map(|offset| offset.map_or((0, 0, 0), |offset| (1, offset as u32, 0))));
+        Self { out: data, xref, objstm: None, line: 0, compress: true }
     }
 
     /// pdf_label_obj: the next object number.
@@ -227,6 +237,12 @@ impl Writer {
         let mut text = Vec::new();
         let mut line = 0;
         write_obj(&mut text, &mut line, object);
+        self.object_bytes(label, &text);
+    }
+
+    /// A non-stream object's text, kept in the current object stream.
+    pub fn object_bytes(&mut self, label: u32, object: &[u8]) {
+        let mut text = object.to_vec();
         text.push(b'\n');
         if self.objstm.is_none() {
             let number = self.alloc();

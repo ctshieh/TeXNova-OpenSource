@@ -53,6 +53,9 @@ pub(crate) enum Op<'a> {
     Glyphs { h: i32, v: i32, font: usize, glyphs: Vec<(i32, i32, u16)> },
     Rule { h: i32, v: i32, width: i32, height: i32 },
     Special { h: i32, v: i32, text: &'a [u8] },
+    /// NTPF's image mark (no XDV form): `text` places the job's image
+    /// `object` with the page's origin at TeX's (0, 0).
+    Image { object: i32, text: Vec<u8> },
 }
 
 #[derive(Clone, Debug)]
@@ -83,6 +86,37 @@ pub(crate) struct PageOut {
     pub media_box: [f64; 4],
     /// Resources the page's specials added (pdf:put @resources).
     pub resources: Dict,
+    /// TeX's origin from the top left, in bp.
+    pub origin: (f64, f64),
+    /// The job's images the page shows, in the order first shown.
+    pub images: Vec<i32>,
+}
+
+/// What a XeTeX-mode NTPF job writes before its fonts and pages, as the
+/// pdfTeX-mode writer writes it: the job's objects, the pages' annotations,
+/// destinations and images, the outlines and the name tree.
+pub(crate) struct Prelude {
+    /// HEADER, then those objects.
+    pub data: Vec<u8>,
+    /// Each object's offset in `data` by number from 1; none for a number
+    /// written later (a page) or free.
+    pub offsets: Vec<Option<usize>>,
+    /// The pages of the range: each one's number, /Annots and images
+    /// (resource name, object).
+    pub pages: Vec<PreludePage>,
+    /// The catalog's entries after /Pages.
+    pub catalog: Vec<u8>,
+    /// \pdfinfo's text, and \pdfinfoomitdate.
+    pub info: Vec<u8>,
+    pub info_omit_date: bool,
+    /// \pdfpagesattr's text.
+    pub pages_attr: Vec<u8>,
+}
+
+pub(crate) struct PreludePage {
+    pub object: u32,
+    pub annots: Vec<u32>,
+    pub images: Vec<(String, u32)>,
 }
 
 /// The paper: width and height in bp.
@@ -287,6 +321,7 @@ impl Interp {
         let colors = self.specials.color_ops();
         self.dev.bop(&m, &colors);
         let mut resources = Dict::new();
+        let mut images = Vec::new();
         for op in ops {
             match op {
                 &Op::Char { h, v, font, code } => {
@@ -323,6 +358,14 @@ impl Interp {
                     }
                 }
                 Op::Special { h, v, text } => self.specials.exec(&mut self.dev, *h, *v, text, &mut resources),
+                Op::Image { object, text } => {
+                    self.dev.graphics_mode();
+                    self.dev.raw(b"\n");
+                    self.dev.raw(text);
+                    if !images.contains(object) {
+                        images.push(*object);
+                    }
+                }
             }
         }
         self.dev.eop();
@@ -339,6 +382,8 @@ impl Interp {
             fonts,
             media_box: [0.0, 0.0, size.0, size.1],
             resources,
+            origin: offsets,
+            images,
         });
     }
 }
@@ -710,8 +755,12 @@ pub(crate) fn write_document(
     agl: &super::agl::GlyphList,
     range: std::ops::Range<usize>,
     clock: Option<&crate::clock::JobClock>,
+    prelude: Option<&Prelude>,
 ) -> Result<Vec<u8>, (String, &'static str)> {
-    let mut pdf = Writer::new();
+    let mut pdf = match prelude {
+        Some(prelude) => Writer::with_prefix(prelude.data.clone(), &prelude.offsets),
+        None => Writer::new(),
+    };
     let catalog = pdf.alloc();
     let info = pdf.alloc();
     let pages_ref = pdf.alloc();
@@ -752,7 +801,8 @@ pub(crate) fn write_document(
     let mut kids = Vec::new();
     let paper = interp.first_paper.unwrap_or(interp.paper);
     let media = [0.0, 0.0, paper.width, paper.height];
-    for page in &interp.pages[range] {
+    for (index, page) in interp.pages[range].iter().enumerate() {
+        let written = prelude.and_then(|prelude| prelude.pages.get(index));
         let content = pdf.alloc();
         pdf.stream(content, Dict::new(), &page.content, true);
         let mut font_dict = Dict::new();
@@ -768,6 +818,16 @@ pub(crate) fn write_document(
         if !font_dict.0.is_empty() {
             resources.set("Font", Obj::Dict(font_dict));
         }
+        if let Some(written) = written.filter(|written| !written.images.is_empty()) {
+            let mut xobjects = match resources.get("XObject") {
+                Some(Obj::Dict(dict)) => dict.clone(),
+                _ => Dict::new(),
+            };
+            for (name, object) in &written.images {
+                xobjects.set(name, Obj::Ref(*object));
+            }
+            resources.set("XObject", Obj::Dict(xobjects));
+        }
         resources.set(
             "ProcSet",
             Obj::Array(["PDF", "Text", "ImageC", "ImageB", "ImageI"].iter().map(|name| Obj::name(name)).collect()),
@@ -782,7 +842,10 @@ pub(crate) fn write_document(
         }
         dict.set("Resources", Obj::Ref(resources_ref));
         dict.set("Contents", Obj::Array(vec![Obj::Ref(content)]));
-        let page_ref = pdf.alloc();
+        if let Some(written) = written.filter(|written| !written.annots.is_empty()) {
+            dict.set("Annots", Obj::Array(written.annots.iter().map(|&annot| Obj::Ref(annot)).collect()));
+        }
+        let page_ref = written.map_or_else(|| pdf.alloc(), |written| written.object);
         pdf.object(page_ref, &Obj::Dict(dict));
         kids.push(Obj::Ref(page_ref));
     }
@@ -791,23 +854,47 @@ pub(crate) fn write_document(
     pages.set("Count", Obj::Num(kids.len() as f64));
     pages.set("Kids", Obj::Array(kids));
     pages.set("MediaBox", media_box(&media));
-    pdf.object(pages_ref, &Obj::Dict(pages));
+    write_with(&mut pdf, pages_ref, &Obj::Dict(pages), prelude.map_or(&[], |prelude| &prelude.pages_attr));
     let mut root = Dict::new();
     root.set("Type", Obj::name("Catalog"));
     root.set("Pages", Obj::Ref(pages_ref));
-    pdf.object(catalog, &Obj::Dict(root));
+    write_with(&mut pdf, catalog, &Obj::Dict(root), prelude.map_or(&[], |prelude| &prelude.catalog));
     let mut info_dict = Dict::new();
+    // \pdfinfo's entries replace xdvipdfmx's defaults it names (pdfTeX's
+    // test: the key with its slash anywhere in the text).
+    let given = |key: &[u8]| prelude.is_some_and(|prelude| prelude.info.windows(key.len()).any(|window| window == key));
     // xdvipdfmx's docinfo: /Creator from the XDV preamble's comment
     // (\year..\time, §617), and its own start as /CreationDate.
-    if let Some(clock) = clock {
+    if let Some(clock) = clock.filter(|_| !given(b"/Creator")) {
         info_dict.set("Creator", Obj::Str(clock.dvi_comment("XeTeX").into_bytes()));
     }
-    info_dict.set("Producer", Obj::Str(b"NovaTeX".to_vec()));
-    if let Some(clock) = clock {
+    if !given(b"/Producer") {
+        info_dict.set("Producer", Obj::Str(b"NovaTeX".to_vec()));
+    }
+    let omit_date = prelude.is_some_and(|prelude| prelude.info_omit_date);
+    if let Some(clock) = clock.filter(|_| !given(b"/CreationDate") && !omit_date) {
         info_dict.set("CreationDate", Obj::Str(clock.xdvipdfmx_date().into_bytes()));
     }
-    pdf.object(info, &Obj::Dict(info_dict));
+    write_with(&mut pdf, info, &Obj::Dict(info_dict), prelude.map_or(&[], |prelude| &prelude.info));
     Ok(pdf.finish(catalog, Some(info), [0; 16]))
+}
+
+/// A dictionary with `extra`, raw entries, before its closing `>>`.
+fn write_with(pdf: &mut Writer, label: u32, dict: &Obj, extra: &[u8]) {
+    if extra.iter().all(u8::is_ascii_whitespace) {
+        pdf.object(label, dict);
+        return;
+    }
+    let mut text = Vec::new();
+    let mut line = 0;
+    super::obj::write_obj(&mut text, &mut line, dict);
+    text.truncate(text.len() - 2);
+    if !extra.first().is_some_and(u8::is_ascii_whitespace) {
+        text.push(b' ');
+    }
+    text.extend_from_slice(extra);
+    text.extend_from_slice(b" >>");
+    pdf.object_bytes(label, &text);
 }
 
 fn media_box(rect: &[f64; 4]) -> Obj {

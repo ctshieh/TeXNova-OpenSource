@@ -385,7 +385,7 @@ fn write_range<'a>(
             expanded = crate::vf::expand_pages(pages, virtual_fonts).map_err(PdfError::VirtualFont)?;
             expanded.as_slice()
         };
-        return xdv::gen2::write(pages, range, fonts, Some(&document.settings.clock));
+        return xdv::gen2::write(pages, range, fonts, document);
     }
     fn has_native(marks: &[Mark<'_>]) -> bool {
         marks.iter().any(|mark| match mark {
@@ -1054,6 +1054,90 @@ impl Records {
             .map_or_else(String::new, |action| format!(" /OpenAction {action} 0 R"));
         Ok(format!("{outlines}{names}{}{open_action}", spaced(&settings.catalog)))
     }
+}
+
+/// XeTeX mode: the job's objects, the annotations, destinations and
+/// images of pages `range`, the outlines and the name tree, written as
+/// the pdfTeX-mode writer writes them, for xdvipdfmx's writer to go on
+/// from; None for a job without any (its PDF is xdvipdfmx's alone).
+pub(crate) fn xetex_records(
+    pages: &[Page<'_>],
+    interp: &xdv::doc::Interp,
+    range: std::ops::Range<usize>,
+    document: &Document,
+) -> Result<Option<xdv::doc::Prelude>, PdfError> {
+    let settings = &document.settings;
+    let marked = pages[range.clone()]
+        .iter()
+        .any(|page| page.marks().iter().any(|mark| matches!(mark, Mark::Annotation(_) | Mark::Destination(_) | Mark::Image { .. })));
+    if settings.objects.is_empty()
+        && !marked
+        && settings.info.is_empty()
+        && settings.catalog.is_empty()
+        && settings.names.is_empty()
+        && settings.open_action.is_none()
+        && settings.first_outline == 0
+        && document.pages_attr.is_empty()
+        && !document.info_omit_date
+    {
+        return Ok(None);
+    }
+    let mut pdf = Pdf::with_header(xdv::obj::HEADER);
+    for _ in &settings.objects {
+        pdf.reserve();
+    }
+    let mut records = Records::write_objects(&mut pdf, settings)?;
+    let mut imports = image::Imports::default();
+    let mut stacks = ColorStacks::new(settings);
+    let mut written_pages = Vec::new();
+    let mut first_page = None;
+    // xdvipdfmx's sizes are in bp; sp_per_bp is dvi2pts' inverse.
+    let sp = |bp: f64| (bp * 65536.0 * 72.27 / 72.0).round() as i32;
+    for index in range.clone() {
+        let out = &interp.pages[index];
+        let paper = Paper {
+            width: sp(out.media_box[2]),
+            height: sp(out.media_box[3]),
+            horizontal_origin: sp(out.origin.0),
+            vertical_origin: sp(out.origin.1),
+        };
+        let number = records.page_object(&mut pdf, index as i32 + 1);
+        first_page.get_or_insert(number);
+        let resources = Resources { images: out.images.clone(), ..Resources::default() };
+        XObjects { written: &mut records.written, imports: &mut imports }
+            .write(&mut pdf, &resources, settings, document, &[], &HashMap::new(), &[], &[], &mut stacks)?;
+        let images = out
+            .images
+            .iter()
+            .filter_map(|&object| match settings.object(object) {
+                Some(PdfObject::Image { index, .. }) => Some((format!("Im{index}"), object as u32)),
+                _ => None,
+            })
+            .collect();
+        let annots = records.write_page(&mut pdf, pages[index].marks(), paper, number)?;
+        written_pages.push(xdv::doc::PreludePage {
+            object: number as u32,
+            annots: annots.into_iter().map(|annot| annot as u32).collect(),
+            images,
+        });
+    }
+    let numbered = document.numbering.is_some();
+    records.finish(&mut pdf, settings, numbered, range, first_page.expect("at least one page"))?;
+    let spare = std::mem::take(&mut pdf.spare);
+    pdf.preset.extend(spare);
+    imports.flush(&mut pdf)?;
+    pdf.preset.clear();
+    imports.fonts.finish(&mut pdf)?;
+    let catalog = records.catalog_entries(&mut pdf, settings)?;
+    Ok(Some(xdv::doc::Prelude {
+        data: pdf.data,
+        offsets: pdf.offsets,
+        pages: written_pages,
+        catalog: catalog.into_bytes(),
+        info: settings.info.clone(),
+        info_omit_date: document.info_omit_date,
+        pages_attr: document.pages_attr.clone(),
+    }))
 }
 
 /// pdfTeX's page tree over the leaves the job numbered: parents of six
@@ -1869,38 +1953,16 @@ fn page_content<'a>(
             }
             &Mark::Image { h, v, object, width, height } => {
                 // out_image.
-                let Some(PdfObject::Image { image, index, .. }) = settings.object(object) else {
+                if !matches!(settings.object(object), Some(PdfObject::Image { .. })) {
                     continue;
-                };
+                }
                 content.end_text();
                 let (x, y) = pdf_coordinates(paper, h, v);
                 let (x, y) = (x - content.origin.0, y - content.origin.1);
                 if !resources.images.contains(&object) {
                     resources.images.push(object);
                 }
-                let (img_w, img_h) = if image.rotate == 90 || image.rotate == 270 {
-                    (image.height, image.width)
-                } else {
-                    (image.width, image.height)
-                };
-                let text = match &image.kind {
-                    image::ImageKind::Pdf(pdf) => format!(
-                        "q\n{} 0 0 {} {} {} cm\n",
-                        Real(i64::from(ext_xn_over_d(width, 1_000_000, img_w)), 6),
-                        Real(i64::from(ext_xn_over_d(height, 1_000_000, img_h)), 6),
-                        print_bp(x - i64::from(ext_xn_over_d(width, pdf.orig_x, img_w))),
-                        print_bp(y - i64::from(ext_xn_over_d(height, pdf.orig_y, img_h))),
-                    ),
-                    _ => format!(
-                        "q\n{} 0 0 {} {} {} cm\n",
-                        Real(i64::from(ext_xn_over_d(width, 1_000_000, ONE_HUNDRED_BP as i32)), 4),
-                        Real(i64::from(ext_xn_over_d(height, 1_000_000, ONE_HUNDRED_BP as i32)), 4),
-                        print_bp(x),
-                        print_bp(y),
-                    ),
-                };
-                content.out.extend_from_slice(text.as_bytes());
-                content.out.extend_from_slice(format!("/Im{index} Do\nQ\n").as_bytes());
+                content.out.extend(image_placement(settings, object, width, height, x, y).unwrap_or_default());
             }
             Mark::Form { h, v, object, marks } => {
                 // out_form.
@@ -2150,6 +2212,39 @@ impl Text {
 
 /// A page's paper as write_document gives it: its own \pdfpagewidth and
 /// origins in PDF mode, else the shipped box's.
+/// out_image: image `object` at `width` by `height` with its lower left
+/// at (x, y), in sp from the stream's origin; None for an object that is
+/// not an image.
+pub(crate) fn image_placement(settings: &PdfSettings, object: i32, width: i32, height: i32, x: i64, y: i64) -> Option<Vec<u8>> {
+    let Some(PdfObject::Image { image, index, .. }) = settings.object(object) else {
+        return None;
+    };
+    let (img_w, img_h) = if image.rotate == 90 || image.rotate == 270 {
+        (image.height, image.width)
+    } else {
+        (image.width, image.height)
+    };
+    let text = match &image.kind {
+        image::ImageKind::Pdf(pdf) => format!(
+            "q\n{} 0 0 {} {} {} cm\n",
+            Real(i64::from(ext_xn_over_d(width, 1_000_000, img_w)), 6),
+            Real(i64::from(ext_xn_over_d(height, 1_000_000, img_h)), 6),
+            print_bp(x - i64::from(ext_xn_over_d(width, pdf.orig_x, img_w))),
+            print_bp(y - i64::from(ext_xn_over_d(height, pdf.orig_y, img_h))),
+        ),
+        _ => format!(
+            "q\n{} 0 0 {} {} {} cm\n",
+            Real(i64::from(ext_xn_over_d(width, 1_000_000, ONE_HUNDRED_BP as i32)), 4),
+            Real(i64::from(ext_xn_over_d(height, 1_000_000, ONE_HUNDRED_BP as i32)), 4),
+            print_bp(x),
+            print_bp(y),
+        ),
+    };
+    let mut out = text.into_bytes();
+    out.extend_from_slice(format!("/Im{index} Do\nQ\n").as_bytes());
+    Some(out)
+}
+
 pub(crate) fn page_paper(page: &Page<'_>) -> Result<Paper, PdfError> {
     let paper = match &page.pdf {
         Some(pdf) => Paper {
@@ -2263,8 +2358,12 @@ pub(crate) struct Pdf {
 
 impl Pdf {
     fn new() -> Self {
+        Self::with_header(b"%PDF-1.5\n%\xD0\xD4\xC5\xD8\n")
+    }
+
+    fn with_header(header: &[u8]) -> Self {
         Self {
-            data: b"%PDF-1.5\n%\xD0\xD4\xC5\xD8\n".to_vec(),
+            data: header.to_vec(),
             offsets: Vec::new(),
             preset: std::collections::VecDeque::new(),
             free_gaps: false,

@@ -36,17 +36,21 @@ pub(crate) fn write(
     pages: &[Page<'_>],
     range: std::ops::Range<usize>,
     fonts: &[Type1Font<'_>],
-    clock: Option<&crate::clock::JobClock>,
+    document: &crate::pdf::Document,
 ) -> Result<Vec<u8>, PdfError> {
-    let interp = interpret(pages, fonts)?;
-    super::doc::write_document(&interp, &glyph_list(), range, clock).map_err(|(font, reason)| PdfError::NativeFontFile { font, reason })
+    let interp = interpret(pages, fonts, Some(&document.settings))?;
+    // The job's objects, links, destinations, outlines and images, as the
+    // pdfTeX-mode writer writes them.
+    let prelude = crate::pdf::xetex_records(pages, &interp, range.clone(), document)?;
+    super::doc::write_document(&interp, &glyph_list(), range, Some(&document.settings.clock), prelude.as_ref())
+        .map_err(|(font, reason)| PdfError::NativeFontFile { font, reason })
 }
 
 /// The pages as the XDV xetex writes them reads in xdvipdfmx: positions
 /// after a character are where its set_char leaves them by the TFM's
 /// fix_word width (sqxfw), which can be a scaled point from TeX's own,
 /// until the pop that ends its box.
-pub(crate) fn interpret(pages: &[Page<'_>], fonts: &[Type1Font<'_>]) -> Result<Interp, PdfError> {
+pub(crate) fn interpret(pages: &[Page<'_>], fonts: &[Type1Font<'_>], settings: Option<&crate::expand::PdfSettings>) -> Result<Interp, PdfError> {
     let mut tfm: Vec<TfmFace> = Vec::new();
     let mut tfm_index: HashMap<usize, usize> = HashMap::new();
     for resource in fonts {
@@ -82,7 +86,7 @@ pub(crate) fn interpret(pages: &[Page<'_>], fonts: &[Type1Font<'_>]) -> Result<I
     let mut native_index: HashMap<usize, usize> = HashMap::new();
     let mut interp = Interp::new(NUM, DEN, 1000, A4);
     for page in pages {
-        let ops = collect(page, &tfm, &tfm_index, &mut native, &mut native_index)?;
+        let ops = collect(page, &tfm, &tfm_index, &mut native, &mut native_index, settings)?;
         interp.page(&ops, &tfm, &native);
     }
     Ok(interp)
@@ -98,6 +102,7 @@ fn collect<'m>(
     tfm_index: &HashMap<usize, usize>,
     native: &mut Vec<NativeFace>,
     native_index: &mut HashMap<usize, usize>,
+    settings: Option<&crate::expand::PdfSettings>,
 ) -> Result<Vec<Op<'m>>, PdfError> {
     use crate::native_font::d2fix;
     // hlist_out and vlist_out push and pop every box inside the page.
@@ -156,8 +161,17 @@ fn collect<'m>(
                 let glyphs = word.glyphs.iter().map(|glyph| (glyph.x, glyph.y, glyph.id)).collect();
                 ops.push(Op::Glyphs { h: *h + drift, v: *v, font, glyphs });
             }
-            // pdfTeX's whatsits have no XDV form.
-            Mark::Pdf { .. } | Mark::Image { .. } | Mark::Form { .. } | Mark::Annotation(_) | Mark::Destination(_) | Mark::SavePos { .. } => {}
+            // Placed as the pdfTeX-mode writer places it; the page's origin
+            // is TeX's (0, 0), y upwards.
+            &Mark::Image { h, v, object, width, height } => {
+                if let Some(text) = settings.and_then(|settings| crate::pdf::image_placement(settings, object, width, height, i64::from(h + drift), -i64::from(v))) {
+                    ops.push(Op::Image { object, text });
+                }
+            }
+            // Written before the pages (crate::pdf::xetex_records).
+            Mark::Annotation(_) | Mark::Destination(_) => {}
+            // pdfTeX's other whatsits have no XDV form.
+            Mark::Pdf { .. } | Mark::Form { .. } | Mark::SavePos { .. } => {}
         }
     }
     Ok(ops)
