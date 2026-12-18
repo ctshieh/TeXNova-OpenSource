@@ -1913,3 +1913,62 @@ fn native_file_name_stays_out_of_the_pdf() {
         }
     }
 }
+
+// Engine 1 (XeTeX mode) honours the records engine 0 does: the job's
+// objects, links, destinations, outlines, the information dictionary,
+// the catalog's entries and images.
+
+/// A XeTeX-mode job: Latin Modern through NATIVE, "ABC" at (10pt, 20pt),
+/// then `objects` and the marks `extra` adds, rendered as one page.
+fn xetex_job(settings: Settings<'_>, objects: impl FnOnce(&mut Job), extra: impl FnOnce(&mut Marks)) -> Job {
+    let mut job = Job::new(4);
+    job.blob(1, &need("lmroman10-regular.otf"));
+    job.settings(settings);
+    let at = job.messages.iter().position(|(kind, _)| *kind == wire::SETTINGS).unwrap();
+    job.messages[at].1[0] = 1; // XeTeX mode
+    let mut w = Writer::default();
+    w.u64(7).bytes(b"lmroman10-regular.otf").u32(0);
+    for value in [10.0f32, 1.0, 0.0, 0.0] {
+        w.u32(value.to_bits());
+    }
+    w.u32(0x0000_00FF).u8(0).u8(0).u32(1);
+    job.send(wire::NATIVE, w);
+    objects(&mut job);
+    let mut marks = Marks::default();
+    marks.count += 1;
+    marks.out.u8(10).u32((10 * PT) as u32).u32((20 * PT) as u32).u64(7).u32(3);
+    for (glyph, x) in [(36u16, 0), (37, 5 * PT), (38, 10 * PT)] {
+        marks.out.u16(glyph).u16(0).u32(x as u32).u32(0);
+    }
+    extra(&mut marks);
+    job.page(0, &marks, None);
+    job.render(0, 0, 1);
+    job
+}
+
+/// The PDF's text with each Flate stream's data inflated after it, so
+/// the objects of object streams can be searched.
+fn readable(pdf: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(pdf).into_owned();
+    let mut from = 0;
+    while let Some(start) = pdf[from..].windows(7).position(|w| w == b"stream\n").map(|at| from + at + 7) {
+        let end = start + pdf[start..].windows(9).position(|w| w == b"endstream").unwrap();
+        if let Ok(data) = crate::pdf::inflate::inflate_zlib(&pdf[start..end], true) {
+            text.push_str("\n%inflated\n");
+            text.push_str(&String::from_utf8_lossy(&data));
+        }
+        from = end + 9;
+    }
+    text
+}
+
+/// A XeTeX job without any of the records is written as before.
+#[test]
+#[ignore = "needs TeX Live"]
+fn an_engine_1_job_without_records_keeps_its_bytes() {
+    let pdf = xetex_job(Settings::default(), |_| {}, |marks| {
+        marks.rule(0, 30 * PT, 50 * PT, PT / 2);
+    })
+    .pdf();
+    assert_eq!(md5_hex(&pdf), "ede75ef8811e28db8cb8b330d273281a");
+}

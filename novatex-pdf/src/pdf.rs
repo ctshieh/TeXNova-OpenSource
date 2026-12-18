@@ -475,50 +475,7 @@ fn write_pages(
     pdf.alpha_group = numbering
         .and_then(|numbering| numbering.alpha_group)
         .filter(|group| !numbering.is_some_and(|numbering| numbering.image_objects.values().any(|parts| parts.contains(group))));
-    let mut written = vec![false; settings.objects.len()];
-    let mut page_numbers: HashMap<i32, usize> = HashMap::new();
-    let mut dest_numbers: HashMap<DestId, usize> = HashMap::new();
-    for (index, object) in settings.objects.iter().enumerate() {
-        let number = index + 1;
-        match object {
-            PdfObject::Raw { data: Some(data), stream, attr } if *stream => {
-                let attributes = if attr.is_empty() {
-                    String::new()
-                } else {
-                    format!("{} ", String::from_utf8_lossy(attr))
-                };
-                pdf.stream(number, &attributes, &[data])?;
-            }
-            PdfObject::Raw { data: Some(data), .. } => pdf.object_bytes(number, data)?,
-            PdfObject::Direct(data) => pdf.object_bytes(number, data.strip_suffix(b"\n").unwrap_or(data))?,
-            PdfObject::Title(text) => {
-                let mut out = Vec::new();
-                crate::expand::pdf::pdf_string(text, &mut out);
-                pdf.object_bytes(number, &out)?;
-            }
-            PdfObject::Page(page) => {
-                page_numbers.insert(*page, number);
-                continue;
-            }
-            PdfObject::Dest(id) => {
-                dest_numbers.insert(id.clone(), number);
-                continue;
-            }
-            _ => continue,
-        }
-        written[index] = true;
-    }
-    // NTPF 1.3: actions, once every page's and destination's number is
-    // known.
-    for (index, object) in settings.objects.iter().enumerate() {
-        if let PdfObject::Action(action) = object {
-            let mut text = Vec::new();
-            let mut lookup = |key: ObjectKey<'_>| -> i32 { object_for(key, &mut page_numbers, &mut dest_numbers, &mut pdf) as i32 };
-            crate::expand::pdf::write_action(action, &mut text, &mut lookup);
-            pdf.object_bytes(index + 1, text.strip_suffix(b"\n").unwrap_or(&text))?;
-            written[index] = true;
-        }
-    }
+    let mut records = Records::write_objects(&mut pdf, settings)?;
     let catalog = pdf.reserve();
     // With the job's numbers the tree is pdfTeX's: leaves the job
     // numbered, parents of six made at the end.
@@ -627,9 +584,6 @@ fn write_pages(
     let mut content = Vec::new();
     let mut stacks = ColorStacks::new(settings);
     let mut first_paper = None;
-    let mut dest_names: Vec<(Arc<[u8]>, usize)> = Vec::new();
-    let mut dests_shipped: std::collections::HashSet<DestId> = std::collections::HashSet::new();
-    let mut annotations_used: std::collections::HashSet<i32> = std::collections::HashSet::new();
     let mut first_page_object = None;
     for page in &pages[..range.start] {
         advance_color_stacks(page.marks(), &mut stacks);
@@ -643,10 +597,7 @@ fn write_pages(
         first_paper.get_or_insert(paper);
         let page_paper = paper.for_page(page)?;
         let page_number = page_index as i32 + 1;
-        let number = match page_numbers.get(&page_number) {
-            Some(&number) => number,
-            None => pdf.reserve(),
-        };
+        let number = records.page_object(&mut pdf, page_number);
         first_page_object.get_or_insert(number);
         let mut resources = Resources { fonts: vec![false; fonts.len()], ..Resources::default() };
         page_content(page.marks(), page_paper, page.pdf.is_some(), &indices, names, &mut resources, &mut stacks, &mut content, settings)?;
@@ -654,7 +605,7 @@ fn write_pages(
         let stream = own.map_or_else(|| pdf.reserve(), |own| own.contents);
         pdf.stream(stream, "", &[&content])?;
         let font_resources = font_entries(&resources, names.is_some(), &base, &resource_ids)?;
-        let xobjects = XObjects { written: &mut written, imports: &mut imports }.write(&mut pdf, &resources, settings, document, fonts, &indices, &base, &resource_ids, &mut stacks)?;
+        let xobjects = XObjects { written: &mut records.written, imports: &mut imports }.write(&mut pdf, &resources, settings, document, fonts, &indices, &base, &resource_ids, &mut stacks)?;
         let media_box = if media_box_per_page || paper.derives_size() {
             format!(
                 " /MediaBox [0 0 {} {}]",
@@ -670,108 +621,11 @@ fn write_pages(
         };
         // <Write out PDF annotations>, <… link annotations> and <… mark
         // destinations>, with pdf_origin_v at the page height.
-        let mut annots = Vec::new();
-        let mut links = Vec::new();
-        for mark in page.marks() {
-            match mark {
-                Mark::Annotation(annotation) => {
-                    // A whatsit shipped twice gets a new object.
-                    let object = match annotation.object {
-                        Some(object) if annotations_used.insert(object) => object as usize,
-                        _ => pdf.reserve(),
-                    };
-                    if let Some(index) = object.checked_sub(1).filter(|index| *index < written.len()) {
-                        written[index] = true;
-                    }
-                    let mut text = b"<<\n/Type /Annot\n".to_vec();
-                    let is_link = matches!(annotation.kind, AnnotationKind::Link { .. });
-                    match &annotation.kind {
-                        AnnotationKind::Annot(data) => {
-                            text.extend_from_slice(data);
-                            text.push(b'\n');
-                        }
-                        AnnotationKind::Link { attr, action } => {
-                            if !matches!(**action, PdfAction::User(_)) {
-                                text.extend_from_slice(b"/Subtype /Link\n");
-                            }
-                            if !attr.is_empty() {
-                                text.extend_from_slice(attr);
-                                text.push(b'\n');
-                            }
-                        }
-                    }
-                    let [left, top, right, bottom] = annotation.rect;
-                    let (x0, y0) = pdf_coordinates(page_paper, left, bottom);
-                    let (x1, y1) = pdf_coordinates(page_paper, right, top);
-                    text.extend_from_slice(format!("/Rect [{} {} {} {}]\n", bp(x0, 3), bp(y0, 3), bp(x1, 3), bp(y1, 3)).as_bytes());
-                    if let AnnotationKind::Link { action, .. } = &annotation.kind {
-                        if !matches!(**action, PdfAction::User(_)) {
-                            text.extend_from_slice(b"/A ");
-                        }
-                        let mut lookup = |key: ObjectKey<'_>| -> i32 {
-                            object_for(key, &mut page_numbers, &mut dest_numbers, &mut pdf) as i32
-                        };
-                        crate::expand::pdf::write_action(action, &mut text, &mut lookup);
-                    }
-                    text.extend_from_slice(b">>");
-                    pdf.object_bytes(object, &text)?;
-                    if is_link { links.push(object) } else { annots.push(object) }
-                }
-                Mark::Destination(dest) => {
-                    if !dests_shipped.insert(dest.id.clone()) {
-                        // warn_dest_dup: "has been already used, duplicate ignored".
-                        continue;
-                    }
-                    let object = object_for(ObjectKey::Dest(&dest.id), &mut page_numbers, &mut dest_numbers, &mut pdf);
-                    if let Some(index) = object.checked_sub(1).filter(|index| *index < written.len()) {
-                        written[index] = true;
-                    }
-                    let (x, y) = pdf_coordinates(page_paper, dest.h, dest.v);
-                    let [left, top, right, bottom] = dest.rect;
-                    let mut text = Vec::new();
-                    let named = matches!(dest.id, DestId::Name(_));
-                    if named {
-                        text.extend_from_slice(b"<<\n/D ");
-                    }
-                    text.extend_from_slice(format!("[{number} 0 R ").as_bytes());
-                    match dest.kind {
-                        DestKind::Xyz(zoom) => {
-                            text.extend_from_slice(format!("/XYZ {} {} ", bp(x, 3), bp(y, 3)).as_bytes());
-                            match zoom {
-                                None => text.extend_from_slice(b"null"),
-                                Some(zoom) => text.extend_from_slice(format!("{}.{}", zoom / 1000, zoom % 1000).as_bytes()),
-                            }
-                        }
-                        DestKind::Fit => text.extend_from_slice(b"/Fit"),
-                        DestKind::FitH => text.extend_from_slice(format!("/FitH {}", bp(y, 3)).as_bytes()),
-                        DestKind::FitV => text.extend_from_slice(format!("/FitV {}", bp(x, 3)).as_bytes()),
-                        DestKind::FitB => text.extend_from_slice(b"/FitB"),
-                        DestKind::FitBH => text.extend_from_slice(format!("/FitBH {}", bp(y, 3)).as_bytes()),
-                        DestKind::FitBV => text.extend_from_slice(format!("/FitBV {}", bp(x, 3)).as_bytes()),
-                        DestKind::FitR => {
-                            let (x0, y0) = pdf_coordinates(page_paper, left, bottom);
-                            let (x1, y1) = pdf_coordinates(page_paper, right, top);
-                            text.extend_from_slice(
-                                format!("/FitR {} {} {} {}", bp(x0, 3), bp(y0, 3), bp(x1, 3), bp(y1, 3)).as_bytes(),
-                            );
-                        }
-                    }
-                    text.extend_from_slice(b"]");
-                    if named {
-                        text.extend_from_slice(b"\n>>");
-                    }
-                    pdf.object_bytes(object, &text)?;
-                    if let DestId::Name(name) = &dest.id {
-                        dest_names.push((name.clone(), object));
-                    }
-                }
-                _ => {}
-            }
-        }
-        let annots = if annots.is_empty() && links.is_empty() {
+        let list = records.write_page(&mut pdf, page.marks(), page_paper, number)?;
+        let annots = if list.is_empty() {
             String::new()
         } else {
-            let list: Vec<String> = annots.iter().chain(&links).map(|number| format!("{number} 0 R")).collect();
+            let list: Vec<String> = list.iter().map(|number| format!("{number} 0 R")).collect();
             format!(" /Annots [ {} ]", list.join(" "))
         };
         let resources = format!("<< /Font <<{font_resources} >>{xobjects}{extra_resources} >>");
@@ -832,46 +686,12 @@ fn write_pages(
                 resources.forms.push((*object, marks.clone()));
             }
         }
-        XObjects { written: &mut written, imports: &mut imports }.write(&mut pdf, &resources, settings, document, fonts, &indices, &base, &resource_ids, &mut stacks)?;
+        XObjects { written: &mut records.written, imports: &mut imports }.write(&mut pdf, &resources, settings, document, fonts, &indices, &base, &resource_ids, &mut stacks)?;
     }
     // pdf_fix_dest: a destination referenced but never shipped points at
     // the first page.
     let first_page = first_page_object.expect("at least one page");
-    for (index, object) in settings.objects.iter().enumerate() {
-        if written[index] {
-            continue;
-        }
-        let number = index + 1;
-        match object {
-            PdfObject::Dest(_) => pdf.object(number, &format!("[{first_page} 0 R /Fit]"))?,
-            PdfObject::Page(page) if *page > 0 && range.contains(&(*page as usize - 1)) => {}
-            PdfObject::Outline(_) => {}
-            // Numbered as pdfTeX numbers them, unwritten objects are free.
-            PdfObject::Raw { .. } | PdfObject::Annot | PdfObject::Image { .. } | PdfObject::Form { .. }
-                if numbering.is_some() => {}
-            _ => pdf.object(number, "null")?,
-        }
-    }
-    // Writer-made destinations that were referenced and never shipped.
-    let extra: Vec<(DestId, usize)> = dest_numbers
-        .iter()
-        .filter(|(id, number)| !dests_shipped.contains(*id) && **number > written.len())
-        .map(|(id, number)| (id.clone(), *number))
-        .collect();
-    for (_, number) in extra {
-        pdf.object(number, &format!("[{first_page} 0 R /Fit]"))?;
-    }
-    // \pdfpageref of a page that never shipped.
-    let missing: Vec<usize> = page_numbers
-        .iter()
-        .filter(|(page, _)| **page <= 0 || !range.contains(&(**page as usize - 1)))
-        .map(|(_, number)| *number)
-        .collect();
-    for number in missing {
-        if number > written.len() {
-            pdf.object(number, "null")?;
-        }
-    }
+    records.finish(&mut pdf, settings, numbering.is_some(), range.clone(), first_page)?;
     let spare = std::mem::take(&mut pdf.spare);
     pdf.preset.extend(spare);
     imports.flush(&mut pdf)?;
@@ -904,48 +724,8 @@ fn write_pages(
         let name = imports.fonts.font_names.get(&descriptor).ok_or(PdfError::MissingFont)?;
         pdf.object(number, &text.replace(SHARED_NAME, &String::from_utf8_lossy(name)))?;
     }
-    let outlines = write_outlines(&mut pdf, settings)?;
-    // <Output name tree>: the named destinations, sorted, and \pdfnames.
-    dest_names.sort_by(|a, b| a.0.cmp(&b.0));
-    let dests = if dest_names.is_empty() {
-        None
-    } else {
-        let tree = pdf.reserve();
-        let mut text = b"<<\n/Names [".to_vec();
-        for (index, (name, number)) in dest_names.iter().enumerate() {
-            if index > 0 {
-                text.push(b' ');
-            }
-            crate::expand::pdf::pdf_string(name, &mut text);
-            text.extend_from_slice(format!(" {number} 0 R").as_bytes());
-        }
-        text.extend_from_slice(b"]\n/Limits [");
-        crate::expand::pdf::pdf_string(&dest_names[0].0, &mut text);
-        text.push(b' ');
-        crate::expand::pdf::pdf_string(&dest_names[dest_names.len() - 1].0, &mut text);
-        text.extend_from_slice(b"]\n>>");
-        pdf.object_bytes(tree, &text)?;
-        Some(tree)
-    };
-    let names = if settings.names.is_empty() && dests.is_none() {
-        String::new()
-    } else {
-        let names = pdf.reserve();
-        let dests = dests.map_or_else(String::new, |dests| format!(" /Dests {dests} 0 R"));
-        pdf.object(names, &format!("<<{dests}{} >>", spaced(&settings.names)))?;
-        format!(" /Names {names} 0 R")
-    };
-    let outlines = outlines.map_or_else(String::new, |outlines| format!(" /Outlines {outlines} 0 R"));
-    let open_action = settings
-        .open_action
-        .map_or_else(String::new, |action| format!(" /OpenAction {action} 0 R"));
-    pdf.object(
-        catalog,
-        &format!(
-            "<< /Type /Catalog /Pages {page_tree} 0 R{outlines}{names}{}{open_action} >>",
-            spaced(&settings.catalog),
-        ),
-    )?;
+    let entries = records.catalog_entries(&mut pdf, settings)?;
+    pdf.object(catalog, &format!("<< /Type /Catalog /Pages {page_tree} 0 R{entries} >>"))?;
     // pdfTeX's Info: \pdfinfo, then the job's start as /CreationDate
     // and /ModDate unless \pdfinfo gave them or \pdfinfoomitdate is set.
     let mut info_text = spaced(&settings.info);
@@ -1010,6 +790,270 @@ fn write_pages(
         .and_then(|numbering| numbering.id.as_deref())
         .map_or_else(String::new, |id| format!(" /ID {}", String::from_utf8_lossy(id)));
     pdf.finish(catalog, info, &format!("{id}{}", spaced(&settings.trailer)))
+}
+
+/// The job's objects and the pages' annotations and destinations, as
+/// pdfTeX writes them: one writer for both engines (XeTeX mode writes them
+/// before its fonts and pages, see xetex_records).
+struct Records {
+    written: Vec<bool>,
+    page_numbers: HashMap<i32, usize>,
+    dest_numbers: HashMap<DestId, usize>,
+    dest_names: Vec<(Arc<[u8]>, usize)>,
+    dests_shipped: std::collections::HashSet<DestId>,
+    annotations_used: std::collections::HashSet<i32>,
+}
+
+impl Records {
+    /// The job's objects 1..=n that are written as they are, then its
+    /// actions.
+    fn write_objects(pdf: &mut Pdf, settings: &PdfSettings) -> Result<Self, PdfError> {
+        let mut records = Self {
+            written: vec![false; settings.objects.len()],
+            page_numbers: HashMap::new(),
+            dest_numbers: HashMap::new(),
+            dest_names: Vec::new(),
+            dests_shipped: std::collections::HashSet::new(),
+            annotations_used: std::collections::HashSet::new(),
+        };
+        for (index, object) in settings.objects.iter().enumerate() {
+            let number = index + 1;
+            match object {
+                PdfObject::Raw { data: Some(data), stream, attr } if *stream => {
+                    let attributes = if attr.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} ", String::from_utf8_lossy(attr))
+                    };
+                    pdf.stream(number, &attributes, &[data])?;
+                }
+                PdfObject::Raw { data: Some(data), .. } => pdf.object_bytes(number, data)?,
+                PdfObject::Direct(data) => pdf.object_bytes(number, data.strip_suffix(b"\n").unwrap_or(data))?,
+                PdfObject::Title(text) => {
+                    let mut out = Vec::new();
+                    crate::expand::pdf::pdf_string(text, &mut out);
+                    pdf.object_bytes(number, &out)?;
+                }
+                PdfObject::Page(page) => {
+                    records.page_numbers.insert(*page, number);
+                    continue;
+                }
+                PdfObject::Dest(id) => {
+                    records.dest_numbers.insert(id.clone(), number);
+                    continue;
+                }
+                _ => continue,
+            }
+            records.written[index] = true;
+        }
+        // NTPF 1.3: actions, once every page's and destination's number is
+        // known.
+        for (index, object) in settings.objects.iter().enumerate() {
+            if let PdfObject::Action(action) = object {
+                let mut text = Vec::new();
+                let mut lookup = |key: ObjectKey<'_>| -> i32 { object_for(key, &mut records.page_numbers, &mut records.dest_numbers, pdf) as i32 };
+                crate::expand::pdf::write_action(action, &mut text, &mut lookup);
+                pdf.object_bytes(index + 1, text.strip_suffix(b"\n").unwrap_or(&text))?;
+                records.written[index] = true;
+            }
+        }
+        Ok(records)
+    }
+
+    /// A page's object: the job's (OBJECT 7) or a new one.
+    fn page_object(&mut self, pdf: &mut Pdf, page_number: i32) -> usize {
+        match self.page_numbers.get(&page_number) {
+            Some(&number) => number,
+            None => pdf.reserve(),
+        }
+    }
+
+    /// A page's annotations and destinations; returns its /Annots,
+    /// annotations before links.
+    fn write_page(&mut self, pdf: &mut Pdf, marks: &[Mark<'_>], page_paper: Paper, number: usize) -> Result<Vec<usize>, PdfError> {
+    let mut annots = Vec::new();
+    let mut links = Vec::new();
+    for mark in marks {
+        match mark {
+            Mark::Annotation(annotation) => {
+                // A whatsit shipped twice gets a new object.
+                let object = match annotation.object {
+                    Some(object) if self.annotations_used.insert(object) => object as usize,
+                    _ => pdf.reserve(),
+                };
+                if let Some(index) = object.checked_sub(1).filter(|index| *index < self.written.len()) {
+                    self.written[index] = true;
+                }
+                let mut text = b"<<\n/Type /Annot\n".to_vec();
+                let is_link = matches!(annotation.kind, AnnotationKind::Link { .. });
+                match &annotation.kind {
+                    AnnotationKind::Annot(data) => {
+                        text.extend_from_slice(data);
+                        text.push(b'\n');
+                    }
+                    AnnotationKind::Link { attr, action } => {
+                        if !matches!(**action, PdfAction::User(_)) {
+                            text.extend_from_slice(b"/Subtype /Link\n");
+                        }
+                        if !attr.is_empty() {
+                            text.extend_from_slice(attr);
+                            text.push(b'\n');
+                        }
+                    }
+                }
+                let [left, top, right, bottom] = annotation.rect;
+                let (x0, y0) = pdf_coordinates(page_paper, left, bottom);
+                let (x1, y1) = pdf_coordinates(page_paper, right, top);
+                text.extend_from_slice(format!("/Rect [{} {} {} {}]\n", bp(x0, 3), bp(y0, 3), bp(x1, 3), bp(y1, 3)).as_bytes());
+                if let AnnotationKind::Link { action, .. } = &annotation.kind {
+                    if !matches!(**action, PdfAction::User(_)) {
+                        text.extend_from_slice(b"/A ");
+                    }
+                    let mut lookup = |key: ObjectKey<'_>| -> i32 {
+                        object_for(key, &mut self.page_numbers, &mut self.dest_numbers, pdf) as i32
+                    };
+                    crate::expand::pdf::write_action(action, &mut text, &mut lookup);
+                }
+                text.extend_from_slice(b">>");
+                pdf.object_bytes(object, &text)?;
+                if is_link { links.push(object) } else { annots.push(object) }
+            }
+            Mark::Destination(dest) => {
+                if !self.dests_shipped.insert(dest.id.clone()) {
+                    // warn_dest_dup: "has been already used, duplicate ignored".
+                    continue;
+                }
+                let object = object_for(ObjectKey::Dest(&dest.id), &mut self.page_numbers, &mut self.dest_numbers, pdf);
+                if let Some(index) = object.checked_sub(1).filter(|index| *index < self.written.len()) {
+                    self.written[index] = true;
+                }
+                let (x, y) = pdf_coordinates(page_paper, dest.h, dest.v);
+                let [left, top, right, bottom] = dest.rect;
+                let mut text = Vec::new();
+                let named = matches!(dest.id, DestId::Name(_));
+                if named {
+                    text.extend_from_slice(b"<<\n/D ");
+                }
+                text.extend_from_slice(format!("[{number} 0 R ").as_bytes());
+                match dest.kind {
+                    DestKind::Xyz(zoom) => {
+                        text.extend_from_slice(format!("/XYZ {} {} ", bp(x, 3), bp(y, 3)).as_bytes());
+                        match zoom {
+                            None => text.extend_from_slice(b"null"),
+                            Some(zoom) => text.extend_from_slice(format!("{}.{}", zoom / 1000, zoom % 1000).as_bytes()),
+                        }
+                    }
+                    DestKind::Fit => text.extend_from_slice(b"/Fit"),
+                    DestKind::FitH => text.extend_from_slice(format!("/FitH {}", bp(y, 3)).as_bytes()),
+                    DestKind::FitV => text.extend_from_slice(format!("/FitV {}", bp(x, 3)).as_bytes()),
+                    DestKind::FitB => text.extend_from_slice(b"/FitB"),
+                    DestKind::FitBH => text.extend_from_slice(format!("/FitBH {}", bp(y, 3)).as_bytes()),
+                    DestKind::FitBV => text.extend_from_slice(format!("/FitBV {}", bp(x, 3)).as_bytes()),
+                    DestKind::FitR => {
+                        let (x0, y0) = pdf_coordinates(page_paper, left, bottom);
+                        let (x1, y1) = pdf_coordinates(page_paper, right, top);
+                        text.extend_from_slice(
+                            format!("/FitR {} {} {} {}", bp(x0, 3), bp(y0, 3), bp(x1, 3), bp(y1, 3)).as_bytes(),
+                        );
+                    }
+                }
+                text.extend_from_slice(b"]");
+                if named {
+                    text.extend_from_slice(b"\n>>");
+                }
+                pdf.object_bytes(object, &text)?;
+                if let DestId::Name(name) = &dest.id {
+                    self.dest_names.push((name.clone(), object));
+                }
+            }
+            _ => {}
+        }
+    }
+        annots.extend(links);
+        Ok(annots)
+    }
+
+    /// The objects no page wrote: pdf_fix_dest's destinations at the
+    /// first page, unshipped page references, nulls.
+    fn finish(&mut self, pdf: &mut Pdf, settings: &PdfSettings, numbered: bool, range: std::ops::Range<usize>, first_page: usize) -> Result<(), PdfError> {
+        for (index, object) in settings.objects.iter().enumerate() {
+            if self.written[index] {
+                continue;
+            }
+            let number = index + 1;
+            match object {
+                PdfObject::Dest(_) => pdf.object(number, &format!("[{first_page} 0 R /Fit]"))?,
+                PdfObject::Page(page) if *page > 0 && range.contains(&(*page as usize - 1)) => {}
+                PdfObject::Outline(_) => {}
+                // Numbered as pdfTeX numbers them, unwritten objects are free.
+                PdfObject::Raw { .. } | PdfObject::Annot | PdfObject::Image { .. } | PdfObject::Form { .. }
+                    if numbered => {}
+                _ => pdf.object(number, "null")?,
+            }
+        }
+        // Writer-made destinations that were referenced and never shipped.
+        let extra: Vec<(DestId, usize)> = self.dest_numbers
+            .iter()
+            .filter(|(id, number)| !self.dests_shipped.contains(*id) && **number > self.written.len())
+            .map(|(id, number)| (id.clone(), *number))
+            .collect();
+        for (_, number) in extra {
+            pdf.object(number, &format!("[{first_page} 0 R /Fit]"))?;
+        }
+        // \pdfpageref of a page that never shipped.
+        let missing: Vec<usize> = self.page_numbers
+            .iter()
+            .filter(|(page, _)| **page <= 0 || !range.contains(&(**page as usize - 1)))
+            .map(|(_, number)| *number)
+            .collect();
+        for number in missing {
+            if number > self.written.len() {
+                pdf.object(number, "null")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The outlines, the name tree and \pdfnames; returns the catalog's
+    /// entries after /Pages.
+    fn catalog_entries(&mut self, pdf: &mut Pdf, settings: &PdfSettings) -> Result<String, PdfError> {
+        let outlines = write_outlines(pdf, settings)?;
+        // <Output name tree>: the named destinations, sorted, and \pdfnames.
+        self.dest_names.sort_by(|a, b| a.0.cmp(&b.0));
+        let dests = if self.dest_names.is_empty() {
+            None
+        } else {
+            let tree = pdf.reserve();
+            let mut text = b"<<\n/Names [".to_vec();
+            for (index, (name, number)) in self.dest_names.iter().enumerate() {
+                if index > 0 {
+                    text.push(b' ');
+                }
+                crate::expand::pdf::pdf_string(name, &mut text);
+                text.extend_from_slice(format!(" {number} 0 R").as_bytes());
+            }
+            text.extend_from_slice(b"]\n/Limits [");
+            crate::expand::pdf::pdf_string(&self.dest_names[0].0, &mut text);
+            text.push(b' ');
+            crate::expand::pdf::pdf_string(&self.dest_names[self.dest_names.len() - 1].0, &mut text);
+            text.extend_from_slice(b"]\n>>");
+            pdf.object_bytes(tree, &text)?;
+            Some(tree)
+        };
+        let names = if settings.names.is_empty() && dests.is_none() {
+            String::new()
+        } else {
+            let names = pdf.reserve();
+            let dests = dests.map_or_else(String::new, |dests| format!(" /Dests {dests} 0 R"));
+            pdf.object(names, &format!("<<{dests}{} >>", spaced(&settings.names)))?;
+            format!(" /Names {names} 0 R")
+        };
+        let outlines = outlines.map_or_else(String::new, |outlines| format!(" /Outlines {outlines} 0 R"));
+        let open_action = settings
+            .open_action
+            .map_or_else(String::new, |action| format!(" /OpenAction {action} 0 R"));
+        Ok(format!("{outlines}{names}{}{open_action}", spaced(&settings.catalog)))
+    }
 }
 
 /// pdfTeX's page tree over the leaves the job numbered: parents of six
