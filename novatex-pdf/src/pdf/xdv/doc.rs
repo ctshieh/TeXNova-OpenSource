@@ -56,6 +56,14 @@ pub(crate) enum Op<'a> {
     /// NTPF's image mark (no XDV form): `text` places the job's image
     /// `object` with the page's origin at TeX's (0, 0).
     Image { object: i32, text: Vec<u8> },
+    /// NTPF's tag 4, as the pdfTeX-mode writer: a literal in `mode` at
+    /// (h, v), or at the page's lower left corner for None.
+    Literal { at: Option<(i32, i32)>, mode: u8, text: Vec<u8> },
+    /// \pdfsetmatrix's a b c d at (h, v).
+    Transform { h: i32, v: i32, m: [f64; 4] },
+    /// \pdfsave and \pdfrestore.
+    Save,
+    Restore,
 }
 
 #[derive(Clone, Debug)]
@@ -360,6 +368,46 @@ impl Interp {
                     }
                 }
                 Op::Special { h, v, text } => self.specials.exec(&mut self.dev, *h, *v, text, &mut resources),
+                Op::Literal { at, mode, text } => {
+                    // pdf:literal: a literal set at the current point is
+                    // written between translations to it and back.
+                    let (x, y) = match *at {
+                        Some((h, v)) => (f64::from(h) * self.dev.dvi2pts, -f64::from(v) * self.dev.dvi2pts),
+                        None => (-offsets.0, offsets.1 - size.1),
+                    };
+                    let mut moved = false;
+                    match *mode {
+                        crate::layout::SET_ORIGIN => {
+                            self.dev.graphics_mode();
+                            moved = super::sfnt::round_to(x, 0.001) != 0.0 || super::sfnt::round_to(y, 0.001) != 0.0;
+                            if moved {
+                                self.dev.concat(&[1.0, 0.0, 0.0, 1.0, x, y]);
+                            }
+                        }
+                        crate::layout::DIRECT_ALWAYS => self.dev.end_string(),
+                        _ => self.dev.graphics_mode(),
+                    }
+                    self.dev.raw(b" ");
+                    self.dev.raw(text);
+                    self.dev.raw(b"\n");
+                    if moved {
+                        self.dev.concat(&[1.0, 0.0, 0.0, 1.0, -x, -y]);
+                    }
+                }
+                &Op::Transform { h, v, m } => {
+                    // pdf_out_setmatrix at (x, y): T(x, y) M T(-x, -y).
+                    self.dev.graphics_mode();
+                    let (x, y) = (f64::from(h) * self.dev.dvi2pts, -f64::from(v) * self.dev.dvi2pts);
+                    self.dev.concat(&[m[0], m[1], m[2], m[3], x - m[0] * x - m[2] * y, y - m[1] * x - m[3] * y]);
+                }
+                Op::Save => {
+                    self.dev.graphics_mode();
+                    self.dev.gsave();
+                }
+                Op::Restore => {
+                    self.dev.graphics_mode();
+                    self.dev.grestore();
+                }
                 Op::Image { object, text } => {
                     self.dev.graphics_mode();
                     self.dev.raw(b"\n");

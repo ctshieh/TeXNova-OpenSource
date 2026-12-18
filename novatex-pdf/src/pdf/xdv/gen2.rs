@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use super::agl::GlyphList;
 use super::doc::{Interp, MapRecord, NativeFace, Op, TfmFace, A4};
-use crate::layout::{Mark, Page};
+use crate::layout::{Mark, Page, PdfWhatsit};
 use crate::pdf::{PdfError, Type1Font};
 
 
@@ -85,8 +85,10 @@ pub(crate) fn interpret(pages: &[Page<'_>], fonts: &[Type1Font<'_>], settings: O
     let mut native: Vec<NativeFace> = Vec::new();
     let mut native_index: HashMap<usize, usize> = HashMap::new();
     let mut interp = Interp::new(NUM, DEN, 1000, A4);
+    // pdfTeX's color stacks, carried from page to page.
+    let mut stacks = settings.map(crate::pdf::ColorStacks::new);
     for page in pages {
-        let ops = collect(page, &tfm, &tfm_index, &mut native, &mut native_index, settings)?;
+        let ops = collect(page, &tfm, &tfm_index, &mut native, &mut native_index, settings, stacks.as_mut())?;
         interp.page(&ops, &tfm, &native);
     }
     Ok(interp)
@@ -103,6 +105,7 @@ fn collect<'m>(
     native: &mut Vec<NativeFace>,
     native_index: &mut HashMap<usize, usize>,
     settings: Option<&crate::expand::PdfSettings>,
+    mut stacks: Option<&mut crate::pdf::ColorStacks>,
 ) -> Result<Vec<Op<'m>>, PdfError> {
     use crate::native_font::d2fix;
     // hlist_out and vlist_out push and pop every box inside the page.
@@ -112,6 +115,12 @@ fn collect<'m>(
     let mut stack: Vec<(u32, i32)> = Vec::new();
     let mut drift = 0i32;
     let mut ops = Vec::with_capacity(page.marks().len());
+    // pdf_out_colorstack_startpage, at the page's origin (a PDF page's).
+    if let Some(stacks) = stacks.as_deref().filter(|_| page.pdf.is_some()) {
+        for (text, mode) in stacks.page_start() {
+            ops.push(Op::Literal { at: None, mode, text });
+        }
+    }
     for (index, mark) in page.marks().iter().enumerate() {
         let index = index as u32;
         while let Some(&(end, saved)) = stack.last() {
@@ -170,8 +179,27 @@ fn collect<'m>(
             }
             // Written before the pages (crate::pdf::xetex_records).
             Mark::Annotation(_) | Mark::Destination(_) => {}
+            // NTPF's tag 4, as the pdfTeX-mode writer writes it.
+            Mark::Pdf { h, v, whatsit } => {
+                let at = Some((*h + drift, *v));
+                match whatsit {
+                    PdfWhatsit::Literal { mode, text } => ops.push(Op::Literal { at, mode: *mode, text: text.to_vec() }),
+                    PdfWhatsit::ColorStack { stack, command, text } => {
+                        if let Some((text, mode)) = stacks.as_deref_mut().and_then(|stacks| stacks.apply(*stack, *command, text)) {
+                            ops.push(Op::Literal { at, mode, text });
+                        }
+                    }
+                    PdfWhatsit::SetMatrix(text) => {
+                        let m = crate::pdf::set_matrix(text)?;
+                        ops.push(Op::Transform { h: *h + drift, v: *v, m });
+                    }
+                    PdfWhatsit::Save => ops.push(Op::Save),
+                    PdfWhatsit::Restore => ops.push(Op::Restore),
+                    PdfWhatsit::Other => {}
+                }
+            }
             // pdfTeX's other whatsits have no XDV form.
-            Mark::Pdf { .. } | Mark::Form { .. } | Mark::SavePos { .. } => {}
+            Mark::Form { .. } | Mark::SavePos { .. } => {}
         }
     }
     Ok(ops)

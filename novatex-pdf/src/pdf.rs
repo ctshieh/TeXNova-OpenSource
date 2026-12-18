@@ -1800,12 +1800,12 @@ fn ptex_cmap_text(ordering: Option<&str>, mappings: &[(usize, std::borrow::Cow<'
 
 /// pdfTeX's color stacks (utils.c colstack_type) in page mode, carried
 /// from page to page; an empty current string is a NULL one.
-struct ColorStacks {
+pub(crate) struct ColorStacks {
     stacks: Vec<(crate::expand::pdf::ColorStackInit, Vec<u8>, Vec<Vec<u8>>)>,
 }
 
 impl ColorStacks {
-    fn new(settings: &PdfSettings) -> Self {
+    pub(crate) fn new(settings: &PdfSettings) -> Self {
         Self {
             stacks: settings
                 .color_stacks()
@@ -1816,6 +1816,37 @@ impl ColorStacks {
                 })
                 .collect(),
         }
+    }
+
+    /// pdf_out_colorstack's change of `stack`; the literal it writes and
+    /// the stack's literal mode, if any.
+    pub(crate) fn apply(&mut self, stack: i32, command: u8, text: &[u8]) -> Option<(Vec<u8>, u8)> {
+        // "Color stack n is not initialized for use!" on the terminal.
+        let (init, current, saved) = usize::try_from(stack).ok().and_then(|n| self.stacks.get_mut(n))?;
+        let mode = init.literal_mode;
+        match command {
+            COLORSTACK_SET | COLORSTACK_PUSH => {
+                if command == COLORSTACK_PUSH {
+                    saved.push(std::mem::take(current));
+                }
+                *current = text.to_vec();
+            }
+            // "pop empty color page stack" is a warning only.
+            COLORSTACK_POP => *current = saved.pop()?,
+            COLORSTACK_CURRENT => {}
+            _ => unreachable!("color stack command"),
+        }
+        (!current.is_empty()).then(|| (current.clone(), mode))
+    }
+
+    /// pdf_out_colorstack_startpage: each page-start stack's current
+    /// literal and mode.
+    pub(crate) fn page_start(&self) -> Vec<(Vec<u8>, u8)> {
+        self.stacks
+            .iter()
+            .filter(|(init, current, _)| init.page_start && current.as_slice() != crate::expand::pdf::COLOR_DEFAULT && !current.is_empty())
+            .map(|(init, current, _)| (current.clone(), init.literal_mode))
+            .collect()
     }
 }
 
@@ -1864,37 +1895,8 @@ impl Content<'_> {
 
     /// pdf_out_colorstack.
     fn color_stack(&mut self, stacks: &mut ColorStacks, stack: i32, command: u8, text: &[u8], x: i64, y: i64) {
-        let Some((init, current, saved)) = usize::try_from(stack).ok().and_then(|n| stacks.stacks.get_mut(n)) else {
-            // "Color stack n is not initialized for use!" on the terminal.
-            return;
-        };
-        let mode = init.literal_mode;
-        match command {
-            COLORSTACK_SET | COLORSTACK_PUSH => {
-                if command == COLORSTACK_PUSH {
-                    saved.push(std::mem::take(current));
-                }
-                *current = text.to_vec();
-                if !text.is_empty() {
-                    self.literal(text, mode, x, y);
-                }
-            }
-            COLORSTACK_POP => {
-                // "pop empty color page stack" is a warning only.
-                let Some(previous) = saved.pop() else { return };
-                *current = previous;
-                if !current.is_empty() {
-                    let text = current.clone();
-                    self.literal(&text, mode, x, y);
-                }
-            }
-            COLORSTACK_CURRENT => {
-                if !current.is_empty() {
-                    let text = current.clone();
-                    self.literal(&text, mode, x, y);
-                }
-            }
-            _ => unreachable!("color stack command"),
+        if let Some((text, mode)) = stacks.apply(stack, command, text) {
+            self.literal(&text, mode, x, y);
         }
     }
 }
@@ -1914,12 +1916,8 @@ fn page_content<'a>(
     let mut content = Content { out, text: Text::default(), origin: (0, 0) };
     if page_start {
         // pdf_out_colorstack_startpage, at the page's origin.
-        for index in 0..stacks.stacks.len() {
-            let (init, current, _) = &stacks.stacks[index];
-            if init.page_start && current.as_slice() != crate::expand::pdf::COLOR_DEFAULT && !current.is_empty() {
-                let (mode, text) = (init.literal_mode, current.clone());
-                content.literal(&text, mode, 0, 0);
-            }
+        for (text, mode) in stacks.page_start() {
+            content.literal(&text, mode, 0, 0);
         }
     }
     for mark in marks {
@@ -1962,11 +1960,7 @@ fn page_content<'a>(
                     }
                     PdfWhatsit::SetMatrix(text) => {
                         // pdf_out_setmatrix: four numbers, then " 0 0 cm".
-                        let numbers = String::from_utf8_lossy(text);
-                        let parts: Vec<&str> = numbers.split_ascii_whitespace().collect();
-                        if parts.len() != 4 || parts.iter().any(|part| part.parse::<f64>().is_err()) {
-                            return Err(PdfError::SetMatrixFormat);
-                        }
+                        set_matrix(text)?;
                         let mut text = text.to_vec();
                         text.extend_from_slice(b" 0 0 cm");
                         content.literal(&text, SET_ORIGIN, x, y);
@@ -2237,6 +2231,13 @@ impl Text {
 
 /// A page's paper as write_document gives it: its own \pdfpagewidth and
 /// origins in PDF mode, else the shipped box's.
+/// \pdfsetmatrix's four numbers, or pdfTeX's "Unrecognized format".
+pub(crate) fn set_matrix(text: &[u8]) -> Result<[f64; 4], PdfError> {
+    let numbers = String::from_utf8_lossy(text);
+    let parts: Vec<f64> = numbers.split_ascii_whitespace().map(str::parse).collect::<Result<_, _>>().map_err(|_| PdfError::SetMatrixFormat)?;
+    <[f64; 4]>::try_from(parts).map_err(|_| PdfError::SetMatrixFormat)
+}
+
 /// An image's resource name: /Im⟨index⟩, or (NTPF 1.5) /Fm⟨index⟩.
 fn image_name(image: &image::Image, index: i32) -> String {
     format!("{}{index}", if image.form_name { "Fm" } else { "Im" })

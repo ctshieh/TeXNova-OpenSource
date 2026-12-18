@@ -32,7 +32,8 @@ in engine 0:
 - tag 8 with OBJECT 8;
 - OBJECT 7;
 - OBJECT 5 and 6 with SETTINGS' first outline;
-- SETTINGS' info and catalog.
+- SETTINGS' info and catalog;
+- tag 4: literals, color stacks, \pdfsetmatrix, \pdfsave and \pdfrestore.
 
 It writes them as XeTeX's XDV driver does, in these ways:
 
@@ -51,6 +52,11 @@ It writes them as XeTeX's XDV driver does, in these ways:
   `/CreationDate` the XeTeX-mode date, and `/Producer` SETTINGS' producer
   or else the backend's name. Each of these is left out when the text
   already names its key.
+- **Tag 4.** A literal set at the current point is written between a
+  translation to that point and one back. \pdfsetmatrix at (x, y) is
+  `T(x, y) M T(−x, −y)`. These place everything where pdfTeX's moved
+  origin puts it. Color stacks carry from page to page as in pdfTeX
+  mode.
 - **Catalog.** SETTINGS' catalog text follows `/Pages`. `/OpenAction`
   comes from that text only: the backend ignores SETTINGS' open action.
   The backend adds no `/PageMode`.

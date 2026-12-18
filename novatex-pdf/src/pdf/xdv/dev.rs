@@ -186,6 +186,13 @@ impl Device {
         self.ts.offset = 0;
     }
 
+    /// Ends a string being shown, staying in the text object.
+    pub fn end_string(&mut self) {
+        if self.motion == Motion::String {
+            self.text_mode();
+        }
+    }
+
     /// pdf_dev_graphics_mode.
     pub fn graphics_mode(&mut self) {
         match self.motion {

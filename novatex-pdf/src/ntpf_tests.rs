@@ -2499,3 +2499,174 @@ fn engine_1_link_with_an_empty_user_action() {
     let annot = &text[start..start + text[start..].find("endobj").unwrap()];
     assert!(!annot.contains("/A ") && !annot.contains("/Subtype") && annot.contains("/Rect ["), "{annot}");
 }
+
+/// PAGE tag 4's whatsits (kinds 1..=5: literal, color stack, set matrix,
+/// save, restore).
+fn whatsit(marks: &mut Marks, h: i32, v: i32, body: impl FnOnce(&mut Writer)) {
+    marks.count += 1;
+    marks.out.u8(4).u32(h as u32).u32(v as u32);
+    body(&mut marks.out);
+}
+
+/// Rules turned by \pdfsetmatrix inside \pdfsave/\pdfrestore, literals in
+/// the three modes (one ending in a comment) and the default color stack
+/// pushed and popped.
+fn tag4_marks(marks: &mut Marks) {
+    whatsit(marks, 100 * PT, 200 * PT, |w| {
+        w.u8(4);
+    });
+    whatsit(marks, 100 * PT, 200 * PT, |w| {
+        w.u8(3).bytes(b"0.866 0.5 -0.5 0.866");
+    });
+    marks.rule(100 * PT, 200 * PT, 50 * PT, 20 * PT);
+    whatsit(marks, 100 * PT, 200 * PT, |w| {
+        w.u8(3).bytes(b"2 0 0 0.5");
+    });
+    marks.rule(130 * PT, 260 * PT, 10 * PT, 10 * PT);
+    whatsit(marks, 100 * PT, 200 * PT, |w| {
+        w.u8(5);
+    });
+    whatsit(marks, 40 * PT, 300 * PT, |w| {
+        w.u8(1).u8(0).bytes(b"0 0 1 rg 0 0 5 5 re f % a comment");
+    });
+    whatsit(marks, 40 * PT, 300 * PT, |w| {
+        w.u8(1).u8(1).bytes(b"0.5 w");
+    });
+    whatsit(marks, 40 * PT, 300 * PT, |w| {
+        w.u8(1).u8(2).bytes(b"[] 0 d");
+    });
+    whatsit(marks, 40 * PT, 320 * PT, |w| {
+        w.u8(2).u32(0).u8(1).bytes(b"1 0 0 rg 1 0 0 RG");
+    });
+    marks.rule(40 * PT, 340 * PT, 30 * PT, 30 * PT);
+    whatsit(marks, 40 * PT, 360 * PT, |w| {
+        w.u8(2).u32(0).u8(2).bytes(b"");
+    });
+}
+
+/// The rectangles (`re`) of a content stream, each as its corners on the
+/// page, following cm, q and Q; text objects are skipped.
+fn placed_rectangles(content: &str) -> Vec<[(f64, f64); 4]> {
+    let mut ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut saved = Vec::new();
+    let mut operands: Vec<f64> = Vec::new();
+    let mut rectangles = Vec::new();
+    let mut in_text = false;
+    for line in content.lines() {
+        let line = line.split('%').next().unwrap();
+        for token in line.split_whitespace() {
+            if in_text {
+                in_text = token != "ET";
+                continue;
+            }
+            if let Ok(number) = token.parse::<f64>() {
+                operands.push(number);
+                continue;
+            }
+            match token {
+                "BT" => in_text = true,
+                "q" => saved.push(ctm),
+                "Q" => ctm = saved.pop().expect("a Q after its q"),
+                "cm" => {
+                    let m: Vec<f64> = operands[operands.len() - 6..].to_vec();
+                    let c = ctm;
+                    ctm = [
+                        m[0] * c[0] + m[1] * c[2],
+                        m[0] * c[1] + m[1] * c[3],
+                        m[2] * c[0] + m[3] * c[2],
+                        m[2] * c[1] + m[3] * c[3],
+                        m[4] * c[0] + m[5] * c[2] + c[4],
+                        m[4] * c[1] + m[5] * c[3] + c[5],
+                    ];
+                }
+                "re" => {
+                    let r: Vec<f64> = operands[operands.len() - 4..].to_vec();
+                    let at = |x: f64, y: f64| (ctm[0] * x + ctm[2] * y + ctm[4], ctm[1] * x + ctm[3] * y + ctm[5]);
+                    rectangles.push([at(r[0], r[1]), at(r[0] + r[2], r[1]), at(r[0], r[1] + r[3]), at(r[0] + r[2], r[1] + r[3])]);
+                }
+                _ => {}
+            }
+            operands.clear();
+        }
+    }
+    assert!(saved.is_empty(), "q and Q balance");
+    rectangles
+}
+
+/// XeTeX mode writes tag 4 with pdfTeX mode's meaning: the same rules
+/// (and the literal's rectangle) land at the same place on the page, the
+/// literals keep their text, a literal's comment ends with it, and the
+/// color stack writes its push and pop.
+#[test]
+#[ignore = "needs TeX Live"]
+fn engine_1_writes_tag_4_as_engine_0() {
+    let mut engine_0 = Job::new(5);
+    engine_0.settings(Settings::default());
+    let mut marks = Marks::default();
+    tag4_marks(&mut marks);
+    engine_0.page(0, &marks, None);
+    engine_0.render(0, 0, 1);
+    let pdf_0 = String::from_utf8_lossy(&engine_0.pdf()).into_owned();
+    let content_0 = pdf_0.split("stream\n").nth(1).unwrap().split("\nendstream").next().unwrap().to_owned();
+    let pdf_1 = xetex_job(Settings::default(), |_| {}, tag4_marks).pdf();
+    dump("engine1-tag4", &pdf_1);
+    let all = readable(&pdf_1);
+    let content_1 = all.split("\n%inflated\n").find(|part| part.contains(" re") && part.contains(" cm")).expect("the page's content").to_owned();
+    let (rects_0, rects_1) = (placed_rectangles(&content_0), placed_rectangles(&content_1));
+    // Engine 1 also has the glyphs' page: its extra rectangles are none.
+    assert_eq!(rects_0.len(), 4, "{content_0}");
+    assert_eq!(rects_1.len(), 4, "{content_1}");
+    // From the top of each page: engine 0's is PAGE's height, engine 1's
+    // xdvipdfmx's A4.
+    let (height_0, height_1) = (55_206_683.0 / 65781.76, 841.89);
+    for (a, b) in rects_0.iter().zip(&rects_1) {
+        for (p, q) in a.iter().zip(b) {
+            assert!((p.0 - q.0).abs() < 0.01 && ((height_0 - p.1) - (height_1 - q.1)).abs() < 0.01, "{a:?} vs {b:?}\n{content_1}");
+        }
+    }
+    for text in ["0 0 1 rg 0 0 5 5 re f % a comment\n", "0.5 w", "[] 0 d", "1 0 0 rg 1 0 0 RG", "0 g 0 G"] {
+        assert!(content_1.contains(text), "{text:?} in {content_1}");
+    }
+    let push = content_1.find("1 0 0 rg 1 0 0 RG").unwrap();
+    assert!(content_1[push..].contains("0 g 0 G"), "the pop writes the stack's previous color");
+}
+
+/// \pdfsetmatrix that is not four numbers is pdfTeX's error in XeTeX mode too.
+#[test]
+#[ignore = "needs TeX Live"]
+fn engine_1_set_matrix_needs_four_numbers() {
+    let job = xetex_job(Settings::default(), |_| {}, |marks| {
+        whatsit(marks, 0, 0, |w| {
+            w.u8(3).bytes(b"1 0 0");
+        });
+    });
+    assert!(matches!(job.run().pop(), Some(Err((8, _)))));
+}
+
+/// A color pushed on page 1 and never popped starts page 2 (the default
+/// stack is a page-start one), also when page 2 is rendered alone.
+#[test]
+#[ignore = "needs TeX Live"]
+fn engine_1_color_stacks_carry_to_the_next_page() {
+    for first in [0, 1] {
+        let mut job = xetex_job(
+            Settings::default(),
+            |job| {
+                let mut marks = Marks::default();
+                marks.rule(0, 10 * PT, 20 * PT, 20 * PT);
+                job.page(1, &marks, None);
+            },
+            |marks| {
+                whatsit(marks, 0, 0, |w| {
+                    w.u8(2).u32(0).u8(1).bytes(b"0 0 1 rg 0 0 1 RG");
+                });
+            },
+        );
+        job.messages.pop();
+        job.render(0, first, 2);
+        let all = readable(&job.pdf());
+        let second = all.split("\n%inflated\n").filter(|part| part.contains(" re f")).last().expect("page 2's content");
+        let color = second.find("0 0 1 rg 0 0 1 RG").unwrap_or_else(|| panic!("{second}"));
+        assert!(color < second.find(" re f").unwrap(), "{second}");
+    }
+}
