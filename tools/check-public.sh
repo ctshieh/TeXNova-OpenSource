@@ -12,7 +12,11 @@ pattern='CR-[0-9]{3}|NOVATEX_CR[0-9]|gen-?3|cleanroom|signoff|R[1-5] |/Volumes/|
 # Known false positives: the fake home folder of the test that checks a
 # font's path never reaches the PDF (novatex-pdf/src/ntpf_tests.rs).
 allowed='secret-home'
-found=$(grep -rniE --exclude-dir=.git --exclude=check-public.sh "$pattern" "$@" | grep -v -e "$allowed" || true)
+# The files git would publish: tracked or new, not ignored (build output
+# such as novatex-pdf/target/ is ignored).
+found=$(cd "$here" && git ls-files -z --cached --others --exclude-standard -- "$@" \
+    | xargs -0 grep -niE "$pattern" -- 2>/dev/null \
+    | grep -v -e "^tools/check-public.sh:" -e "$allowed" || true)
 if [ -n "$found" ]; then
     printf '%s\n' "$found"
     echo "check-public.sh: internal references above; reword them before publishing" >&2
