@@ -1,0 +1,12 @@
+font /usr/local/texlive/2026/texmf-dist/fonts/opentype/public/lm/lmroman10-italic.otf
+name LMRoman10-Italic
+tag NAGICH
+cidset 8000000800012001a0100800204008
+used 0 28 47 50 63 64 66 75 84 98 105 116
+fdref 72
+ffref 73
+csref 75
+wref 74
+w [28[511]47[511]50[460]63[511 358]66[307]75[818]84[511]98[409]105[332]116[464]]
+cidfont <</Type/Font/Subtype/CIDFontType0/BaseFont/NAGICH+LMRoman10-Italic/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor 72 0 R/DW 280/W 74 0 R>>
+descriptor <</Type/FontDescriptor/Ascent 806/Descent -194/StemV 56/CapHeight 806/AvgWidth 548/FontBBox[-458 -290 1386 1125]/ItalicAngle -14.03619385/Flags 70/Style<</Panose<000000000500000000000000>>>/FontName/NAGICH+LMRoman10-Italic/FontFile3 73 0 R/CIDSet 75 0 R>>

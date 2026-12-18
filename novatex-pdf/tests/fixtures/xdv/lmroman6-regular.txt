@@ -1,0 +1,12 @@
+font /usr/local/texlive/2026/texmf-dist/fonts/opentype/public/lm/lmroman6-regular.otf
+name LMRoman6-Regular
+tag SLLGVP
+cidset 8000000000000000000020
+used 0 82
+fdref 84
+ffref 85
+csref 87
+wref 86
+w [82[611]]
+cidfont <</Type/Font/Subtype/CIDFontType0/BaseFont/SLLGVP+LMRoman6-Regular/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor 84 0 R/DW 280/W 86 0 R>>
+descriptor <</Type/FontDescriptor/Ascent 806/Descent -194/StemV 83/CapHeight 806/AvgWidth 664/FontBBox[-515 -298 1647 1125]/ItalicAngle 0/Flags 6/Style<</Panose<000000000500000000000000>>>/FontName/SLLGVP+LMRoman6-Regular/FontFile3 85 0 R/CIDSet 87 0 R>>

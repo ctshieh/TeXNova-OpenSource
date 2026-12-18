@@ -1,0 +1,6 @@
+CMMI10
+KUQJFB
+97 102 122
+97 122 26
+[528 0 0 0 0 489 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 465]
+<</Type/FontDescriptor/CapHeight 683/Ascent 694/Descent -194/ItalicAngle -14.04/StemV 72/Flags 70/FontBBox[-32 -250 1048 750]/FontFile3 26 0 R/CharSet(/a/f/z)/FontName/KUQJFB+CMMI10>>

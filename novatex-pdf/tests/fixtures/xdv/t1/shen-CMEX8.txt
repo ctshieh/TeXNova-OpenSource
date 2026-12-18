@@ -1,0 +1,6 @@
+CMEX8
+IPGMJE
+80
+80 80 635
+[1121]
+<</Type/FontDescriptor/CapHeight 0/Ascent 0/Descent 0/ItalicAngle 0/StemV 77/Flags 6/FontBBox[-27 -2955 1546 771]/FontFile3 635 0 R/CharSet(/summationtext)/FontName/IPGMJE+CMEX8>>

@@ -1,0 +1,12 @@
+font /usr/local/texlive/2026/texmf-dist/fonts/opentype/public/lm/lmroman9-bold.otf
+name LMRoman9-Bold
+tag RHUWVH
+cidset 800000181010000000000000a040
+used 0 27 28 35 43 96 98 105
+fdref 70
+ffref 71
+csref 73
+wref 72
+w [27[893 575]35[657]43[526]96[488]98[467]105[460]]
+cidfont <</Type/Font/Subtype/CIDFontType0/BaseFont/RHUWVH+LMRoman9-Bold/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor 70 0 R/DW 280/W 72 0 R>>
+descriptor <</Type/FontDescriptor/Ascent 806/Descent -194/StemV 117/CapHeight 806/AvgWidth 649/FontBBox[-501 -299 1649 1136]/ItalicAngle 0/Flags 262150/Style<</Panose<000000000800000000000000>>>/FontName/RHUWVH+LMRoman9-Bold/FontFile3 71 0 R/CIDSet 73 0 R>>

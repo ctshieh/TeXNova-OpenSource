@@ -1,0 +1,6 @@
+CMEX10
+GVIUFV
+80
+80 80 32
+[1055]
+<</Type/FontDescriptor/CapHeight 0/Ascent 0/Descent 0/ItalicAngle 0/StemV 47/Flags 6/FontBBox[-24 -2960 1454 772]/FontFile3 32 0 R/CharSet(/summationtext)/FontName/GVIUFV+CMEX10>>

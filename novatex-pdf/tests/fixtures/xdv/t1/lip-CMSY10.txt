@@ -1,0 +1,6 @@
+CMSY10
+MCHPFH
+0 20 21 33 50 106 112
+0 112 50
+[777 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 777 777 0 0 0 0 0 0 0 0 0 0 0 1000 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 666 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 277 0 0 0 0 0 833]
+<</Type/FontDescriptor/CapHeight 683/Ascent 0/Descent 0/ItalicAngle -14.04/StemV 40/Flags 70/FontBBox[-29 -960 1116 775]/FontFile3 50 0 R/CharSet(/minus/lessequal/greaterequal/arrowright/element/bar/radical)/FontName/MCHPFH+CMSY10>>

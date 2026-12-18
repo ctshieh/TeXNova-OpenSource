@@ -1,0 +1,6 @@
+CMR7
+YOKMCN
+43 49 50
+43 50 59
+[877 0 0 0 0 0 569 569]
+<</Type/FontDescriptor/CapHeight 683/Ascent 694/Descent -194/ItalicAngle 0/StemV 79/Flags 6/FontBBox[-27 -250 1122 750]/FontFile3 59 0 R/CharSet(/plus/one/two)/FontName/YOKMCN+CMR7>>

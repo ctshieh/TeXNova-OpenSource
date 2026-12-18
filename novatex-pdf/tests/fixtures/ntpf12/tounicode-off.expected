@@ -1,0 +1,40 @@
+1 0 obj
+<<
+/Font << /F1 4 0 R >>
+/ProcSet [ /PDF /Text ]
+>>
+3 0 obj
+<<
+/Length 48        
+>>
+stream
+BT
+/F1 9.9626 Tf 72 762.791 Td [(AB)20(.)]TJ
+ET
+
+endstream
+4 0 obj
+<<
+/Type /Font
+/Subtype /Type1
+/BaseFont /Helvetica
+/FontDescriptor 7 0 R
+/FirstChar 46
+/LastChar 66
+/Widths 6 0 R
+>>
+6 0 obj
+[278 278 556 556 556 556 556 556 556 556 556 556 278 278 584 584 584 556 1015 667 667]
+7 0 obj
+<<
+/Type /FontDescriptor
+/FontName /Helvetica
+/Flags 32
+/FontBBox [0 -213 1000 712]
+/Ascent 712
+/CapHeight 712
+/Descent -213
+/ItalicAngle 0
+/StemV 93
+/XHeight 523
+>>

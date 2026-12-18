@@ -1,0 +1,12 @@
+font /usr/local/texlive/2026/texmf-dist/fonts/opentype/public/lm/lmroman17-regular.otf
+name LMRoman17-Regular
+tag CBUFMN
+cidset 80000000001000012100080020400080
+used 0 43 63 66 71 84 98 105 120
+fdref 63
+ffref 64
+csref 66
+wref 65
+w [43[406]63[511]66[250]71[576]84[511]98[359]105[354]120[406]]
+cidfont <</Type/Font/Subtype/CIDFontType0/BaseFont/CBUFMN+LMRoman17-Regular/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor 63 0 R/DW 280/W 65 0 R>>
+descriptor <</Type/FontDescriptor/Ascent 805/Descent -195/StemV 18/CapHeight 805/AvgWidth 507/FontBBox[-400 -286 1338 1125]/ItalicAngle 0/Flags 6/Style<</Panose<000000000500000000000000>>>/FontName/CBUFMN+LMRoman17-Regular/FontFile3 64 0 R/CIDSet 66 0 R>>

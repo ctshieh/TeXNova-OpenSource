@@ -1,0 +1,22 @@
+[package]
+name = "novatex-pdf-backend"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+publish = false
+description = "NovaTeX's PDF backend: writes PDF from NTPF page descriptions (pdfTeX mode) and XeTeX pages, as a separate process."
+
+[lib]
+name = "novatex_pdf_backend"
+path = "src/lib.rs"
+
+[[bin]]
+name = "novatex-pdf"
+path = "src/main.rs"
+
+[dependencies]
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std", "opentype-layout", "glyph-names", "variable-fonts"] }
+miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
+
+[profile.release]
+debug = false

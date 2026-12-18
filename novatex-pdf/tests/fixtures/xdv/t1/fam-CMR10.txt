@@ -1,0 +1,6 @@
+CMR10
+ZBJTLU
+40 41 61
+40 61 29
+[388 388 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 777]
+<</Type/FontDescriptor/CapHeight 683/Ascent 694/Descent -194/ItalicAngle 0/StemV 69/Flags 6/FontBBox[-40 -250 1009 750]/FontFile3 29 0 R/CharSet(/parenleft/parenright/equal)/FontName/ZBJTLU+CMR10>>

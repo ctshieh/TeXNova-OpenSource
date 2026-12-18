@@ -1,0 +1,6 @@
+MSBM10
+YXTKLM
+82
+82 82 47
+[722]
+<</Type/FontDescriptor/CapHeight 685/Ascent 0/Descent 0/ItalicAngle 0/StemV 40/Flags 6/FontBBox[-55 -420 2343 920]/FontFile3 47 0 R/CharSet(/R)/FontName/YXTKLM+MSBM10>>

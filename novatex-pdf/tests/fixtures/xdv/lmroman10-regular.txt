@@ -1,0 +1,12 @@
+font /usr/local/texlive/2026/texmf-dist/fonts/opentype/public/lm/lmroman10-regular.otf
+name LMRoman10-Regular
+tag BDKNZV
+cidset 800000080004210121946080804428
+used 0 28 45 50 55 63 66 71 72 75 77 81 82 88 96 105 109 114 116
+fdref 46
+ffref 47
+csref 49
+wref 48
+w [28[500]45[278]50[444]55[306]63[556]66[278]71[625 278]75[833]77[556]81[500 500]88[278]96[392]105[389]109[556]114[722]116[528]]
+cidfont <</Type/Font/Subtype/CIDFontType0/BaseFont/BDKNZV+LMRoman10-Regular/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor 46 0 R/DW 280/W 48 0 R>>
+descriptor <</Type/FontDescriptor/Ascent 806/Descent -194/StemV 69/CapHeight 806/AvgWidth 549/FontBBox[-430 -290 1417 1127]/ItalicAngle 0/Flags 6/Style<</Panose<000000000500000000000000>>>/FontName/BDKNZV+LMRoman10-Regular/FontFile3 47 0 R/CIDSet 49 0 R>>

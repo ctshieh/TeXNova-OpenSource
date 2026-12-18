@@ -1,0 +1,6 @@
+CMR5
+FJMNDL
+50
+50 50 650
+[680]
+<</Type/FontDescriptor/CapHeight 683/Ascent 694/Descent -194/ItalicAngle 0/StemV 89/Flags 6/FontBBox[-10 -250 1304 750]/FontFile3 650 0 R/CharSet(/two)/FontName/FJMNDL+CMR5>>

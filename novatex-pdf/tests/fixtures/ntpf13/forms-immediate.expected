@@ -1,0 +1,136 @@
+fe=1
+1 0 obj
+<<
+/Type /XObject
+/Subtype /Form
+/BBox [0 0 7.527 6.835]
+/FormType 1
+/Matrix [1 0 0 1 0 0]
+/Resources 2 0 R
+/Length 59        
+>>
+stream
+1 0 0 1 0 6.835 cm
+BT
+/F2 9.9626 Tf 0 -6.835 Td [(E)]TJ
+ET
+
+endstream
+2 0 obj
+<<
+/Font << /F2 3 0 R >>
+/ProcSet [ /PDF /Text ]
+>>
+3 0 obj
+<<
+/Type /Font
+/Subtype /Type1
+/BaseFont /QTGMDR+CMBX10
+/FontDescriptor 12 0 R
+/FirstChar 69
+/LastChar 69
+/Widths 10 0 R
+>>
+4 0 obj
+<<
+/Font << /F1 7 0 R >>
+/ProcSet [ /PDF /Text ]
+>>
+5 0 obj
+<<
+/Type /Page
+/Contents 6 0 R
+/Resources 4 0 R
+/MediaBox [0 0 151.472 150.808]
+/Parent 8 0 R
+>>
+6 0 obj
+<<
+/Length 37        
+>>
+stream
+BT
+/F1 9.9626 Tf 72 72 Td [(A)]TJ
+ET
+
+endstream
+7 0 obj
+<<
+/Type /Font
+/Subtype /Type1
+/BaseFont /GBZLEI+CMR10
+/FontDescriptor 14 0 R
+/FirstChar 65
+/LastChar 65
+/Widths 9 0 R
+>>
+8 0 obj
+<<
+/Type /Pages
+/Count 1
+/Kids [5 0 R]
+>>
+9 0 obj
+[750]
+10 0 obj
+[755.6]
+11 0 obj
+<<
+/Length1 1369
+/Length2 5939
+/Length3 0
+/Length 7308      
+>>
+stream … endstream
+12 0 obj
+<<
+/Type /FontDescriptor
+/FontName /QTGMDR+CMBX10
+/Flags 4
+/FontBBox [-56 -250 1164 750]
+/Ascent 694
+/CapHeight 686
+/Descent -194
+/ItalicAngle 0
+/StemV 114
+/XHeight 444
+/CharSet (/E)
+/FontFile 11 0 R
+>>
+13 0 obj
+<<
+/Length1 1363
+/Length2 6034
+/Length3 0
+/Length 7397      
+>>
+stream … endstream
+14 0 obj
+<<
+/Type /FontDescriptor
+/FontName /GBZLEI+CMR10
+/Flags 4
+/FontBBox [-40 -250 1009 750]
+/Ascent 694
+/CapHeight 683
+/Descent -194
+/ItalicAngle 0
+/StemV 69
+/XHeight 431
+/CharSet (/A)
+/FontFile 13 0 R
+>>
+15 0 obj
+<<
+/Type /Catalog
+/Pages 8 0 R
+>>
+16 0 obj
+<<
+/Producer (pdfTeX-1.40.29)
+/Creator (TeX)
+/CreationDate (D:20261221000000Z)
+/ModDate (D:20261221000000Z)
+/Trapped /False
+/PTEX.Fullbanner (This is pdfTeX, Version 3.141592653-2.6-1.40.29 (TeX Live 2026) kpathsea version 6.4.2)
+>>

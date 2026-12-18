@@ -1,0 +1,6 @@
+CMMI10
+CQLVNT
+14 34 58 59 60 62 76 102 103 120 121
+14 121 41
+[444 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 466 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 277 277 777 0 777 0 0 0 0 0 0 0 0 0 0 0 0 0 680 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 489 476 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 571 490]
+<</Type/FontDescriptor/CapHeight 683/Ascent 694/Descent -194/ItalicAngle -14.04/StemV 72/Flags 70/FontBBox[-32 -250 1048 750]/FontFile3 41 0 R/CharSet(/delta/epsilon/period/comma/less/greater/L/f/g/x/y)/FontName/CQLVNT+CMMI10>>

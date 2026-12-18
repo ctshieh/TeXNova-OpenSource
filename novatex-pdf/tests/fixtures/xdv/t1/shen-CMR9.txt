@@ -1,0 +1,6 @@
+CMR9
+PXODRC
+0 1 10 40 41 43 48 49 57 61
+0 61 616
+[642 856 0 0 0 0 0 0 0 0 742 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 399 399 0 799 0 0 0 0 513 513 0 0 0 0 0 0 0 513 0 0 0 799]
+<</Type/FontDescriptor/CapHeight 683/Ascent 694/Descent -194/ItalicAngle 0/StemV 74/Flags 6/FontBBox[-39 -250 1036 750]/FontFile3 616 0 R/CharSet(/Gamma/Delta/Omega/parenleft/parenright/plus/zero/one/nine/equal)/FontName/PXODRC+CMR9>>

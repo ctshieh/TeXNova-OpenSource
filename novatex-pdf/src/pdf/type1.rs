@@ -1,0 +1,741 @@
+//! Original Type 1 font programs and their AFM character names.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use crate::font::Font;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FontResourceError {
+    InvalidPfb,
+    InvalidAfm,
+    MismatchedFontName,
+    InvalidUnicodeMap,
+}
+
+/// A matched TFM, PFB and AFM resource. Glyph widths for PDF come from the
+/// TFM used by the layout engine. The PFB supplies the actual outlines.
+pub struct Type1Font<'a> {
+    pub(crate) font: &'a Font,
+    pub(crate) name: &'a str,
+    pub(crate) bbox: [f64; 4],
+    pub(crate) ascent: f64,
+    pub(crate) descent: f64,
+    pub(crate) cap_height: f64,
+    pub(crate) x_height: Option<f64>,
+    pub(crate) italic_angle: f64,
+    pub(crate) stem_v: f64,
+    pub(crate) flags: u32,
+    /// NTPF 1.3: false for a font the PDF names without its program.
+    pub(crate) embedded: bool,
+    /// NTPF 1.3: \pdfnobuiltintounicode for a font without a program.
+    pub(crate) no_tounicode: bool,
+    pub(crate) names: [Option<&'a str>; 256],
+    pub(crate) segments: Vec<&'a [u8]>,
+    pub(crate) lengths: [usize; 3],
+    /// Whether the PDF embeds the glyphs used only (a map line's `<`),
+    /// not the whole program (`<<`).
+    pub(crate) subset: bool,
+    /// What the program gives every font drawn with it, kept by a caller
+    /// that sends the program again (Type1Font::from_font_file_with).
+    pub(crate) shared: std::sync::Arc<Type1Program>,
+    /// The TFM's name, for \pdfglyphtounicode{tfm:<name>/<glyph>}.
+    pub(crate) tfm: Option<&'a str>,
+    /// The whole font program, for the XeTeX backend's Type 1 to CFF
+    /// conversion.
+    pub(crate) pfb: &'a [u8],
+    /// `names` come from the map line's encoding file.
+    pub(crate) map_encoding: bool,
+    /// That file's vector name (`/Name [`), for xdvipdfmx's ToUnicode.
+    pub(crate) encoding_name: Option<&'a str>,
+}
+
+/// What a Type 1 program (with its encoding file) gives every font drawn
+/// with it, whatever the TFM: the clear text's and private dictionary's
+/// values, the parsed program for subsetting, the program compressed whole,
+/// and the last subset written. A caller that sends the same program again
+/// keeps it (`Type1Font::shared_program`) and hands it back.
+#[derive(Default)]
+pub struct Type1Program {
+    parsed: Option<ParsedProgram>,
+    pub(crate) packed: std::sync::OnceLock<Vec<u8>>,
+    pub(crate) program: std::sync::OnceLock<Option<super::subset::Program>>,
+    /// The last subset written, by its glyph names: a later PDF of the
+    /// same glyphs reuses it.
+    pub(crate) last_subset: std::sync::Mutex<Option<(Vec<String>, std::sync::Arc<super::subset::Subset>)>>,
+}
+
+/// from_font_file's reading of the program, as byte ranges of the clear
+/// text (or, for a glyph name from the encoding file, of that file).
+struct ParsedProgram {
+    name: (u32, u32),
+    bbox: [f64; 4],
+    italic_angle: f64,
+    stem_v: f64,
+    names: [Option<(bool, u32, u32)>; 256],
+    encoding_name: Option<(u32, u32)>,
+}
+
+impl<'a> Type1Font<'a> {
+    /// The same resource for other metrics: an expanded font (NTPF 1.3),
+    /// which shows its base font's glyphs and never makes a dictionary.
+    pub(crate) fn derived(&self, font: &'a Font) -> Self {
+        Self {
+            font,
+            name: self.name,
+            bbox: self.bbox,
+            ascent: self.ascent,
+            descent: self.descent,
+            cap_height: self.cap_height,
+            x_height: self.x_height,
+            italic_angle: self.italic_angle,
+            stem_v: self.stem_v,
+            flags: self.flags,
+            embedded: self.embedded,
+            no_tounicode: self.no_tounicode,
+            names: self.names,
+            segments: self.segments.clone(),
+            lengths: self.lengths,
+            subset: self.subset,
+            shared: self.shared.clone(),
+            tfm: self.tfm,
+            pfb: self.pfb,
+            map_encoding: self.map_encoding,
+            encoding_name: self.encoding_name,
+        }
+    }
+
+    /// What this font's program gives every font drawn with it, for
+    /// `from_font_file_with`.
+    pub fn shared_program(&self) -> std::sync::Arc<Type1Program> {
+        self.shared.clone()
+    }
+
+    /// The font embedded whole, as a map line's `<<` asks.
+    pub fn embed_whole(mut self) -> Self {
+        self.subset = false;
+        self
+    }
+
+    /// The subset of the glyphs `shown`, from the last one when it has
+    /// the same glyphs and its tag is still free in this PDF (`taken`).
+    /// None when the program cannot be parsed for subsetting.
+    pub(crate) fn subset_for(
+        &self,
+        shown: &std::collections::BTreeSet<&str>,
+        codes: &[(u8, &str)],
+        taken: &mut std::collections::HashSet<String>,
+    ) -> Option<std::sync::Arc<super::subset::Subset>> {
+        if !self.subset {
+            return None;
+        }
+        let program = self.shared.program.get_or_init(|| super::subset::Program::parse(&self.segments, self.lengths)).as_ref()?;
+        let mut last = self.shared.last_subset.lock().unwrap();
+        if let Some((names, subset)) = last.as_ref() {
+            let tag = subset.name.split('+').next().unwrap_or("");
+            // Only when a new subset would get the same tag: the output
+            // must not depend on what was written before.
+            if names.len() == shown.len() && names.iter().zip(shown).all(|(a, b)| a == b) && program.next_tag(shown, taken) == tag {
+                taken.insert(tag.to_owned());
+                return Some(subset.clone());
+            }
+        }
+        let subset = std::sync::Arc::new(program.subset(shown, codes, taken));
+        *last = Some((shown.iter().map(|name| (*name).to_owned()).collect(), subset.clone()));
+        Some(subset)
+    }
+
+    /// Names the font's TFM: pdfTeX's ToUnicode looks up
+    /// `tfm:<name>/<glyph>` before the glyph name alone (glyphtounicode.tex
+    /// maps lmmi12's phi1 to U+03C6 that way, against phi1's U+03D5).
+    pub fn with_tfm_name(mut self, name: &'a str) -> Self {
+        self.tfm = Some(name);
+        self
+    }
+
+    pub fn new(font: &'a Font, pfb: &'a [u8], afm: &'a str) -> Result<Self, FontResourceError> {
+        let (segments, lengths) = parse_pfb(pfb)?;
+        let header = std::str::from_utf8(segments[0]).map_err(|_| FontResourceError::InvalidPfb)?;
+        let ps_name = header
+            .split_ascii_whitespace()
+            .skip_while(|&part| part != "/FontName")
+            .nth(1)
+            .and_then(|part| part.strip_prefix('/'))
+            .filter(|name| valid_name(name))
+            .ok_or(FontResourceError::InvalidPfb)?;
+        let mut name = None;
+        let mut bbox = None;
+        let mut ascent = None;
+        let mut descent = None;
+        let mut cap_height = None;
+        let mut x_height = None;
+        let mut italic_angle = 0.0;
+        let mut stem_v = 80.0;
+        let mut fixed = false;
+        let mut in_metrics = false;
+        let mut names = [None; 256];
+        for line in afm.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            match fields.next() {
+                Some("FontName") => name = fields.next().filter(|part| valid_name(part)),
+                Some("FontBBox") => {
+                    let coords = [
+                        afm_number(fields.next())?,
+                        afm_number(fields.next())?,
+                        afm_number(fields.next())?,
+                        afm_number(fields.next())?,
+                    ];
+                    if coords[0] > coords[2] || coords[1] > coords[3] {
+                        return Err(FontResourceError::InvalidAfm);
+                    }
+                    bbox = Some(coords);
+                }
+                Some("Ascender") => ascent = Some(afm_number(fields.next())?),
+                Some("Descender") => descent = Some(afm_number(fields.next())?),
+                Some("CapHeight") => cap_height = Some(afm_number(fields.next())?),
+                Some("XHeight") => x_height = Some(afm_number(fields.next())?),
+                Some("ItalicAngle") => italic_angle = afm_number(fields.next())?,
+                Some("StdVW") => stem_v = afm_number(fields.next())?,
+                Some("IsFixedPitch") => fixed = fields.next() == Some("true"),
+                Some("StartCharMetrics") => in_metrics = true,
+                Some("EndCharMetrics") => in_metrics = false,
+                Some("C" | "CH") if in_metrics => parse_character(line, &mut names)?,
+                _ => {}
+            }
+        }
+        let name = name.ok_or(FontResourceError::InvalidAfm)?;
+        if name != ps_name {
+            return Err(FontResourceError::MismatchedFontName);
+        }
+        let bbox = bbox.ok_or(FontResourceError::InvalidAfm)?;
+        let ascent = ascent.unwrap_or(bbox[3]);
+        let descent = descent.unwrap_or(bbox[1]);
+        let cap_height = cap_height.unwrap_or(ascent);
+        // The explicit PDF Encoding retains TeX-specific glyph slots.
+        let flags = 4 | u32::from(fixed) | if italic_angle != 0.0 { 64 } else { 0 };
+        Ok(Self {
+            font,
+            name,
+            bbox,
+            ascent,
+            descent,
+            cap_height,
+            x_height,
+            italic_angle,
+            stem_v,
+            flags,
+            embedded: true,
+            no_tounicode: false,
+            names,
+            segments,
+            lengths,
+            subset: true,
+            shared: std::sync::Arc::default(),
+            tfm: None,
+            pfb,
+            map_encoding: false,
+            encoding_name: None,
+        })
+    }
+}
+
+impl<'a> Type1Font<'a> {
+    /// A font as pdfTeX writes it from a map entry, without an AFM
+    /// (writefont.c and writet1.c): the descriptor's FontBBox and
+    /// ItalicAngle come from the font program's clear text and StemV from
+    /// /StdVW in its private dictionary; Ascent, CapHeight and Descent are
+    /// the TFM's height of `h` and `H` and depth of `y`, XHeight its
+    /// x-height. Glyph names come from the map line's encoding file when it
+    /// has one (`ReEncodeFont`), otherwise from the font's own /Encoding.
+    pub fn from_font_file(font: &'a Font, pfb: &'a [u8], encoding: Option<&'a str>) -> Result<Self, FontResourceError> {
+        Self::from_font_file_with(font, pfb, encoding, None)
+    }
+
+    /// `from_font_file` with what an earlier call for the same `pfb` and
+    /// `encoding` bytes parsed (`shared_program`), so the program is read,
+    /// decrypted and subset once per process rather than once per PDF.
+    pub fn from_font_file_with(
+        font: &'a Font,
+        pfb: &'a [u8],
+        encoding: Option<&'a str>,
+        known: Option<&std::sync::Arc<Type1Program>>,
+    ) -> Result<Self, FontResourceError> {
+        let (segments, lengths) = parse_pfb(pfb)?;
+        let clear = std::str::from_utf8(segments[0]).map_err(|_| FontResourceError::InvalidPfb)?;
+        let shared = match known.filter(|known| known.parsed.is_some()) {
+            Some(known) => known.clone(),
+            None => std::sync::Arc::new(Type1Program { parsed: Some(Self::parse_clear(clear, &segments, encoding)?), ..Type1Program::default() }),
+        };
+        let held = shared.clone();
+        let parsed = held.parsed.as_ref().unwrap();
+        let in_clear = |(start, end): (u32, u32)| &clear[start as usize..end as usize];
+        let mut names = [None; 256];
+        for (slot, place) in names.iter_mut().zip(&parsed.names) {
+            *slot = place.map(|(from_encoding, start, end)| match (from_encoding, encoding) {
+                (true, Some(text)) => &text[start as usize..end as usize],
+                _ => in_clear((start, end)),
+            });
+        }
+        let name = in_clear(parsed.name);
+        let (bbox, italic_angle, stem_v) = (parsed.bbox, parsed.italic_angle, parsed.stem_v);
+        // divide_scaled(x, pdf_font_size, 3): thousandths of the size as
+        // pdf_use_font stores it, rounded to 6 decimals of a bp and back
+        // to sp (655358 for 10pt), which moves values just under a half.
+        let size = super::font_size(font).1.max(1);
+        let thousandths = |value: i32| super::divide_scaled(i64::from(value), size, 3).0 as f64;
+        let height = |code: u8| font.glyph(code).map_or(0, |metrics| metrics.height);
+        let depth = |code: u8| font.glyph(code).map_or(0, |metrics| metrics.depth);
+        Ok(Self {
+            font,
+            name,
+            bbox,
+            ascent: thousandths(height(b'h')),
+            descent: -thousandths(depth(b'y')),
+            cap_height: thousandths(height(b'H')),
+            x_height: Some(thousandths(font.parameter(5).unwrap_or(0))),
+            italic_angle,
+            stem_v,
+            flags: 4,
+            embedded: true,
+            no_tounicode: false,
+            names,
+            segments,
+            lengths,
+            subset: true,
+            shared,
+            tfm: None,
+            pfb,
+            map_encoding: encoding.is_some(),
+            encoding_name: parsed.encoding_name.zip(encoding).map(|((start, end), text)| &text[start as usize..end as usize]),
+        })
+    }
+
+    /// What `from_font_file` reads from the program's clear text, its
+    /// private dictionary and the encoding file, as offsets into them.
+    fn parse_clear(clear: &str, segments: &[&[u8]], encoding: Option<&str>) -> Result<ParsedProgram, FontResourceError> {
+        let words: Vec<&str> = clear.split(|c: char| c.is_ascii_whitespace() || matches!(c, '{' | '}' | '[' | ']')).filter(|word| !word.is_empty()).collect();
+        let after = |key: &str| words.iter().position(|word| *word == key).map(|index| &words[index + 1..]);
+        let name = after("/FontName")
+            .and_then(|rest| rest.first())
+            .and_then(|word| word.strip_prefix('/'))
+            .filter(|name| valid_name(name))
+            .ok_or(FontResourceError::InvalidPfb)?;
+        let number = |word: &str| word.parse::<f64>().ok().filter(|value| value.is_finite());
+        let bbox = after("/FontBBox")
+            .and_then(|rest| {
+                let values: Vec<f64> = rest.iter().take(4).filter_map(|word| number(word)).collect();
+                <[f64; 4]>::try_from(values).ok()
+            })
+            .ok_or(FontResourceError::InvalidPfb)?;
+        let italic_angle = after("/ItalicAngle").and_then(|rest| number(rest.first()?)).unwrap_or(0.0).round();
+        let mut names: [Option<&str>; 256] = [None; 256];
+        match encoding {
+            Some(text) => encoding_vector(text, &mut names)?,
+            None => {
+                // dup <code> /<name> put, where a name also ends the
+                // number before it ("dup 0/uni7D00 put", FontForge).
+                let tokens: Vec<&str> = words
+                    .iter()
+                    .flat_map(|word| match word.find('/') {
+                        Some(slash) if slash > 0 => vec![&word[..slash], &word[slash..]],
+                        _ => vec![*word],
+                    })
+                    .collect();
+                for window in tokens.windows(4) {
+                    if let ["dup", code, glyph, "put"] = window {
+                        if let (Ok(code), Some(glyph)) = (code.parse::<u8>(), glyph.strip_prefix('/')) {
+                            if valid_name(glyph) {
+                                names[usize::from(code)] = Some(glyph);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let private = decrypt_eexec(segments.get(1).copied().unwrap_or_default());
+        let stem_v = std_vw(&private).unwrap_or(0.0);
+        let offset = |part: &str, base: &str| {
+            let start = part.as_ptr() as usize - base.as_ptr() as usize;
+            (start as u32, (start + part.len()) as u32)
+        };
+        let within = |part: &str, base: &str| {
+            let at = part.as_ptr() as usize;
+            at >= base.as_ptr() as usize && at + part.len() <= base.as_ptr() as usize + base.len()
+        };
+        let mut places = [None; 256];
+        for (place, name) in places.iter_mut().zip(names) {
+            *place = name.map(|name| match encoding {
+                Some(text) if within(name, text) => {
+                    let (start, end) = offset(name, text);
+                    (true, start, end)
+                }
+                _ => {
+                    let (start, end) = offset(name, clear);
+                    (false, start, end)
+                }
+            });
+        }
+        let encoding_name = encoding.and_then(|text| {
+            let before = &text[..text.find('[')?];
+            let name = before.lines().filter(|line| !line.trim_start().starts_with('%')).flat_map(str::split_whitespace).filter_map(|token| token.strip_prefix('/')).last()?;
+            Some(offset(name, text))
+        });
+        Ok(ParsedProgram { name: offset(name, clear), bbox, italic_angle, stem_v, names: places, encoding_name })
+    }
+}
+
+impl<'a> Type1Font<'a> {
+    /// NTPF 1.3: a Type 1 font the PDF names without embedding a program
+    /// (a map line without a font file, as for the standard 14 fonts).
+    /// The descriptor's metrics come from the TFM: Ascent, CapHeight and
+    /// Descent from `h`, `H` and `y`, XHeight the x-height, StemV a third
+    /// of the width of `.`, FontBBox [0 Descent quad max(Ascent,
+    /// CapHeight)], ItalicAngle 0; Flags the map line's, else the standard
+    /// font's, else 34. Glyph names come from the encoding file only.
+    pub(crate) fn named(
+        font: &'a Font,
+        ps_name: &'a str,
+        flags: Option<i32>,
+        encoding: Option<&'a str>,
+        no_tounicode: bool,
+    ) -> Result<Self, FontResourceError> {
+        if !valid_name(ps_name) {
+            return Err(FontResourceError::InvalidPfb);
+        }
+        let mut names = [None; 256];
+        if let Some(text) = encoding {
+            encoding_vector(text, &mut names)?;
+        }
+        let size = super::font_size(font).1.max(1);
+        let thousandths = |value: i32| super::divide_scaled(i64::from(value), size, 3).0 as f64;
+        let height = |code: u8| font.glyph(code).map_or(0, |metrics| metrics.height);
+        let depth = |code: u8| font.glyph(code).map_or(0, |metrics| metrics.depth);
+        let width = |code: u8| font.glyph(code).map_or(0, |metrics| metrics.width);
+        let ascent = thousandths(height(b'h'));
+        let cap_height = thousandths(height(b'H'));
+        let descent = (-thousandths(depth(b'y'))).min(0.0);
+        let quad = thousandths(font.parameter(6).unwrap_or(0));
+        let flags = match flags {
+            Some(flags) => flags as u32,
+            None => standard_flags(ps_name).unwrap_or(34),
+        };
+        Ok(Self {
+            font,
+            name: ps_name,
+            bbox: [0.0, descent, quad, ascent.max(cap_height)],
+            ascent,
+            descent,
+            cap_height,
+            x_height: Some(thousandths(font.parameter(5).unwrap_or(0))),
+            italic_angle: 0.0,
+            stem_v: thousandths(width(b'.') / 3),
+            flags,
+            embedded: false,
+            no_tounicode,
+            names,
+            segments: Vec::new(),
+            lengths: [0; 3],
+            subset: false,
+            shared: std::sync::Arc::default(),
+            tfm: None,
+            pfb: &[],
+            map_encoding: encoding.is_some(),
+            encoding_name: None,
+        })
+    }
+}
+
+/// The /Flags pdfTeX gives a standard 14 font named without its program
+/// and without flags in its map line.
+fn standard_flags(ps_name: &str) -> Option<u32> {
+    const FORCE_BOLD: u32 = 1 << 18;
+    Some(match ps_name {
+        "Courier" => 35,
+        "Courier-Bold" => 35 | FORCE_BOLD,
+        "Courier-Oblique" => 99,
+        "Courier-BoldOblique" => 99 | FORCE_BOLD,
+        "Helvetica" => 32,
+        "Helvetica-Bold" => 32 | FORCE_BOLD,
+        "Helvetica-Oblique" => 96,
+        "Helvetica-BoldOblique" => 96 | FORCE_BOLD,
+        "Times-Roman" => 34,
+        "Times-Bold" => 34 | FORCE_BOLD,
+        "Times-Italic" => 98,
+        "Times-BoldItalic" => 98 | FORCE_BOLD,
+        "Symbol" | "ZapfDingbats" => 4,
+        _ => return None,
+    })
+}
+
+/// The names of a PostScript encoding vector, `/Name [ /a /b … ] def`.
+fn encoding_vector<'a>(text: &'a str, names: &mut [Option<&'a str>; 256]) -> Result<(), FontResourceError> {
+    let body = text
+        .lines()
+        .map(|line| line.split('%').next().unwrap_or(""))
+        .collect::<Vec<_>>();
+    let mut code = 0_usize;
+    let mut open = false;
+    for line in body {
+        for word in line.split_ascii_whitespace() {
+            let mut word = word;
+            if !open {
+                let Some(index) = word.find('[') else { continue };
+                open = true;
+                word = &word[index + 1..];
+            }
+            if word.starts_with(']') {
+                return if code == 256 { Ok(()) } else { Err(FontResourceError::InvalidPfb) };
+            }
+            for glyph in word.split('/').filter(|part| !part.is_empty()) {
+                let glyph = glyph.trim_end_matches(']');
+                if code >= 256 {
+                    return Err(FontResourceError::InvalidPfb);
+                }
+                if glyph != ".notdef" && valid_name(glyph) {
+                    names[code] = Some(glyph);
+                }
+                code += 1;
+            }
+            if word.ends_with(']') {
+                return if code == 256 { Ok(()) } else { Err(FontResourceError::InvalidPfb) };
+            }
+        }
+    }
+    Err(FontResourceError::InvalidPfb)
+}
+
+/// eexec decryption (Type 1 spec §7.2), the 4 lead bytes dropped.
+fn decrypt_eexec(data: &[u8]) -> Vec<u8> {
+    let mut r: u16 = 55665;
+    let mut plain = Vec::with_capacity(data.len());
+    for &cipher in data {
+        plain.push(cipher ^ (r >> 8) as u8);
+        r = (u16::from(cipher).wrapping_add(r)).wrapping_mul(52845).wrapping_add(22719);
+    }
+    plain.drain(..plain.len().min(4));
+    plain
+}
+
+fn std_vw(private: &[u8]) -> Option<f64> {
+    let index = private.windows(6).position(|window| window == b"/StdVW")?;
+    let rest = &private[index + 6..];
+    let text: String = rest
+        .iter()
+        .take(40)
+        .map(|&byte| byte as char)
+        .skip_while(|c| !(c.is_ascii_digit() || *c == '-' || *c == '.'))
+        .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '.')
+        .collect();
+    text.parse().ok()
+}
+
+pub(super) fn parse_pfb(data: &[u8]) -> Result<(Vec<&[u8]>, [usize; 3]), FontResourceError> {
+    let mut position = 0;
+    let mut stage = 0;
+    let mut segments = Vec::new();
+    let mut lengths = [0usize; 3];
+    loop {
+        let header = data
+            .get(position..position + 2)
+            .ok_or(FontResourceError::InvalidPfb)?;
+        let [0x80, kind] = header else {
+            return Err(FontResourceError::InvalidPfb);
+        };
+        position += 2;
+        match (*kind, stage) {
+            (1, 0 | 2) => {}
+            (2, 0 | 1) => stage = 1,
+            (1, 1) => stage = 2,
+            (3, 1 | 2) if position == data.len() && lengths[0] != 0 && lengths[1] != 0 => {
+                return Ok((segments, lengths))
+            }
+            _ => return Err(FontResourceError::InvalidPfb),
+        }
+        let size = data
+            .get(position..position + 4)
+            .ok_or(FontResourceError::InvalidPfb)?;
+        let size = u32::from_le_bytes(size.try_into().unwrap()) as usize;
+        position += 4;
+        let end = position
+            .checked_add(size)
+            .ok_or(FontResourceError::InvalidPfb)?;
+        segments.push(
+            data.get(position..end)
+                .ok_or(FontResourceError::InvalidPfb)?,
+        );
+        lengths[stage] += size;
+        position = end;
+    }
+}
+
+fn afm_number(field: Option<&str>) -> Result<f64, FontResourceError> {
+    field
+        .and_then(|text| text.parse::<f64>().ok())
+        .filter(|number| number.is_finite() && number.abs() <= 1_000_000.0)
+        .ok_or(FontResourceError::InvalidAfm)
+}
+
+fn parse_character<'a>(
+    line: &'a str,
+    names: &mut [Option<&'a str>; 256],
+) -> Result<(), FontResourceError> {
+    let mut code = None;
+    let mut name = None;
+    for field in line.split(';') {
+        let mut words = field.split_ascii_whitespace();
+        match words.next() {
+            Some("C") => code = words.next().and_then(|value| value.parse::<u8>().ok()),
+            Some("CH") => {
+                code = words
+                    .next()
+                    .and_then(|value| value.strip_prefix('<')?.strip_suffix('>'))
+                    .and_then(|value| u8::from_str_radix(value, 16).ok());
+            }
+            Some("N") => name = words.next().filter(|name| valid_name(name)),
+            _ => {}
+        }
+    }
+    if let Some(code) = code {
+        let name = name.ok_or(FontResourceError::InvalidAfm)?;
+        let slot = &mut names[usize::from(code)];
+        if slot.is_some_and(|existing| existing != name) {
+            return Err(FontResourceError::InvalidAfm);
+        }
+        *slot = Some(name);
+    }
+    Ok(())
+}
+
+fn valid_name(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-'))
+}
+
+/// Unicode glyph-name mappings supplied by the host, normally TeX Live's
+/// glyphtounicode.tex. Values are encoded as UTF-16BE in the PDF CMap.
+#[derive(Default)]
+pub struct GlyphUnicode<'a> {
+    mappings: HashMap<&'a str, String>,
+    /// Whether ToUnicode is generated at all (\pdfgentounicode), so that
+    /// names outside the table are read as uniXXXX and uXXXX names.
+    enabled: bool,
+}
+
+impl<'a> GlyphUnicode<'a> {
+    pub fn from_tex(text: &'a str) -> Result<Self, FontResourceError> {
+        let mut mappings = HashMap::new();
+        for line in text.lines() {
+            let Some(line) = line.trim_start().strip_prefix("\\pdfglyphtounicode{") else {
+                continue;
+            };
+            let (name, value) = line
+                .split_once("}{")
+                .ok_or(FontResourceError::InvalidUnicodeMap)?;
+            let (value, _) = value
+                .split_once('}')
+                .ok_or(FontResourceError::InvalidUnicodeMap)?;
+            if let Some(hex) = unicode_hex(value)? {
+                mappings.insert(name, hex);
+            }
+        }
+        Ok(Self { mappings, enabled: true })
+    }
+
+    /// The pairs \pdfglyphtounicode stored (pdftex.web glyph_to_unicode),
+    /// later ones replacing earlier ones; values that are not hexadecimal
+    /// code points are left out.
+    pub fn from_pairs(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        let mappings = pairs
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, unicode_hex(value).ok()??)))
+            .collect();
+        Self { mappings, enabled: true }
+    }
+
+    /// set_glyph_unicode (pdfTeX's tounicode.c): the text after the first
+    /// dot is dropped; components joined by '_' map one after another;
+    /// a name the table lacks is read as uniXXXX[XXXX…] or uXXXX[XX].
+    /// tounicode.c: a `tfm:<tfm>/<glyph>` entry first, then the glyph name.
+    pub(crate) fn get_for(&self, tfm: Option<&str>, name: &str) -> Option<std::borrow::Cow<'_, str>> {
+        if !self.enabled {
+            return None;
+        }
+        if let Some(tfm) = tfm {
+            if let Some(hex) = self.mappings.get(format!("tfm:{tfm}/{name}").as_str()) {
+                return Some(hex.as_str().into());
+            }
+        }
+        self.get(name)
+    }
+
+    /// Whether \pdfgentounicode asks for ToUnicode maps.
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<std::borrow::Cow<'_, str>> {
+        if !self.enabled {
+            return None;
+        }
+        let name = name.split('.').next().unwrap_or_default();
+        if name.is_empty() {
+            return None;
+        }
+        if name.contains('_') {
+            let mut joined = String::new();
+            for part in name.split('_') {
+                joined.push_str(&self.get(part)?);
+            }
+            return Some(joined.into());
+        }
+        if let Some(hex) = self.mappings.get(name) {
+            return Some(hex.as_str().into());
+        }
+        let valid = |scalar: u32| scalar <= 0x10FFFF && !(0xD800..=0xDFFF).contains(&scalar);
+        let hex = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte));
+        if let Some(digits) = name.strip_prefix("uni") {
+            if digits.is_empty() || digits.len() % 4 != 0 || !hex(digits) {
+                return None;
+            }
+            let units: Vec<u32> = digits
+                .as_bytes()
+                .chunks(4)
+                .map(|chunk| u32::from_str_radix(std::str::from_utf8(chunk).unwrap(), 16).unwrap())
+                .collect();
+            return units.iter().all(|&unit| valid(unit)).then(|| digits.to_owned().into());
+        }
+        if let Some(digits) = name.strip_prefix('u') {
+            if !(4..=6).contains(&digits.len()) || !hex(digits) {
+                return None;
+            }
+            let scalar = u32::from_str_radix(digits, 16).ok().filter(|&scalar| valid(scalar))?;
+            return unicode_hex(&format!("{scalar:X}")).ok().flatten().map(Into::into);
+        }
+        None
+    }
+}
+
+/// UTF-16 hex for a \pdfglyphtounicode value of space-separated code
+/// points; None when it maps to nothing.
+fn unicode_hex(value: &str) -> Result<Option<String>, FontResourceError> {
+    let mut unicode = Vec::new();
+    for number in value.split_ascii_whitespace() {
+        let scalar = u32::from_str_radix(number, 16).map_err(|_| FontResourceError::InvalidUnicodeMap)?;
+        if let Ok(unit) = u16::try_from(scalar) {
+            unicode.push(unit);
+        } else {
+            let scalar = char::from_u32(scalar).ok_or(FontResourceError::InvalidUnicodeMap)?;
+            unicode.extend_from_slice(scalar.encode_utf16(&mut [0u16; 2]));
+        }
+    }
+    if !unicode.is_empty() && char::decode_utf16(unicode.iter().copied()).all(|part| part.is_ok()) {
+        let mut hex = String::new();
+        for unit in unicode {
+            write!(hex, "{unit:04X}").unwrap();
+        }
+        return Ok(Some(hex));
+    }
+    Ok(None)
+}

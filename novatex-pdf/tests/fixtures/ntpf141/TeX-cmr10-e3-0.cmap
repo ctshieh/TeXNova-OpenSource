@@ -1,0 +1,47 @@
+%!PS-Adobe-3.0 Resource-CMap
+%%DocumentNeededResources: ProcSet (CIDInit)
+%%IncludeResource: ProcSet (CIDInit)
+%%BeginResource: CMap (TeX-cmr10-e3-0)
+%%Title: (TeX-cmr10-e3-0 TeX cmr10-e3 0)
+%%Version: 1.000
+%%EndComments
+/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo
+<< /Registry (TeX)
+/Ordering (cmr10-e3)
+/Supplement 0
+>> def
+/CMapName /TeX-cmr10-e3-0 def
+/CMapType 2 def
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+0 beginbfrange
+endbfrange
+16 beginbfchar
+<40> <3080>
+<41> <3082>
+<42> <3084>
+<43> <3086>
+<44> <3088>
+<45> <308A>
+<46> <308C>
+<47> <308E>
+<48> <3090>
+<49> <3092>
+<4A> <3094>
+<4B> <3096>
+<4C> <3098>
+<4D> <309A>
+<4E> <309C>
+<4F> <309E>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+%%EndResource
+%%EOF
+

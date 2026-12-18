@@ -1,0 +1,6 @@
+CMMI7
+DNQFDP
+120
+120 120 62
+[647]
+<</Type/FontDescriptor/CapHeight 683/Ascent 694/Descent -194/ItalicAngle -14.04/StemV 81/Flags 70/FontBBox[-1 -250 1171 750]/FontFile3 62 0 R/CharSet(/x)/FontName/DNQFDP+CMMI7>>

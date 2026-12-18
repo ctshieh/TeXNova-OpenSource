@@ -1,0 +1,166 @@
+1 0 obj
+<< /S /GoTo /D (sec) >>
+2 0 obj
+<<
+/D [31 0 R /Fit]
+>>
+3 0 obj
+<<
+/Title 4 0 R
+/A 1 0 R
+/Parent 33 0 R
+/Next 11 0 R
+/First 7 0 R
+/Last 7 0 R
+/Count -1
+>>
+4 0 obj
+(Intro (a) \\ b)
+5 0 obj
+<< /S /GoTo /D 6 0 R >>
+6 0 obj
+[31 0 R /Fit]
+7 0 obj
+<<
+/Title 8 0 R
+/A 5 0 R
+/Parent 3 0 R
+>>
+8 0 obj
+(already)
+9 0 obj
+<< /S /GoTo /D [10 0 R /Fit] >>
+10 0 obj
+<<
+/Type /Page
+/Contents 28 0 R
+/Resources 27 0 R
+/MediaBox [0 0 144 144]
+/Parent 29 0 R
+>>
+11 0 obj
+<<
+/Title 12 0 R
+/A 9 0 R
+/Parent 33 0 R
+/Prev 3 0 R
+/Next 14 0 R
+>>
+12 0 obj
+<FEFF0041>
+13 0 obj
+<< /S /URI /URI (http://x) >>
+14 0 obj
+<<
+/Title 15 0 R
+/A 13 0 R
+/Parent 33 0 R
+/Prev 11 0 R
+/Next 17 0 R
+>>
+15 0 obj
+(Plain)
+16 0 obj
+<< /F (f.pdf) /NewWindow true /S /GoToR /D (x) >>
+17 0 obj
+<<
+/Title 18 0 R
+/A 16 0 R
+/Parent 33 0 R
+/Prev 14 0 R
+/Next 20 0 R
+>>
+18 0 obj
+(T)
+19 0 obj
+<< /F (f.pdf) /NewWindow false /S /GoToR /D [1 /FitH 3] >>
+20 0 obj
+<<
+/Title 21 0 R
+/A 19 0 R
+/Parent 33 0 R
+/Prev 17 0 R
+/Next 24 0 R
+>>
+21 0 obj
+(T2)
+22 0 obj
+<< /S /GoTo /D (a b) >>
+23 0 obj
+[10 0 R /Fit]
+24 0 obj
+<<
+/Title 25 0 R
+/A 22 0 R
+/Parent 33 0 R
+/Prev 20 0 R
+>>
+25 0 obj
+(Sp)ace)
+26 0 obj
+<< /S /GoTo /D [10 0 R /Fit] >>
+27 0 obj
+<<
+/ProcSet [ /PDF ]
+>>
+28 0 obj
+<<
+/Length 0         
+>>
+stream … endstream
+29 0 obj
+<<
+/Type /Pages
+/Count 2
+/Kids [10 0 R 31 0 R]
+>>
+30 0 obj
+<<
+/ProcSet [ /PDF ]
+>>
+31 0 obj
+<<
+/Type /Page
+/Contents 32 0 R
+/Resources 30 0 R
+/MediaBox [0 0 144 144]
+/Parent 29 0 R
+>>
+32 0 obj
+<<
+/Length 0         
+>>
+stream … endstream
+33 0 obj
+<<
+/Type /Outlines
+/First 3 0 R
+/Last 24 0 R
+/Count 6
+>>
+34 0 obj
+<<
+/Names [(a b) 23 0 R (sec) 2 0 R]
+/Limits [(a b) (sec)]
+>>
+35 0 obj
+<<
+/Dests 34 0 R
+>>
+36 0 obj
+<<
+/Type /Catalog
+/Pages 29 0 R
+/Outlines 33 0 R
+/Names 35 0 R
+/OpenAction 26 0 R
+>>
+37 0 obj
+<<
+/Producer (pdfTeX-1.40.29)
+/Creator (TeX)
+/CreationDate (D:20261221000000Z)
+/ModDate (D:20261221000000Z)
+/Trapped /False
+/PTEX.Fullbanner (This is pdfTeX, Version 3.141592653-2.6-1.40.29 (TeX Live 2026) kpathsea version 6.4.2)
+>>

@@ -1,0 +1,107 @@
+before: 1
+link: 2
+after box: 3
+after ship: 11
+1 0 obj
+(probe)
+2 0 obj
+<<
+/Type /Annot
+/Rect [72 83.208 111.851 90.126]
+/A << /S /URI /URI (x) >>
+>>
+3 0 obj
+(probe)
+4 0 obj
+<<
+/Font << /F1 7 0 R >>
+/ProcSet [ /PDF /Text ]
+>>
+5 0 obj
+<<
+/Type /Page
+/Contents 6 0 R
+/Resources 4 0 R
+/MediaBox [0 0 183.851 162.126]
+/Parent 10 0 R
+/Annots [ 2 0 R 8 0 R 9 0 R ]
+>>
+6 0 obj
+<<
+/Length 106       
+>>
+stream
+BT
+/F1 9.9626 Tf 72 83.208 Td [(aaa)-833(bbb)]TJ 0 -6.919 Td [(ccc)-1000(ddd)]TJ 0 -4.289 Td [(eee)]TJ
+ET
+
+endstream
+7 0 obj
+<<
+/Type /Font
+/Subtype /Type1
+/BaseFont /TVKQHY+CMR10
+/FontDescriptor 14 0 R
+/FirstChar 97
+/LastChar 101
+/Widths 12 0 R
+>>
+8 0 obj
+<<
+/Type /Annot
+/Rect [72 76.289 111.851 83.208]
+/A << /S /URI /URI (x) >>
+>>
+9 0 obj
+<<
+/Type /Annot
+/Rect [72 72 85.284 76.289]
+/A << /S /URI /URI (x) >>
+>>
+10 0 obj
+<<
+/Type /Pages
+/Count 1
+/Kids [5 0 R]
+>>
+11 0 obj
+(probe)
+12 0 obj
+[500 555.6 444.4 555.6 444.4]
+13 0 obj
+<<
+/Length1 1421
+/Length2 8107
+/Length3 0
+/Length 9528      
+>>
+stream … endstream
+14 0 obj
+<<
+/Type /FontDescriptor
+/FontName /TVKQHY+CMR10
+/Flags 4
+/FontBBox [-40 -250 1009 750]
+/Ascent 694
+/CapHeight 683
+/Descent -194
+/ItalicAngle 0
+/StemV 69
+/XHeight 431
+/CharSet (/a/b/c/d/e)
+/FontFile 13 0 R
+>>
+15 0 obj
+<<
+/Type /Catalog
+/Pages 10 0 R
+>>
+16 0 obj
+<<
+/Producer (pdfTeX-1.40.29)
+/Creator (TeX)
+/CreationDate (D:20261221000000Z)
+/ModDate (D:20261221000000Z)
+/Trapped /False
+/PTEX.Fullbanner (This is pdfTeX, Version 3.141592653-2.6-1.40.29 (TeX Live 2026) kpathsea version 6.4.2)
+>>

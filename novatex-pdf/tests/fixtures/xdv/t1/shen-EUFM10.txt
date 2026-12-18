@@ -1,0 +1,6 @@
+EUFM10
+AFMOJI
+70 104
+70 104 619
+[611 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 521]
+<</Type/FontDescriptor/CapHeight 667/Ascent 686/Descent -214/ItalicAngle 0/StemV 76/Flags 6/FontBBox[-28 -257 1055 741]/FontFile3 619 0 R/CharSet(/F/h)/FontName/AFMOJI+EUFM10>>

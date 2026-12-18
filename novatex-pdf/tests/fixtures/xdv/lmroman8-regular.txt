@@ -1,0 +1,12 @@
+font /usr/local/texlive/2026/texmf-dist/fonts/opentype/public/lm/lmroman8-regular.otf
+name LMRoman8-Regular
+tag JXHFDE
+cidset 800000180000210020944080a0400080
+used 0 27 28 50 55 66 72 75 77 81 88 96 98 105 120
+fdref 88
+ffref 89
+csref 91
+wref 90
+w [27[796 531]50[472]55[325]66[295]72[295]75[885]77[590]81[531]88[295]96[414]98[419]105[413]120[472]]
+cidfont <</Type/Font/Subtype/CIDFontType0/BaseFont/JXHFDE+LMRoman8-Regular/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor 88 0 R/DW 280/W 90 0 R>>
+descriptor <</Type/FontDescriptor/Ascent 806/Descent -194/StemV 76/CapHeight 806/AvgWidth 582/FontBBox[-456 -292 1497 1125]/ItalicAngle 0/Flags 6/Style<</Panose<000000000500000000000000>>>/FontName/JXHFDE+LMRoman8-Regular/FontFile3 89 0 R/CIDSet 91 0 R>>

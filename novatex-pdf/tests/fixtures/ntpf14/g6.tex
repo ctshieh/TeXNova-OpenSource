@@ -1,0 +1,6 @@
+\pdfoutput=1 \pdfcompresslevel=0 \pdfobjcompresslevel=0
+\pdfximage{a.png}\chardef\A=\pdflastximage \immediate\pdfximage{g2.pdf}\chardef\B=\pdflastximage
+\shipout\hbox{\pdfrefximage\A}\shipout\hbox{\pdfrefximage\B}
+\pdfximage{p(a)r.pdf}\shipout\hbox{\pdfrefximage\pdflastximage}
+\pdfximage{名.pdf}\shipout\hbox{\pdfrefximage\pdflastximage}
+\bye

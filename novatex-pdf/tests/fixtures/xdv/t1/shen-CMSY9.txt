@@ -1,0 +1,6 @@
+CMSY9
+XFITCC
+0 1 2 80 106
+0 106 613
+[799 285 799 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 716 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 285]
+<</Type/FontDescriptor/CapHeight 683/Ascent 0/Descent 0/ItalicAngle -14.04/StemV 43/Flags 70/FontBBox[-29 -958 1146 777]/FontFile3 613 0 R/CharSet(/minus/periodcentered/multiply/P/bar)/FontName/XFITCC+CMSY9>>

@@ -1,0 +1,6 @@
+esint10
+VSTQWL
+1 2 3 4 6 11 12 29 30
+1 30 596
+[472 556 806 917 0 1278 0 0 0 0 472 556 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 472 556]
+<</Type/FontDescriptor/CapHeight 0/Ascent 0/Descent 0/ItalicAngle 0/StemV 40/Flags 6/FontBBox[-17 -2223 2026 1]/FontFile3 596 0 R/CharSet(/acute/circumflex/tilde/dieresis/ring/cedilla/ogonek/fl/ffi)/FontName/VSTQWL+esint10>>

@@ -1,0 +1,6 @@
+CMR10
+GOPBIT
+40 41 47 48 49 58 61 91 93
+40 93 44
+[388 388 0 0 0 0 0 500 500 500 0 0 0 0 0 0 0 0 277 0 0 777 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 277 0 277]
+<</Type/FontDescriptor/CapHeight 683/Ascent 694/Descent -194/ItalicAngle 0/StemV 69/Flags 6/FontBBox[-40 -250 1009 750]/FontFile3 44 0 R/CharSet(/parenleft/parenright/slash/zero/one/colon/equal/bracketleft/bracketright)/FontName/GOPBIT+CMR10>>

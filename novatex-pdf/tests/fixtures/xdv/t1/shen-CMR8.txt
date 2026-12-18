@@ -1,0 +1,6 @@
+CMR8
+YCCXYO
+0 1 3 10 22 33 40 41 43 47 48 49 50 51 52 53 54 55 56 57 59 61 91 93 126
+0 126 590
+[663 885 0 736 0 0 0 0 0 0 767 0 0 0 0 0 0 0 0 0 0 0 531 0 0 0 0 0 0 0 0 0 0 295 0 0 0 0 0 0 413 413 0 826 0 0 0 531 531 531 531 531 531 531 531 531 531 531 0 295 0 826 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 295 0 295 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 531]
+<</Type/FontDescriptor/CapHeight 683/Ascent 694/Descent -194/ItalicAngle 0/StemV 76/Flags 6/FontBBox[-36 -250 1070 750]/FontFile3 590 0 R/CharSet(/Gamma/Delta/Lambda/Omega/macron/exclam/parenleft/parenright/plus/slash/zero/one/two/three/four/five/six/seven/eight/nine/semicolon/equal/bracketleft/bracketright/tilde)/FontName/YCCXYO+CMR8>>

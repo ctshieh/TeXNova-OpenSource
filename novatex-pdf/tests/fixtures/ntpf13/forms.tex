@@ -1,0 +1,9 @@
+\catcode`\{=1 \catcode`\}=2 \pdfoutput=1 \pdfcompresslevel=0 \pdfobjcompresslevel=0
+\font\a=cmr10
+\setbox0\hbox{\a A}\pdfxform0 \edef\fa{\the\pdflastxform}
+\setbox0\hbox{\a B}\immediate\pdfxform0 \edef\fb{\the\pdflastxform}
+\setbox0\hbox{\a C\pdfrefxform\fb}\pdfxform0 \edef\fc{\the\pdflastxform}
+\setbox0\hbox{\a D}\pdfxform0 \edef\fd{\the\pdflastxform}
+\shipout\hbox{\pdfrefxform\fc}
+\immediate\write16{fa=\fa\space fb=\fb\space fc=\fc\space fd=\fd}
+\end

@@ -1,0 +1,6 @@
+CMSY8
+PYZOZW
+0 1 3 14 15 20 21 33 34 48 49 50 54 102 103 104 105 106 112
+0 112 628
+[826 295 0 531 0 0 0 0 0 0 0 0 0 0 531 531 0 0 0 0 826 826 0 0 0 0 0 0 0 0 0 0 0 1062 531 0 0 0 0 0 0 0 0 0 0 0 0 0 288 1062 708 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 531 531 413 413 295 0 0 0 0 0 885]
+<</Type/FontDescriptor/CapHeight 683/Ascent 0/Descent 0/ItalicAngle -14.04/StemV 46/Flags 70/FontBBox[-30 -955 1185 779]/FontFile3 628 0 R/CharSet(/minus/periodcentered/asteriskmath/openbullet/bullet/lessequal/greaterequal/arrowright/arrowup/prime/infinity/element/negationslash/braceleft/braceright/angbracketleft/angbracketright/bar/radical)/FontName/PYZOZW+CMSY8>>

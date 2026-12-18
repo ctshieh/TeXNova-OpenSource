@@ -1,0 +1,42 @@
+1 0 obj
+<<
+/Font << /F1 4 0 R >>
+/ProcSet [ /PDF /Text ]
+>>
+3 0 obj
+<<
+/Length 182       
+>>
+stream
+BT
+/F1 9.9626 Tf 1.02 0 0 1 72 763.082 Tm [(A)109(V)109(A)109(V)-98(W)]TJ 1 0 0 1 72 751.127 Tm [(A)111(V)111(A)111(V)]TJ 1.02 0 0 1 72 739.172 Tm [(A)109(V)109(A)109(V)-98(W)]TJ
+ET
+
+endstream
+4 0 obj
+<<
+/Type /Font
+/Subtype /Type1
+/BaseFont /INXVEF+CMR10
+/FontDescriptor 8 0 R
+/FirstChar 65
+/LastChar 87
+/Widths 6 0 R
+>>
+6 0 obj
+[750 708.3 722.2 763.9 680.6 652.8 784.7 750 361.1 513.9 777.8 625 916.7 750 777.8 680.6 777.8 736.1 555.6 722.2 750 750 1027.8]
+8 0 obj
+<<
+/Type /FontDescriptor
+/FontName /INXVEF+CMR10
+/Flags 4
+/FontBBox [-40 -250 1009 750]
+/Ascent 694
+/CapHeight 683
+/Descent -194
+/ItalicAngle 0
+/StemV 69
+/XHeight 431
+/CharSet (/A/V/W)
+/FontFile 7 0 R
+>>

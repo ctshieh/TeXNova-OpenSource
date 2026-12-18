@@ -1,0 +1,6 @@
+CMMI6
+CHPCKJ
+11 12 18 21 25 34 39 59 60 76 78 80 82 83 97 98 101 102 105 106 107 109 110 112 113 114 115 119 120 121 122
+11 122 622
+[804 698 0 0 0 0 0 590 0 0 736 0 0 0 726 0 0 0 0 0 0 0 0 586 0 0 0 0 811 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 379 962 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 846 0 967 0 779 0 922 756 0 0 0 0 0 0 0 0 0 0 0 0 0 674 547 0 0 589 600 0 0 445 511 660 0 1093 769 0 642 570 579 584 0 0 0 893 697 633 596]
+<</Type/FontDescriptor/CapHeight 683/Ascent 695/Descent -194/ItalicAngle -14.04/StemV 85/Flags 70/FontBBox[11 -250 1241 750]/FontFile3 622 0 R/CharSet(/alpha/beta/theta/lambda/pi/epsilon/phi1/comma/less/L/N/P/R/S/a/b/e/f/i/j/k/m/n/p/q/r/s/w/x/y/z)/FontName/CHPCKJ+CMMI6>>

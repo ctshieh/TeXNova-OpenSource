@@ -1,0 +1,12 @@
+font /usr/local/texlive/2026/texmf-dist/fonts/opentype/public/lm/lmmono10-regular.otf
+name LMMono10-Regular
+tag TDXRIC
+cidset 8000000000102100000448002040
+used 0 43 50 55 77 81 84 98 105
+fdref 68
+ffref 69
+csref 71
+wref 70
+w [43[525]50[525]55[525]77[525]81[525]84[525]98[525]105[525]]
+cidfont <</Type/Font/Subtype/CIDFontType0/BaseFont/TDXRIC+LMMono10-Regular/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor 68 0 R/DW 280/W 70 0 R>>
+descriptor <</Type/FontDescriptor/Ascent 778/Descent -222/StemV 69/CapHeight 778/AvgWidth 500/FontBBox[-451 -316 731 1016]/ItalicAngle 0/Flags 7/Style<</Panose<000000000509000000000000>>>/FontName/TDXRIC+LMMono10-Regular/FontFile3 69 0 R/CIDSet 71 0 R>>

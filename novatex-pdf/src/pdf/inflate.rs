@@ -1,0 +1,279 @@
+//! A zlib (RFC 1950) and DEFLATE (RFC 1951) decoder for the PDF streams
+//! and PNG data that image inclusion reads. pdfTeX gets this from zlib;
+//! only decompression is needed, since included streams are copied with
+//! their filters or written uncompressed.
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) struct InflateError;
+
+struct Bits<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bit: u32,
+    bits: u32,
+}
+
+impl Bits<'_> {
+    fn need(&mut self, n: u32) -> Result<(), InflateError> {
+        while self.bits < n {
+            let byte = *self.data.get(self.pos).ok_or(InflateError)?;
+            self.pos += 1;
+            self.bit |= u32::from(byte) << self.bits;
+            self.bits += 8;
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, n: u32) -> Result<u32, InflateError> {
+        if n == 0 {
+            return Ok(0);
+        }
+        self.need(n)?;
+        let value = self.bit & ((1 << n) - 1);
+        self.bit >>= n;
+        self.bits -= n;
+        Ok(value)
+    }
+
+    fn align(&mut self) {
+        self.bit = 0;
+        self.bits = 0;
+    }
+}
+
+/// A canonical Huffman code: counts per length and symbols in order.
+struct Huffman {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl Huffman {
+    fn new(lengths: &[u8]) -> Result<Self, InflateError> {
+        let mut counts = [0u16; 16];
+        for &length in lengths {
+            counts[usize::from(length)] += 1;
+        }
+        counts[0] = 0;
+        let mut offsets = [0u16; 16];
+        for length in 1..16 {
+            offsets[length] = offsets[length - 1] + counts[length - 1];
+        }
+        let mut symbols = vec![0u16; lengths.len()];
+        for (symbol, &length) in lengths.iter().enumerate() {
+            if length != 0 {
+                symbols[usize::from(offsets[usize::from(length)])] = symbol as u16;
+                offsets[usize::from(length)] += 1;
+            }
+        }
+        Ok(Self { counts, symbols })
+    }
+
+    fn decode(&self, bits: &mut Bits<'_>) -> Result<u16, InflateError> {
+        let mut code: i32 = 0;
+        let mut first: i32 = 0;
+        let mut index: i32 = 0;
+        for length in 1..16 {
+            code |= bits.take(1)? as i32;
+            let count = i32::from(self.counts[length]);
+            if code - count < first {
+                return self.symbols.get((index + code - first) as usize).copied().ok_or(InflateError);
+            }
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        Err(InflateError)
+    }
+}
+
+const LENGTH_BASE: [u16; 29] =
+    [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097,
+    6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u8; 30] =
+    [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+
+/// Raw DEFLATE data. Data after the final block is ignored; a truncated
+/// stream is an error unless `lenient`, when what was decoded is kept
+/// (xpdf's FlateStream reads damaged streams the same way).
+pub(crate) fn inflate_raw(data: &[u8], lenient: bool) -> Result<Vec<u8>, InflateError> {
+    let mut out = Vec::with_capacity(data.len() * 4);
+    let mut bits = Bits { data, pos: 0, bit: 0, bits: 0 };
+    let result = inflate_blocks(&mut bits, &mut out);
+    match result {
+        Ok(()) => Ok(out),
+        Err(_) if lenient => Ok(out),
+        Err(error) => Err(error),
+    }
+}
+
+fn inflate_blocks(bits: &mut Bits<'_>, out: &mut Vec<u8>) -> Result<(), InflateError> {
+    loop {
+        let last = bits.take(1)?;
+        match bits.take(2)? {
+            0 => {
+                bits.align();
+                let at = bits.pos;
+                let header = bits.data.get(at..at + 4).ok_or(InflateError)?;
+                let length = usize::from(u16::from_le_bytes([header[0], header[1]]));
+                let check = u16::from_le_bytes([header[2], header[3]]);
+                if length as u16 != !check {
+                    return Err(InflateError);
+                }
+                let stored = bits.data.get(at + 4..at + 4 + length).ok_or(InflateError)?;
+                out.extend_from_slice(stored);
+                bits.pos = at + 4 + length;
+            }
+            1 => {
+                let mut lengths = [0u8; 288];
+                lengths[..144].fill(8);
+                lengths[144..256].fill(9);
+                lengths[256..280].fill(7);
+                lengths[280..].fill(8);
+                let literal = Huffman::new(&lengths)?;
+                let distance = Huffman::new(&[5u8; 30])?;
+                codes(bits, out, &literal, &distance)?;
+            }
+            2 => {
+                let literals = bits.take(5)? as usize + 257;
+                let distances = bits.take(5)? as usize + 1;
+                let code_lengths = bits.take(4)? as usize + 4;
+                const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+                let mut lengths = [0u8; 19];
+                for &index in ORDER.iter().take(code_lengths) {
+                    lengths[index] = bits.take(3)? as u8;
+                }
+                let code = Huffman::new(&lengths)?;
+                let mut all = vec![0u8; literals + distances];
+                let mut index = 0;
+                while index < all.len() {
+                    let symbol = code.decode(bits)?;
+                    match symbol {
+                        0..=15 => {
+                            all[index] = symbol as u8;
+                            index += 1;
+                        }
+                        16 => {
+                            let previous = *all.get(index.checked_sub(1).ok_or(InflateError)?).ok_or(InflateError)?;
+                            let repeat = 3 + bits.take(2)? as usize;
+                            fill(&mut all, &mut index, previous, repeat)?;
+                        }
+                        17 => {
+                            let repeat = 3 + bits.take(3)? as usize;
+                            fill(&mut all, &mut index, 0, repeat)?;
+                        }
+                        _ => {
+                            let repeat = 11 + bits.take(7)? as usize;
+                            fill(&mut all, &mut index, 0, repeat)?;
+                        }
+                    }
+                }
+                let literal = Huffman::new(&all[..literals])?;
+                let distance = Huffman::new(&all[literals..])?;
+                codes(bits, out, &literal, &distance)?;
+            }
+            _ => return Err(InflateError),
+        }
+        if last == 1 {
+            return Ok(());
+        }
+    }
+}
+
+fn fill(all: &mut [u8], index: &mut usize, value: u8, repeat: usize) -> Result<(), InflateError> {
+    if *index + repeat > all.len() {
+        return Err(InflateError);
+    }
+    all[*index..*index + repeat].fill(value);
+    *index += repeat;
+    Ok(())
+}
+
+fn codes(bits: &mut Bits<'_>, out: &mut Vec<u8>, literal: &Huffman, distance: &Huffman) -> Result<(), InflateError> {
+    loop {
+        let symbol = literal.decode(bits)?;
+        match symbol {
+            0..=255 => out.push(symbol as u8),
+            256 => return Ok(()),
+            _ => {
+                let index = usize::from(symbol - 257);
+                if index >= 29 {
+                    return Err(InflateError);
+                }
+                let length = usize::from(LENGTH_BASE[index]) + bits.take(u32::from(LENGTH_EXTRA[index]))? as usize;
+                let code = usize::from(distance.decode(bits)?);
+                if code >= 30 {
+                    return Err(InflateError);
+                }
+                let back = usize::from(DIST_BASE[code]) + bits.take(u32::from(DIST_EXTRA[code]))? as usize;
+                if back > out.len() {
+                    return Err(InflateError);
+                }
+                let start = out.len() - back;
+                for offset in 0..length {
+                    let byte = out[start + offset];
+                    out.push(byte);
+                }
+            }
+        }
+    }
+}
+
+/// A zlib stream: the two-byte header, then DEFLATE data. The Adler-32
+/// trailer is not checked.
+pub(crate) fn inflate_zlib(data: &[u8], lenient: bool) -> Result<Vec<u8>, InflateError> {
+    if data.len() < 2 || (u16::from(data[0]) << 8 | u16::from(data[1])) % 31 != 0 || data[0] & 0x0f != 8 {
+        return Err(InflateError);
+    }
+    if data[1] & 0x20 != 0 {
+        return Err(InflateError);
+    }
+    inflate_raw(&data[2..], lenient)
+}
+
+/// Stored blocks around `data`, as a zlib stream (compression level 0).
+#[cfg(test)]
+fn zlib_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let mut chunks = data.chunks(65_535).peekable();
+    if chunks.peek().is_none() {
+        out.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    }
+    while let Some(chunk) = chunks.next() {
+        out.push(u8::from(chunks.peek().is_none()));
+        let length = chunk.len() as u16;
+        out.extend_from_slice(&length.to_le_bytes());
+        out.extend_from_slice(&(!length).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_round_trip() {
+        let data: Vec<u8> = (0..200_000u32).map(|n| (n * 7 % 251) as u8).collect();
+        assert_eq!(inflate_zlib(&zlib_stored(&data), false).unwrap(), data);
+        assert_eq!(inflate_zlib(&zlib_stored(&[]), false).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn fixed_block() {
+        // zlib.compress(b"hello hello hello hello").
+        let fixed = [120, 156, 203, 72, 205, 201, 201, 87, 200, 64, 39, 1, 104, 3, 8, 177];
+        assert_eq!(inflate_zlib(&fixed, false).unwrap(), b"hello hello hello hello");
+    }
+}

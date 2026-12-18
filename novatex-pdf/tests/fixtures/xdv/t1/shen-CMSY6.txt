@@ -1,0 +1,6 @@
+CMSY6
+VADKHO
+0 3 14 15 48 49 54 106
+0 106 631
+[962 0 0 638 0 0 0 0 0 0 0 0 0 0 638 638 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 365 1222 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 379]
+<</Type/FontDescriptor/CapHeight 683/Ascent 0/Descent 0/ItalicAngle -14.04/StemV 52/Flags 70/FontBBox[-4 -948 1329 786]/FontFile3 631 0 R/CharSet(/minus/asteriskmath/openbullet/bullet/prime/infinity/negationslash/bar)/FontName/VADKHO+CMSY6>>

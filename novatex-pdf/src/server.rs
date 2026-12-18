@@ -1,0 +1,1428 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! The backend's side of NTPF: keeps the job the engine describes, page by
+//! page and object by object, and writes PDF when asked.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{self, Read, Write};
+use std::sync::Arc;
+
+use crate::clock::JobClock;
+use crate::expand::pdf::{ColorStackInit, Outline, PdfObject};
+use crate::expand::PdfSettings;
+use crate::font::{Dimensions, Font};
+use crate::layout::{
+    Annotation, AnnotationKind, BoxSpan, DestId, DestKind, Destination, Glyph, Mark, NativeGlyph, NativeWord, Page, PdfAction, PdfPage,
+    PdfWhatsit, SourceTag,
+};
+use crate::native_font::{NativeFont, SharedProgram};
+use crate::pdf::{self, Document, GlyphUnicode, Paper, PdfError, Type1Font};
+use crate::wire::{self, Malformed, Reader, Writer};
+
+/// Error codes of an ERROR reply.
+pub mod code {
+    pub const INVALID_PAPER_SIZE: u8 = 1;
+    pub const MISSING_FONT: u8 = 2;
+    pub const INVALID_FONT_SIZE: u8 = 3;
+    pub const MISSING_CHARACTER: u8 = 4;
+    pub const DUPLICATE_FONT: u8 = 5;
+    pub const SIZE_LIMIT: u8 = 6;
+    pub const DVI_PAGE: u8 = 7;
+    pub const SET_MATRIX_FORMAT: u8 = 8;
+    pub const IMAGE: u8 = 9;
+    pub const VIRTUAL_FONT: u8 = 10;
+    pub const NATIVE_FONT: u8 = 11;
+    pub const NATIVE_FONT_FILE: u8 = 12;
+    pub const FONT_RESOURCE: u8 = 13;
+    pub const PROTOCOL: u8 = 14;
+    pub const INTERNAL: u8 = 15;
+    /// NTPF 1.3.
+    pub const GLYPH_NAMES: u8 = 16;
+}
+
+/// RENDER modes.
+pub const MODE_DOCUMENT: u8 = 0;
+pub const MODE_FIXED_PAPER: u8 = 1;
+
+/// SETTINGS engines.
+const ENGINE_PDFTEX: u8 = 0;
+const ENGINE_XETEX: u8 = 1;
+
+/// A failed render: an error code and its fields.
+#[derive(Debug)]
+pub struct Failure {
+    pub code: u8,
+    pub fields: Vec<String>,
+}
+
+impl Failure {
+    fn protocol(message: impl Into<String>) -> Self {
+        Self { code: code::PROTOCOL, fields: vec![message.into()] }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u8(self.code).u32(self.fields.len() as u32);
+        for field in &self.fields {
+            w.bytes(field.as_bytes());
+        }
+        w.out
+    }
+}
+
+impl From<Malformed> for Failure {
+    fn from(error: Malformed) -> Self {
+        Self::protocol(error.0)
+    }
+}
+
+impl From<PdfError> for Failure {
+    fn from(error: PdfError) -> Self {
+        let (code, fields) = match error {
+            PdfError::InvalidPaperSize => (code::INVALID_PAPER_SIZE, vec![]),
+            PdfError::MissingFont => (code::MISSING_FONT, vec![]),
+            PdfError::GlyphNamesUnknown(font) => (code::GLYPH_NAMES, vec![font]),
+            PdfError::InvalidFontSize => (code::INVALID_FONT_SIZE, vec![]),
+            PdfError::MissingCharacter { font, code } => (code::MISSING_CHARACTER, vec![font, code.to_string()]),
+            PdfError::DuplicateFont => (code::DUPLICATE_FONT, vec![]),
+            PdfError::SizeLimit => (code::SIZE_LIMIT, vec![]),
+            PdfError::DviPage => (code::DVI_PAGE, vec![]),
+            PdfError::SetMatrixFormat => (code::SET_MATRIX_FORMAT, vec![]),
+            PdfError::Image(message) => (code::IMAGE, vec![message]),
+            PdfError::VirtualFont(error) => (code::VIRTUAL_FONT, vec![error.to_string()]),
+            PdfError::NativeFont => (code::NATIVE_FONT, vec![]),
+            PdfError::NativeFontFile { font, reason } => (code::NATIVE_FONT_FILE, vec![font, reason.to_owned()]),
+        };
+        Self { code, fields }
+    }
+}
+
+/// The job as the engine described it, kept between renders: messages are
+/// decoded when a render needs them.
+#[derive(Default)]
+struct Job {
+    settings: Option<Vec<u8>>,
+    fonts: BTreeMap<u32, Vec<u8>>,
+    /// NTPF 1.3: expanded fonts by id: base, amount.
+    expands: BTreeMap<u32, (u32, i32)>,
+    type1: Vec<Vec<u8>>,
+    /// NTPF 1.3: fonts named without a program.
+    named: Vec<Vec<u8>>,
+    /// NTPF 1.3: each font file's descriptor and name object numbers.
+    font_files: HashMap<Vec<u8>, (usize, usize)>,
+    vfs: Vec<Vec<u8>>,
+    natives: BTreeMap<u64, Vec<u8>>,
+    font_attrs: Vec<(u32, Vec<u8>)>,
+    objects: Vec<Option<Vec<u8>>>,
+    pages: Vec<Option<Vec<u8>>>,
+}
+
+/// One backend process's state.
+#[derive(Default)]
+pub struct Server {
+    blobs: HashMap<u32, Arc<[u8]>>,
+    job: Job,
+    /// The blob ids of the glyph lists last installed.
+    glyph_lists: Option<Vec<u32>>,
+    /// The minor version HELLO agreed on: the engine's, at most ours.
+    minor: u16,
+    /// Type 1 programs parsed by earlier jobs, by their blobs' bytes.
+    programs: Programs,
+}
+
+/// Parsed Type 1 programs (pdf::Type1Program) kept from job to job, by
+/// the address of the program's blob and of its encoding's: a live preview
+/// sends the same fonts on every keystroke, and parsing them took most of
+/// a CJK page's render. The blobs are held, so their addresses name them.
+type Programs = HashMap<(usize, usize), (Arc<[u8]>, Option<Arc<[u8]>>, Arc<pdf::Type1Program>)>;
+
+/// What a message asks the caller to do next.
+pub enum Step {
+    Continue,
+    Reply(u8, Vec<u8>),
+    Quit,
+}
+
+impl Server {
+    pub fn new() -> Self {
+        Self { minor: 1, ..Self::default() }
+    }
+
+    /// A message or field of minor version `minor` or later.
+    fn since(&self, minor: u16, what: &str) -> Result<(), Failure> {
+        if self.minor < minor {
+            return Err(Failure::protocol(format!("{what} needs NTPF 1.{minor} (HELLO agreed on 1.{})", self.minor)));
+        }
+        Ok(())
+    }
+
+    fn blob(&self, id: u32) -> Result<Arc<[u8]>, Failure> {
+        self.blobs.get(&id).cloned().ok_or_else(|| Failure::protocol(format!("unknown blob {id}")))
+    }
+
+    /// Handles one message.
+    pub fn handle(&mut self, kind: u8, payload: Vec<u8>) -> Step {
+        match self.dispatch(kind, payload) {
+            Ok(step) => step,
+            Err(failure) => Step::Reply(wire::ERROR, failure.encode()),
+        }
+    }
+
+    fn dispatch(&mut self, kind: u8, payload: Vec<u8>) -> Result<Step, Failure> {
+        let mut r = Reader::new(&payload);
+        match kind {
+            wire::HELLO => {
+                if &r.array::<4>()? != wire::MAGIC {
+                    return Err(Failure::protocol("not an NTPF stream"));
+                }
+                let major = r.u16()?;
+                let minor = r.u16()?;
+                if major != wire::MAJOR {
+                    return Err(Failure::protocol(format!("NTPF {major} is not supported (backend speaks {})", wire::MAJOR)));
+                }
+                self.minor = minor.min(wire::MINOR);
+                let mut w = Writer::default();
+                w.out.extend_from_slice(wire::MAGIC);
+                w.u16(wire::MAJOR).u16(wire::MINOR).bytes(env!("CARGO_PKG_VERSION").as_bytes());
+                return Ok(Step::Reply(wire::HELLO_REPLY, w.out));
+            }
+            wire::BLOB => {
+                let id = r.u32()?;
+                let data = r.bytes()?;
+                self.blobs.insert(id, Arc::from(data));
+            }
+            wire::FORGET => {
+                for _ in 0..r.count()? {
+                    self.blobs.remove(&r.u32()?);
+                }
+            }
+            wire::JOB => {
+                self.job = Job::default();
+                // Programs whose blobs the caller forgot or replaced.
+                self.programs.retain(|_, (program, text, _)| {
+                    Arc::strong_count(program) > 1 && text.as_ref().map_or(true, |text| Arc::strong_count(text) > 1)
+                });
+            }
+            wire::SETTINGS => self.job.settings = Some(payload),
+            wire::FONT => {
+                let id = r.u32()?;
+                self.job.expands.remove(&id);
+                self.job.fonts.insert(id, payload);
+            }
+            wire::FONT_EXPAND => {
+                self.since(3, "FONT_EXPAND")?;
+                let id = r.u32()?;
+                let base = r.u32()?;
+                let amount = r.i32()?;
+                if amount == 0 || !(-1000 < amount && amount <= 1000) {
+                    return Err(Failure::protocol(format!("FONT_EXPAND {id}: amount {amount}")));
+                }
+                self.job.fonts.remove(&id);
+                self.job.expands.insert(id, (base, amount));
+            }
+            wire::TYPE1 => self.job.type1.push(payload),
+            wire::FONT_FILE_OBJECTS => {
+                self.since(3, "FONT_FILE_OBJECTS")?;
+                let file = r.bytes()?.to_vec();
+                let descriptor = r.u32()? as usize;
+                let name = r.u32()? as usize;
+                if descriptor == 0 || name == 0 || descriptor == name {
+                    return Err(Failure::protocol(format!("FONT_FILE_OBJECTS {descriptor} {name}")));
+                }
+                self.job.font_files.insert(file, (descriptor, name));
+            }
+            wire::TYPE1_NAMED => {
+                self.since(3, "TYPE1_NAMED")?;
+                self.job.named.push(payload);
+            }
+            wire::VF => self.job.vfs.push(payload),
+            wire::NATIVE => {
+                let key = r.u64()?;
+                self.job.natives.insert(key, payload);
+            }
+            wire::FONT_ATTR => {
+                let font = r.u32()?;
+                let text = r.bytes()?.to_vec();
+                self.job.font_attrs.push((font, text));
+            }
+            wire::OBJECT => {
+                let number = r.u32()? as usize;
+                if number == 0 {
+                    return Err(Failure::protocol("object 0"));
+                }
+                if self.job.objects.len() < number {
+                    self.job.objects.resize(number, None);
+                }
+                self.job.objects[number - 1] = Some(payload);
+            }
+            wire::TRUNCATE => {
+                let count = r.u32()? as usize;
+                self.job.objects.truncate(count);
+            }
+            wire::PAGE => {
+                let index = r.u32()? as usize;
+                if self.job.pages.len() <= index {
+                    self.job.pages.resize(index + 1, None);
+                }
+                self.job.pages[index] = Some(payload);
+            }
+            wire::DROP => {
+                let count = r.u32()? as usize;
+                self.job.pages.truncate(count);
+            }
+            wire::RENDER => {
+                let mode = r.u8()?;
+                let start = r.u32()? as usize;
+                let end = r.u32()? as usize;
+                let sink = r.opt(|r| r.str().map(str::to_owned))?;
+                // NTPF 1.2: a preview's fonts carry the range's glyphs only.
+                let range_glyphs = if r.is_empty() { false } else { r.bool()? };
+                let pdf = self.render(mode, start..end, range_glyphs)?;
+                let mut w = Writer::default();
+                match sink {
+                    None => {
+                        w.u8(0).bytes(&pdf);
+                    }
+                    Some(path) => {
+                        std::fs::write(&path, &pdf).map_err(|error| Failure::protocol(format!("{path}: {error}")))?;
+                        w.u8(1).u64(pdf.len() as u64);
+                    }
+                }
+                return Ok(Step::Reply(wire::DONE, w.out));
+            }
+            wire::QUIT => return Ok(Step::Quit),
+            _ => return Err(Failure::protocol(format!("unknown message kind {kind:#04x}"))),
+        }
+        Ok(Step::Continue)
+    }
+
+    fn render(&mut self, mode: u8, range: std::ops::Range<usize>, range_glyphs: bool) -> Result<Vec<u8>, Failure> {
+        let settings = self.job.settings.as_deref().ok_or_else(|| Failure::protocol("RENDER before SETTINGS"))?;
+        let settings = decode_settings(settings, self)?;
+        if self.glyph_lists.as_ref() != Some(&settings.glyph_lists) {
+            let texts: Vec<Arc<[u8]>> = settings.glyph_lists.iter().map(|id| self.blob(*id)).collect::<Result<_, _>>()?;
+            let texts: Vec<&str> = texts.iter().map(|text| std::str::from_utf8(text).unwrap_or("")).collect();
+            pdf::set_glyph_lists(&texts);
+            self.glyph_lists = Some(settings.glyph_lists.clone());
+        }
+        let tables = Tables::decode(self)?;
+        if settings.xetex && !(tables.expands.is_empty() && tables.named.is_empty()) {
+            return Err(Failure::protocol("FONT_EXPAND and TYPE1_NAMED are for pdfTeX-mode jobs"));
+        }
+        let (mut pages, page_numbers): (Vec<_>, Vec<_>) = (0..self.job.pages.len())
+            .map(|index| {
+                let payload = self.job.pages[index].as_deref().ok_or_else(|| Failure::protocol(format!("page {index} was never sent")))?;
+                decode_page(payload, &tables, self.minor)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .unzip();
+        if settings.numbering.is_some() {
+            if let Some(index) = page_numbers.iter().position(Option::is_none) {
+                return Err(Failure::protocol(format!("page {index} lacks the numbers SETTINGS asked for")));
+            }
+            if page_numbers.first().is_some_and(|own| own.is_some_and(|own| own.node.is_none())) {
+                return Err(Failure::protocol("page 0 starts no /Pages node"));
+            }
+        }
+        // NTPF 1.4's page groups, alpha group, banner and /PTEX keys are
+        // pdfTeX's document writing: mode 0 in pdfTeX mode only.
+        let ptex = self.minor >= 4 && mode == MODE_DOCUMENT && !settings.xetex;
+        let mut numbering = settings.numbering.as_ref().map(|(last, id, banner, producer)| pdf::Numbering {
+            last: *last,
+            id: id.clone(),
+            banner: banner.clone().filter(|_| ptex),
+            producer: producer.clone().filter(|_| ptex),
+            pages: page_numbers
+                .into_iter()
+                .map(|own| own.map(|own| pdf::PageNumbers { group: own.group.filter(|_| ptex), ..own }))
+                .collect(),
+            ..pdf::Numbering::default()
+        });
+        let count = match &numbering {
+            Some(numbering) => numbering.last.max(self.job.objects.len()),
+            None => self.job.objects.len(),
+        };
+        let mut objects = Vec::with_capacity(count);
+        let mut form_marks = Vec::new();
+        for index in 0..count {
+            let number = index as i32 + 1;
+            let object = match (self.job.objects.get(index).and_then(Option::as_deref), &mut numbering) {
+                (Some(payload), numbering) => {
+                    let (object, numbers, marks) = decode_object(payload, self)?;
+                    if let Some((immediate, marks)) = marks {
+                        form_marks.push((number, immediate, marks));
+                    }
+                    if numbering.is_none() && replaced_numbers(&object) {
+                        return Err(Failure::protocol(format!("object {number} numbers its fonts in a job that numbers nothing")));
+                    }
+                    if let Some(numbering) = numbering {
+                        if let PdfObject::Image { image, .. } = &object {
+                            if image.alpha_group != 0 && ptex {
+                                if numbering.alpha_group.is_some_and(|group| group != image.alpha_group) {
+                                    return Err(Failure::protocol(format!("object {number}: a second alpha group")));
+                                }
+                                numbering.alpha_group = Some(image.alpha_group);
+                            }
+                        }
+                        match object {
+                            PdfObject::Image { .. } if !numbers.is_empty() => {
+                                numbering.image_objects.insert(number, numbers);
+                            }
+                            PdfObject::Form { .. } if !numbers.is_empty() => {
+                                numbering.form_resources.insert(number, numbers[0]);
+                            }
+                            _ => {}
+                        }
+                    }
+                    object
+                }
+                // A number the job assigned but sent nothing for: free.
+                (None, Some(_)) => PdfObject::Raw { data: None, stream: false, attr: Vec::new() },
+                (None, None) => return Err(Failure::protocol(format!("object {number} was never sent"))),
+            };
+            // NTPF 1.4: the images of one PDF file (same name, same bytes)
+            // share what is copied from it.
+            let object = match object {
+                // XeTeX mode and mode 1 ignore the 1.4 fields.
+                PdfObject::Image { mut image, attr, index, size } if image.suppress.is_some() && !ptex => {
+                    let image_mut = Arc::make_mut(&mut image);
+                    image_mut.suppress = None;
+                    image_mut.alpha_group = 0;
+                    PdfObject::Image { image, attr, index, size }
+                }
+                PdfObject::Image { mut image, attr, index, size } if image.suppress.is_some() => {
+                    let earlier = objects.iter().find_map(|earlier| match earlier {
+                        PdfObject::Image { image: other, .. } => match (&other.kind, &image.kind) {
+                            (pdf::image::ImageKind::Pdf(a), pdf::image::ImageKind::Pdf(b))
+                                if Arc::ptr_eq(&other.data, &image.data) && a.name == b.name =>
+                            {
+                                Some(a.file.clone())
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    });
+                    if let Some(file) = earlier {
+                        if let pdf::image::ImageKind::Pdf(included) = &mut Arc::make_mut(&mut image).kind {
+                            included.file = file;
+                        }
+                    }
+                    PdfObject::Image { image, attr, index, size }
+                }
+                object => object,
+            };
+            objects.push(object);
+        }
+        // NTPF 1.4: a page group from an image names an included PDF page
+        // with a /Group.
+        if let Some(numbering) = &numbering {
+            for (index, own) in numbering.pages.iter().enumerate() {
+                if let Some((_, source)) = own.and_then(|own| own.group).filter(|(_, source)| *source != 0) {
+                    let ok = matches!(objects.get(source as usize - 1), Some(PdfObject::Image { image, .. }) if pdf::image::has_page_group(image));
+                    if !ok {
+                        return Err(Failure::protocol(format!("page {index}: group image {source} is not a PDF page with /Group")));
+                    }
+                }
+            }
+        }
+        // NTPF 1.3: forms carry their own marks; a form an earlier form
+        // or a page refers to takes them from its OBJECT 4.
+        let mut resolved: BTreeMap<i32, Arc<Vec<Mark<'_>>>> = BTreeMap::new();
+        let mut immediate = Vec::new();
+        for (number, now, payload) in form_marks {
+            let marks = decode_marks(&mut Reader::new(payload), &tables)?;
+            resolved.insert(number, Arc::new(with_form_marks(&marks, &resolved)));
+            if now {
+                immediate.push(number);
+            }
+        }
+        if !resolved.is_empty() {
+            for page in &mut pages {
+                page.marks = Arc::new(with_form_marks(&page.marks, &resolved));
+            }
+        }
+        // Immediate forms no page shows: written after the pages, held by
+        // a page that is not written.
+        let form_page = mode == MODE_DOCUMENT && !settings.xetex && !immediate.is_empty();
+        if form_page {
+            let marks = immediate.iter().map(|&object| Mark::Form { h: 0, v: 0, object, marks: resolved[&object].clone() }).collect();
+            pages.push(Page { width: 0, height: 0, marks: Arc::new(marks), pdf: None, boxes: Arc::new(Vec::new()) });
+        }
+        let type1 = tables.type1(&mut self.programs)?;
+        let unicode_storage;
+        match mode {
+            MODE_FIXED_PAPER => {
+                let unicode = match &settings.unicode {
+                    UnicodeTable::None => GlyphUnicode::default(),
+                    UnicodeTable::Tex(id) => {
+                        unicode_storage = self.blob(*id)?;
+                        let text = std::str::from_utf8(&unicode_storage).map_err(|_| Failure::protocol("glyph-to-Unicode text is not UTF-8"))?;
+                        GlyphUnicode::from_tex(text).map_err(|error| Failure { code: code::FONT_RESOURCE, fields: vec![format!("{error:?}")] })?
+                    }
+                    UnicodeTable::Pairs(pairs) => GlyphUnicode::from_pairs(pairs.iter().map(|(a, b)| (a.as_str(), b.as_str()))),
+                };
+                Ok(pdf::write_named(&pages, &type1, &unicode, settings.paper, tables.font_names())?)
+            }
+            MODE_DOCUMENT => {
+                let font_attrs = self
+                    .job
+                    .font_attrs
+                    .iter()
+                    .filter_map(|(font, text)| Some((pdf::font_address(tables.fonts.get(font)?), text.clone())))
+                    .collect();
+                let document = Document {
+                    settings: Arc::new(PdfSettings {
+                        glyph_unicode: settings.glyph_unicode,
+                        stacks: settings.color_stacks,
+                        objects,
+                        first_outline: settings.first_outline,
+                        catalog: settings.catalog,
+                        open_action: settings.open_action,
+                        info: settings.info,
+                        names: settings.names,
+                        trailer: settings.trailer,
+                        clock: settings.clock,
+                    }),
+                    gen_to_unicode: settings.gen_to_unicode,
+                    ptex_cmap: ptex,
+                    no_natives: tables.natives.is_empty(),
+                    pages_attr: settings.pages_attr,
+                    image_options: settings.image_options,
+                    font_attrs,
+                    xetex: settings.xetex,
+                    info_omit_date: settings.info_omit_date,
+                    names: tables.font_names(),
+                    form_page,
+                    shared_descriptors: tables
+                        .type1
+                        .iter()
+                        .filter_map(|record| {
+                            let (descriptor, _) = self.job.font_files.get(record.file.as_deref()?)?;
+                            Some((pdf::font_address(&tables.fonts[&record.font]), *descriptor))
+                        })
+                        .collect(),
+                    numbering: numbering.map(|mut numbering| {
+                        for (id, dict) in &tables.font_dicts {
+                            numbering.font_dicts.insert(pdf::font_address(&tables.fonts[id]), *dict);
+                        }
+                        for record in tables.type1.iter().filter(|record| record.no_tounicode) {
+                            numbering.no_tounicode.insert(pdf::font_address(&tables.fonts[&record.font]));
+                        }
+                        numbering
+                    }),
+                };
+                let base_lists = tables.base_lists();
+                let vfs = tables.virtual_resources(&base_lists);
+                if range_glyphs {
+                    Ok(pdf::write_preview_pages_with_virtual_fonts(&pages, range, &document, &type1, &vfs)?)
+                } else {
+                    Ok(pdf::write_document_pages_with_virtual_fonts(&pages, range, &document, &type1, &vfs)?)
+                }
+            }
+            _ => Err(Failure::protocol(format!("unknown render mode {mode}"))),
+        }
+    }
+}
+
+/// Serves NTPF on a byte stream until QUIT or the end of input.
+pub fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
+    let mut server = Server::new();
+    while let Some((kind, payload)) = wire::read_message(input)? {
+        let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.handle(kind, payload)))
+            .unwrap_or_else(|panic| {
+                let message = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "panic".to_owned());
+                Step::Reply(wire::ERROR, Failure { code: code::INTERNAL, fields: vec![message] }.encode())
+            });
+        match step {
+            Step::Continue => {}
+            Step::Reply(kind, payload) => {
+                wire::write_message(output, kind, &payload)?;
+                output.flush()?;
+            }
+            Step::Quit => break,
+        }
+    }
+    Ok(())
+}
+
+enum UnicodeTable {
+    None,
+    Tex(u32),
+    Pairs(Vec<(String, String)>),
+}
+
+struct Settings {
+    xetex: bool,
+    paper: Paper,
+    unicode: UnicodeTable,
+    gen_to_unicode: bool,
+    info_omit_date: bool,
+    clock: JobClock,
+    image_options: pdf::image::ImageOptions,
+    pages_attr: Vec<u8>,
+    catalog: Vec<u8>,
+    info: Vec<u8>,
+    names: Vec<u8>,
+    trailer: Vec<u8>,
+    open_action: Option<i32>,
+    first_outline: i32,
+    color_stacks: Vec<ColorStackInit>,
+    glyph_unicode: BTreeMap<Vec<u8>, Vec<u8>>,
+    glyph_lists: Vec<u32>,
+    /// NTPF 1.1: the job's last object number and the trailer's /ID.
+    numbering: Option<(usize, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)>,
+}
+
+fn decode_settings(payload: &[u8], server: &Server) -> Result<Settings, Failure> {
+    let mut r = Reader::new(payload);
+    let xetex = match r.u8()? {
+        ENGINE_PDFTEX => false,
+        ENGINE_XETEX => true,
+        other => return Err(Failure::protocol(format!("unknown engine {other}"))),
+    };
+    let paper = Paper { width: r.i32()?, height: r.i32()?, horizontal_origin: r.i32()?, vertical_origin: r.i32()? };
+    let unicode = match r.u8()? {
+        0 => UnicodeTable::None,
+        1 => UnicodeTable::Tex(r.u32()?),
+        2 => {
+            let mut pairs = Vec::new();
+            for _ in 0..r.count()? {
+                pairs.push((r.str()?.to_owned(), r.str()?.to_owned()));
+            }
+            UnicodeTable::Pairs(pairs)
+        }
+        _ => return Err(Failure::protocol("unknown glyph-to-Unicode table")),
+    };
+    let gen_to_unicode = r.bool()?;
+    let info_omit_date = r.bool()?;
+    let clock = JobClock { pdftex_date: r.str()?.to_owned(), xdvipdfmx_date: r.str()?.to_owned(), xetex_comment: r.str()?.to_owned() };
+    let image_options = pdf::image::ImageOptions { hicolor: r.bool()?, apply_gamma: r.bool()?, gamma: r.i32()?, image_gamma: r.i32()? };
+    let pages_attr = r.bytes()?.to_vec();
+    let catalog = r.bytes()?.to_vec();
+    let info = r.bytes()?.to_vec();
+    let names = r.bytes()?.to_vec();
+    let trailer = r.bytes()?.to_vec();
+    let open_action = r.opt(Reader::i32)?;
+    let first_outline = r.i32()?;
+    let mut color_stacks = Vec::new();
+    for _ in 0..r.count()? {
+        color_stacks.push(ColorStackInit { init: r.bytes()?.to_vec(), literal_mode: r.u8()?, page_start: r.bool()? });
+    }
+    let mut glyph_unicode = BTreeMap::new();
+    for _ in 0..r.count()? {
+        glyph_unicode.insert(r.bytes()?.to_vec(), r.bytes()?.to_vec());
+    }
+    let mut glyph_lists = Vec::new();
+    for _ in 0..r.count()? {
+        glyph_lists.push(r.u32()?);
+    }
+    // NTPF 1.1: the job numbers objects as pdfTeX does.
+    let numbering = if r.is_empty() {
+        None
+    } else {
+        let last = r.u32()? as usize;
+        let id = r.opt(|r| r.bytes().map(<[u8]>::to_vec))?;
+        // NTPF 1.4: /PTEX.Fullbanner's value, absent when suppressed.
+        // NTPF 1.4: /PTEX.Fullbanner's text, absent when suppressed; the
+        // /Producer text.
+        let (banner, producer) = if server.minor >= 4 {
+            (r.opt(|r| r.bytes().map(<[u8]>::to_vec))?, Some(r.bytes()?.to_vec()))
+        } else {
+            (None, None)
+        };
+        // Written unescaped in parentheses: printable ASCII, no backslash,
+        // parentheses that balance.
+        for text in banner.iter().chain(&producer) {
+            let mut depth = 0i32;
+            let ok = text.iter().all(|&byte| {
+                depth += match byte {
+                    b'(' => 1,
+                    b')' => -1,
+                    _ => 0,
+                };
+                (0x20..=0x7e).contains(&byte) && byte != b'\\' && depth >= 0
+            }) && depth == 0;
+            if !ok {
+                return Err(Failure::protocol("a banner or producer that is not printable ASCII with balanced parentheses and no backslash"));
+            }
+        }
+        // `last` 0: the job numbers nothing (a numbering job's pages
+        // take numbers, so its `last` is never 0), as in 1.1.
+        (last != 0).then_some((last, id, banner, producer))
+    };
+    Ok(Settings {
+        numbering,
+        xetex,
+        paper,
+        unicode,
+        gen_to_unicode,
+        info_omit_date,
+        clock,
+        image_options,
+        pages_attr,
+        catalog,
+        info,
+        names,
+        trailer,
+        open_action,
+        first_outline,
+        color_stacks,
+        glyph_unicode,
+        glyph_lists,
+    })
+}
+
+/// The fonts of a render, owned here so that pages can borrow them.
+struct Tables {
+    fonts: BTreeMap<u32, Box<Font>>,
+    /// NTPF 1.1: each font's dictionary number.
+    font_dicts: BTreeMap<u32, usize>,
+    /// NTPF 1.3: each font's resource name, and the expanded fonts' base
+    /// and amount.
+    names: BTreeMap<u32, u32>,
+    expands: BTreeMap<u32, (u32, i32)>,
+    natives: HashMap<u64, Arc<NativeFont>>,
+    type1: Vec<Type1Record>,
+    named: Vec<NamedRecord>,
+    vfs: Vec<(u32, crate::vf::VirtualFont, Vec<Option<u32>>)>,
+}
+
+/// NTPF 1.3 TYPE1_NAMED.
+struct NamedRecord {
+    font: u32,
+    ps_name: String,
+    flags: Option<i32>,
+    encoding: Option<Arc<[u8]>>,
+    tfm_name: Option<String>,
+    no_tounicode: bool,
+}
+
+struct Type1Record {
+    font: u32,
+    afm: bool,
+    program: Arc<[u8]>,
+    text: Option<Arc<[u8]>>,
+    tfm_name: Option<String>,
+    whole: bool,
+    /// NTPF 1.1: \pdfnobuiltintounicode.
+    no_tounicode: bool,
+    /// NTPF 1.3: the font file as the map names it.
+    file: Option<Vec<u8>>,
+}
+
+impl Tables {
+    fn decode(server: &Server) -> Result<Self, Failure> {
+        let mut fonts = BTreeMap::new();
+        let mut font_dicts = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        for (id, payload) in &server.job.fonts {
+            let (font, dict, name) = decode_font(payload, server.minor)?;
+            fonts.insert(*id, Box::new(font));
+            if let Some(dict) = dict {
+                font_dicts.insert(*id, dict as usize);
+            }
+            if let Some(name) = name {
+                names.insert(*id, name);
+            }
+        }
+        // NTPF 1.3: an expanded font has its base's metrics times the
+        // amount, and its base's name and dictionary.
+        let mut expands = BTreeMap::new();
+        for (&id, &(base, amount)) in &server.job.expands {
+            let original = fonts.get(&base).ok_or_else(|| Failure::protocol(format!("FONT_EXPAND {id}: unknown base font {base}")))?;
+            let expanded = Box::new(original.expanded(amount));
+            fonts.insert(id, expanded);
+            names.insert(id, names[&base]);
+            expands.insert(id, (base, amount));
+        }
+        let mut natives = HashMap::new();
+        for (key, payload) in &server.job.natives {
+            let mut r = Reader::new(payload);
+            r.u64()?;
+            let file_name = r.bytes()?.to_vec();
+            let face_index = r.u32()?;
+            let point_size = r.f32()?;
+            let extend = r.f32()?;
+            let slant = r.f32()?;
+            let embolden = r.f32()?;
+            let rgb = r.u32()?;
+            let vertical = r.bool()?;
+            let colored = r.bool()?;
+            let program = server.blob(r.u32()?)?;
+            natives.insert(
+                *key,
+                Arc::new(NativeFont {
+                    file_name,
+                    face_index,
+                    point_size,
+                    extend,
+                    slant,
+                    embolden,
+                    rgb,
+                    vertical,
+                    colored,
+                    program: SharedProgram(program),
+                }),
+            );
+        }
+        let mut type1 = Vec::new();
+        for payload in &server.job.type1 {
+            let mut r = Reader::new(payload);
+            let font = r.u32()?;
+            let afm = r.bool()?;
+            let program = server.blob(r.u32()?)?;
+            let text = r.opt(Reader::u32)?.map(|id| server.blob(id)).transpose()?;
+            let tfm_name = r.opt(|r| r.str().map(str::to_owned))?;
+            let whole = r.bool()?;
+            let (no_tounicode, file) = if server.minor >= 3 {
+                (r.bool()?, r.opt(|r| r.bytes().map(<[u8]>::to_vec))?)
+            } else {
+                (!r.is_empty() && r.bool()?, None)
+            };
+            if !fonts.contains_key(&font) {
+                return Err(Failure::protocol(format!("Type 1 resource for unknown font {font}")));
+            }
+            type1.push(Type1Record { font, afm, program, text, tfm_name, whole, no_tounicode, file });
+        }
+        let mut named = Vec::new();
+        for payload in &server.job.named {
+            let mut r = Reader::new(payload);
+            let font = r.u32()?;
+            let ps_name = r.str()?.to_owned();
+            let flags = r.opt(Reader::i32)?;
+            let encoding = r.opt(Reader::u32)?.map(|id| server.blob(id)).transpose()?;
+            let tfm_name = r.opt(|r| r.str().map(str::to_owned))?;
+            let no_tounicode = r.bool()?;
+            if !fonts.contains_key(&font) || expands.contains_key(&font) {
+                return Err(Failure::protocol(format!("TYPE1_NAMED for unknown font {font}")));
+            }
+            named.push(NamedRecord { font, ps_name, flags, encoding, tfm_name, no_tounicode });
+        }
+        let mut vfs = Vec::new();
+        for payload in &server.job.vfs {
+            let mut r = Reader::new(payload);
+            let font = r.u32()?;
+            let vf = crate::vf::VirtualFont::from_vf(&server.blob(r.u32()?)?)
+                .map_err(|error| Failure { code: code::VIRTUAL_FONT, fields: vec![error.to_string()] })?;
+            let mut bases = Vec::new();
+            for _ in 0..r.count()? {
+                bases.push(r.opt(Reader::u32)?);
+            }
+            for id in std::iter::once(font).chain(bases.iter().flatten().copied()) {
+                if !fonts.contains_key(&id) {
+                    return Err(Failure::protocol(format!("VF resource names unknown font {id}")));
+                }
+            }
+            if let Some((&id, _)) = expands.iter().find(|(_, (base, _))| *base == font) {
+                return Err(Failure {
+                    code: code::VIRTUAL_FONT,
+                    fields: vec![format!("FONT_EXPAND {id}: an expanded virtual font (send its glyphs with the base FONT)")],
+                });
+            }
+            vfs.push((font, vf, bases));
+        }
+        Ok(Self { fonts, font_dicts, names, expands, natives, type1, named, vfs })
+    }
+
+    fn font(&self, id: u32) -> Result<&Font, Failure> {
+        self.fonts.get(&id).map(Box::as_ref).ok_or_else(|| Failure::protocol(format!("unknown font {id}")))
+    }
+
+    fn type1(&self, programs: &mut Programs) -> Result<Vec<Type1Font<'_>>, Failure> {
+        let resource_error = |error: pdf::FontResourceError| Failure { code: code::FONT_RESOURCE, fields: vec![format!("{error:?}")] };
+        fn utf8(text: &Option<Arc<[u8]>>) -> Result<Option<&str>, Failure> {
+            text.as_deref().map(|text| std::str::from_utf8(text).map_err(|_| Failure::protocol("a font text is not UTF-8"))).transpose()
+        }
+        self.type1
+            .iter()
+            .map(|record| {
+                let font = self.font(record.font)?;
+                let parsed = if record.afm {
+                    let afm = utf8(&record.text)?.ok_or_else(|| Failure::protocol("an AFM resource without its AFM"))?;
+                    Type1Font::new(font, &record.program, afm).map_err(resource_error)?
+                } else {
+                    let key = (record.program.as_ptr() as usize, record.text.as_ref().map_or(0, |text| text.as_ptr() as usize));
+                    let known = programs.get(&key).map(|(_, _, program)| program);
+                    let parsed = Type1Font::from_font_file_with(font, &record.program, utf8(&record.text)?, known).map_err(resource_error)?;
+                    programs.entry(key).or_insert_with(|| (record.program.clone(), record.text.clone(), parsed.shared_program()));
+                    parsed
+                };
+                let parsed = match &record.tfm_name {
+                    Some(name) => parsed.with_tfm_name(name),
+                    None => parsed,
+                };
+                Ok(if record.whole { parsed.embed_whole() } else { parsed })
+            })
+            .chain(self.named.iter().map(|record| {
+                let font = self.font(record.font)?;
+                let encoding = utf8(&record.encoding)?;
+                let parsed = Type1Font::named(font, &record.ps_name, record.flags, encoding, record.no_tounicode).map_err(resource_error)?;
+                Ok(match &record.tfm_name {
+                    Some(name) => parsed.with_tfm_name(name),
+                    None => parsed,
+                })
+            }))
+            .collect::<Result<Vec<_>, Failure>>()
+            .map(|mut list| {
+                // An expanded font shows its base's program.
+                let owners: Vec<u32> = self.type1.iter().map(|record| record.font).chain(self.named.iter().map(|record| record.font)).collect();
+                for (&id, &(base, _)) in &self.expands {
+                    if let Some(index) = owners.iter().position(|owner| *owner == base) {
+                        let derived = list[index].derived(self.fonts[&id].as_ref());
+                        list.push(derived);
+                    }
+                }
+                list
+            })
+    }
+
+    /// NTPF 1.3: the resource names and expansions, None for a 1.1 job.
+    fn font_names(&self) -> Option<pdf::FontNames> {
+        if self.names.is_empty() {
+            return None;
+        }
+        let mut names = pdf::FontNames::default();
+        for (id, font) in &self.fonts {
+            let Some(&name) = self.names.get(id) else { continue };
+            let (expand, base) = match self.expands.get(id) {
+                Some(&(base, amount)) => (amount, Some(pdf::font_address(&self.fonts[&base]))),
+                None => (0, None),
+            };
+            names.fonts.insert(pdf::font_address(font), pdf::FontName { name, expand, base });
+        }
+        Some(names)
+    }
+
+    fn base_lists(&self) -> Vec<Vec<Option<&Font>>> {
+        self.vfs.iter().map(|(_, _, bases)| bases.iter().map(|base| base.map(|id| self.fonts[&id].as_ref())).collect()).collect()
+    }
+
+    fn virtual_resources<'s>(&'s self, base_lists: &'s [Vec<Option<&'s Font>>]) -> Vec<crate::vf::VirtualResource<'s>> {
+        self.vfs
+            .iter()
+            .zip(base_lists)
+            .map(|((font, vf, _), bases)| crate::vf::VirtualResource { font: self.fonts[font].as_ref(), vf, bases })
+            .collect()
+    }
+}
+
+/// A FONT: the metrics, the dictionary number (1.1; 0 is none from 1.3)
+/// and the resource name (1.3).
+fn decode_font(payload: &[u8], minor: u16) -> Result<(Font, Option<u32>, Option<u32>), Failure> {
+    let mut r = Reader::new(payload);
+    r.u32()?;
+    let checksum = r.array::<4>()?;
+    let design_size = r.i32()?;
+    let size = r.i32()?;
+    let mut glyphs = [None; 256];
+    for glyph in glyphs.iter_mut() {
+        *glyph = r.opt(|r| Ok(Dimensions { width: r.i32()?, height: r.i32()?, depth: r.i32()? }))?;
+    }
+    let mut parameters = Vec::new();
+    for _ in 0..r.count()? {
+        parameters.push(r.i32()?);
+    }
+    let mut italics = [0; 256];
+    for italic in italics.iter_mut() {
+        *italic = r.i32()?;
+    }
+    let mut tags = [(0, 0); 256];
+    for tag in tags.iter_mut() {
+        *tag = (r.u8()?, r.u8()?);
+    }
+    let mut extensibles = Vec::new();
+    for _ in 0..r.count()? {
+        extensibles.push(r.array::<4>()?);
+    }
+    let mut fix_widths = [0; 256];
+    for width in fix_widths.iter_mut() {
+        *width = r.i32()?;
+    }
+    let (dict, name) = if minor >= 3 {
+        let dict = Some(r.u32()?).filter(|dict| *dict != 0);
+        let name = r.u32()?;
+        if name == 0 {
+            return Err(Failure::protocol("FONT: resource name 0"));
+        }
+        (dict, Some(name))
+    } else {
+        (if r.is_empty() { None } else { Some(r.u32()?) }, None)
+    };
+    Ok((Font::from_parts(checksum, design_size, size, glyphs, parameters, italics, tags, extensibles, fix_widths), dict, name))
+}
+
+fn decode_dest_id(r: &mut Reader<'_>) -> Result<DestId, Failure> {
+    Ok(match r.u8()? {
+        0 => DestId::Num(r.i32()?),
+        1 => DestId::Name(Arc::from(r.bytes()?)),
+        _ => return Err(Failure::protocol("unknown destination id")),
+    })
+}
+
+fn decode_action(r: &mut Reader<'_>) -> Result<PdfAction, Failure> {
+    let file = |r: &mut Reader<'_>| r.opt(|r| r.bytes().map(Arc::from));
+    Ok(match r.u8()? {
+        0 => PdfAction::User(Arc::from(r.bytes()?)),
+        1 => {
+            let file = file(r)?;
+            let id = decode_dest_id(r)?;
+            PdfAction::Goto { file, id, new_window: r.u8()? }
+        }
+        2 => {
+            let file = file(r)?;
+            let page = r.i32()?;
+            let text = Arc::from(r.bytes()?);
+            PdfAction::Page { file, page, text, new_window: r.u8()? }
+        }
+        3 => {
+            let file = file(r)?;
+            PdfAction::Thread { file, id: decode_dest_id(r)? }
+        }
+        _ => return Err(Failure::protocol("unknown action")),
+    })
+}
+
+fn decode_rect(r: &mut Reader<'_>) -> Result<[i32; 4], Failure> {
+    Ok([r.i32()?, r.i32()?, r.i32()?, r.i32()?])
+}
+
+/// An OBJECT and the numbers NTPF 1.1 adds: an image's own objects, a
+/// form's resources dictionary.
+/// NTPF 1.3: marks with each form's own marks in place of the ones a
+/// reference carries.
+fn with_form_marks<'t>(marks: &[Mark<'t>], forms: &BTreeMap<i32, Arc<Vec<Mark<'t>>>>) -> Vec<Mark<'t>> {
+    marks
+        .iter()
+        .map(|mark| match mark {
+            Mark::Form { h, v, object, marks } => Mark::Form {
+                h: *h,
+                v: *v,
+                object: *object,
+                marks: forms.get(object).cloned().unwrap_or_else(|| Arc::new(with_form_marks(marks, forms))),
+            },
+            other => other.clone(),
+        })
+        .collect()
+}
+
+/// An OBJECT, its 1.1 numbers, and (1.3) a form's immediacy and marks.
+#[allow(clippy::type_complexity)]
+fn decode_object<'p>(payload: &'p [u8], server: &Server) -> Result<(PdfObject, Vec<usize>, Option<(bool, &'p [u8])>), Failure> {
+    let mut form_marks = None;
+    let mut r = Reader::new(payload);
+    r.u32()?;
+    let mut numbers = Vec::new();
+    let object = match r.u8()? {
+        1 => {
+            let data = r.opt(|r| r.bytes().map(<[u8]>::to_vec))?;
+            let stream = r.bool()?;
+            PdfObject::Raw { data, stream, attr: r.bytes()?.to_vec() }
+        }
+        2 => PdfObject::Annot,
+        3 => {
+            let attr = r.bytes()?.to_vec();
+            let index = r.i32()?;
+            let size = [r.i32()?, r.i32()?, r.i32()?];
+            let name = r.bytes()?;
+            let data = server.blob(r.u32()?)?;
+            let page = r.i32()?;
+            let named = r.opt(|r| r.bytes())?;
+            let colorspace = r.i32()?;
+            let page_box = r.u8()?;
+            let mut lookups: Vec<(&[u8], Option<Arc<pdf::image::MapFont>>)> = Vec::new();
+            for _ in 0..r.count()? {
+                let asked = r.bytes()?;
+                let found = r
+                    .opt(|r| {
+                        let ps_name = r.bytes()?.to_vec();
+                        let program = r.u32()?;
+                        let flags = r.opt(Reader::i32)?;
+                        let subset = r.bool()?;
+                        Ok((ps_name, program, flags, subset))
+                    })?
+                    .map(|(ps_name, program, flags, subset)| {
+                        Ok::<_, Failure>(Arc::new(pdf::image::MapFont { ps_name, program: server.blob(program)?, flags, subset }))
+                    })
+                    .transpose()?;
+                lookups.push((asked, found));
+            }
+            let lookup = |asked: &[u8]| lookups.iter().find(|(name, _)| *name == asked).and_then(|(_, found)| found.clone());
+            let mut image = pdf::image::read_image(name, data, page, named, colorspace, page_box, &lookup)
+                .map_err(|message| Failure { code: code::IMAGE, fields: vec![message] })?;
+            if !r.is_empty() || server.minor >= 3 {
+                for _ in 0..r.count()? {
+                    numbers.push(r.u32()? as usize);
+                }
+            }
+            if server.minor >= 3 {
+                // NTPF 1.3: the replaced fonts' numbers, by the font
+                // dictionary's number in the included file.
+                for _ in 0..r.count()? {
+                    let source = r.u32()?;
+                    let given = [r.u32()?, r.u32()?, r.u32()?, r.u32()?].map(|number| number as usize);
+                    let [dict, encoding, descriptor, name] = given;
+                    let font = match &mut image.kind {
+                        pdf::image::ImageKind::Pdf(included) => included.fonts.iter_mut().find(|font| font.object == source),
+                        _ => None,
+                    };
+                    let Some(font) = font else {
+                        return Err(Failure::protocol(format!("image has no replaced font {source}")));
+                    };
+                    if dict == 0 || descriptor == 0 || name == 0 {
+                        return Err(Failure::protocol(format!("replaced font {source}: numbers {given:?}")));
+                    }
+                    font.numbers = Some(pdf::epdf_font::FontNumbers { dict, encoding, descriptor, name });
+                    numbers.retain(|number| !given.contains(number));
+                }
+            }
+            if server.minor >= 4 {
+                // NTPF 1.4: the alpha group (a PNG with an alpha channel
+                // only) and \pdfsuppressptexinfo's image bits.
+                let alpha_group = r.u32()? as usize;
+                let suppress = r.u8()?;
+                let alpha = matches!(&image.kind, pdf::image::ImageKind::Png(info) if matches!(info.color_type, 4 | 6));
+                if alpha_group != 0 && !alpha {
+                    return Err(Failure::protocol(format!("alpha group {alpha_group} for an image without an alpha channel")));
+                }
+                if suppress & !14 != 0 {
+                    return Err(Failure::protocol(format!("suppress {suppress} has bits other than 2, 4 and 8")));
+                }
+                image.alpha_group = alpha_group;
+                image.suppress = Some(suppress);
+                if let pdf::image::ImageKind::Pdf(included) = &mut image.kind {
+                    included.name = name.to_vec();
+                }
+            }
+            PdfObject::Image { image: Arc::new(image), attr, index, size }
+        }
+        4 => {
+            let handle = r.u32()?;
+            let attr = r.bytes()?.to_vec();
+            let resources = r.bytes()?.to_vec();
+            let index = r.i32()?;
+            let size = [r.i32()?, r.i32()?, r.i32()?];
+            if !r.is_empty() || server.minor >= 3 {
+                numbers.extend(Some(r.u32()? as usize).filter(|number| *number != 0));
+            }
+            if server.minor >= 3 {
+                form_marks = Some((r.bool()?, r.rest()));
+            }
+            PdfObject::Form { handle, attr, resources, index, size }
+        }
+        5 if server.minor >= 3 => match r.u8()? {
+            0 => PdfObject::Title(r.bytes()?.to_vec()),
+            1 => PdfObject::Action(decode_action(&mut r)?),
+            kind => return Err(Failure::protocol(format!("OBJECT 5 of kind {kind}"))),
+        },
+        5 => PdfObject::Direct(r.bytes()?.to_vec()),
+        6 => {
+            let action = r.i32()?;
+            let title = r.i32()?;
+            let count = r.i32()?;
+            let attr = r.bytes()?.to_vec();
+            PdfObject::Outline(Outline {
+                action,
+                title,
+                count,
+                attr,
+                prev: r.i32()?,
+                next: r.i32()?,
+                first: r.i32()?,
+                last: r.i32()?,
+                parent: r.i32()?,
+            })
+        }
+        7 => PdfObject::Page(r.i32()?),
+        8 => PdfObject::Dest(decode_dest_id(&mut r)?),
+        _ => return Err(Failure::protocol("unknown object kind")),
+    };
+    Ok((object, numbers, form_marks))
+}
+
+/// Whether an image's replaced fonts carry the job's numbers (NTPF 1.3).
+fn replaced_numbers(object: &PdfObject) -> bool {
+    match object {
+        PdfObject::Image { image, .. } => match &image.kind {
+            pdf::image::ImageKind::Pdf(included) => included.fonts.iter().any(|font| font.numbers.is_some()),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A PAGE and its own numbers (NTPF 1.1).
+fn decode_page<'t>(payload: &[u8], tables: &'t Tables, minor: u16) -> Result<(Page<'t>, Option<pdf::PageNumbers>), Failure> {
+    let mut r = Reader::new(payload);
+    r.u32()?;
+    let width = r.i32()?;
+    let height = r.i32()?;
+    let pdf = r.opt(|r| {
+        Ok(PdfPage {
+            page_width: r.i32()?,
+            page_height: r.i32()?,
+            h_origin: r.i32()?,
+            v_origin: r.i32()?,
+            page_attr: r.bytes()?.to_vec(),
+            page_resources: r.bytes()?.to_vec(),
+        })
+    })?;
+    let marks = decode_marks(&mut r, tables)?;
+    let mut boxes = Vec::new();
+    for _ in 0..r.count()? {
+        boxes.push(BoxSpan { marks: r.u32()?..r.u32()? });
+    }
+    let numbers = if r.is_empty() {
+        None
+    } else {
+        let resources = r.u32()? as usize;
+        let contents = r.u32()? as usize;
+        let node = r.opt(Reader::u32)?.map(|node| node as usize);
+        // NTPF 1.4: the page group and the image it comes from (0: the
+        // alpha group).
+        let group = if minor >= 4 {
+            let (group, image) = (r.u32()? as usize, r.u32()?);
+            (group != 0).then_some((group, image))
+        } else {
+            None
+        };
+        Some(pdf::PageNumbers { resources, contents, node, group })
+    };
+    Ok((Page { width, height, marks: Arc::new(marks), pdf, boxes: Arc::new(boxes) }, numbers))
+}
+
+fn decode_marks<'t>(r: &mut Reader<'_>, tables: &'t Tables) -> Result<Vec<Mark<'t>>, Failure> {
+    let count = r.count()?;
+    let mut marks = Vec::with_capacity(count);
+    // Runs of glyphs of one font look it up once.
+    let mut last: Option<(u32, &'t Font)> = None;
+    for _ in 0..count {
+        let mark = match r.u8()? {
+            1 => {
+                let h = r.i32()?;
+                let v = r.i32()?;
+                let id = r.u32()?;
+                let font = match last {
+                    Some((last_id, font)) if last_id == id => font,
+                    _ => {
+                        let font = tables.font(id)?;
+                        last = Some((id, font));
+                        font
+                    }
+                };
+                Mark::Glyph { h, v, glyph: Glyph { font, code: r.u8()?, source: SourceTag::NONE } }
+            }
+            2 => Mark::Rule { h: r.i32()?, v: r.i32()?, width: r.i32()?, height: r.i32()?, source: SourceTag::NONE },
+            3 => Mark::Special { h: r.i32()?, v: r.i32()?, text: Arc::from(r.bytes()?) },
+            4 => {
+                let h = r.i32()?;
+                let v = r.i32()?;
+                let whatsit = match r.u8()? {
+                    0 => PdfWhatsit::Other,
+                    1 => PdfWhatsit::Literal { mode: r.u8()?, text: Arc::from(r.bytes()?) },
+                    2 => {
+                        let stack = r.i32()?;
+                        let command = r.u8()?;
+                        PdfWhatsit::ColorStack { stack, command, text: Arc::from(r.bytes()?) }
+                    }
+                    3 => PdfWhatsit::SetMatrix(Arc::from(r.bytes()?)),
+                    4 => PdfWhatsit::Save,
+                    5 => PdfWhatsit::Restore,
+                    _ => return Err(Failure::protocol("unknown whatsit")),
+                };
+                Mark::Pdf { h, v, whatsit }
+            }
+            5 => Mark::Image { h: r.i32()?, v: r.i32()?, object: r.i32()?, width: r.i32()?, height: r.i32()? },
+            6 => {
+                let h = r.i32()?;
+                let v = r.i32()?;
+                let object = r.i32()?;
+                Mark::Form { h, v, object, marks: Arc::new(decode_marks(r, tables)?) }
+            }
+            7 => {
+                let object = r.opt(Reader::i32)?;
+                let rect = decode_rect(r)?;
+                let kind = match r.u8()? {
+                    0 => AnnotationKind::Annot(Arc::from(r.bytes()?)),
+                    1 => {
+                        let attr = Arc::from(r.bytes()?);
+                        AnnotationKind::Link { attr, action: Arc::new(decode_action(r)?) }
+                    }
+                    _ => return Err(Failure::protocol("unknown annotation")),
+                };
+                Mark::Annotation(Arc::new(Annotation { object, rect, kind }))
+            }
+            8 => {
+                let id = decode_dest_id(r)?;
+                let kind = match r.u8()? {
+                    0 => DestKind::Xyz(r.opt(Reader::i32)?),
+                    1 => DestKind::Fit,
+                    2 => DestKind::FitH,
+                    3 => DestKind::FitV,
+                    4 => DestKind::FitB,
+                    5 => DestKind::FitBH,
+                    6 => DestKind::FitBV,
+                    7 => DestKind::FitR,
+                    _ => return Err(Failure::protocol("unknown destination kind")),
+                };
+                let h = r.i32()?;
+                let v = r.i32()?;
+                Mark::Destination(Arc::new(Destination { id, kind, h, v, rect: decode_rect(r)? }))
+            }
+            9 => Mark::SavePos { h: r.i32()?, v: r.i32()? },
+            10 => {
+                let h = r.i32()?;
+                let v = r.i32()?;
+                let key = r.u64()?;
+                let engine = tables.natives.get(&key).cloned().ok_or_else(|| Failure::protocol(format!("unknown native font {key}")))?;
+                let count = r.count()?;
+                let mut glyphs = Vec::with_capacity(count);
+                for _ in 0..count {
+                    glyphs.push(NativeGlyph { id: r.u16()?, cluster: r.u16()?, x: r.i32()?, y: r.i32()? });
+                }
+                Mark::NativeGlyphs { h, v, word: Arc::new(NativeWord { font: key as usize, engine, glyphs: glyphs.into() }) }
+            }
+            _ => return Err(Failure::protocol("unknown mark")),
+        };
+        marks.push(mark);
+    }
+    Ok(marks)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn send(server: &mut Server, kind: u8, payload: Vec<u8>) -> Vec<u8> {
+        match server.handle(kind, payload) {
+            Step::Continue => Vec::new(),
+            Step::Reply(wire::DONE, payload) => {
+                let mut r = Reader::new(&payload);
+                assert_eq!(r.u8().unwrap(), 0);
+                r.bytes().unwrap().to_vec()
+            }
+            Step::Reply(kind, payload) if kind == wire::ERROR => panic!("ERROR {:?}", String::from_utf8_lossy(&payload)),
+            Step::Reply(..) => Vec::new(),
+            Step::Quit => unreachable!(),
+        }
+    }
+
+    fn object_text<'a>(pdf: &'a str, number: usize) -> &'a str {
+        let start = pdf.find(&format!("\n{number} 0 obj\n")).unwrap_or_else(|| panic!("object {number} missing"));
+        let rest = &pdf[start + 1..];
+        &rest[..rest.find("endobj").unwrap()]
+    }
+
+    /// A job numbered as pdfTeX numbers it (NTPF 1.1): eight pages of a
+    /// rule, a form on page 1, an immediate \pdfobj, a reserved one.
+    fn numbered_job(server: &mut Server) {
+        let mut w = Writer::default();
+        w.out.extend_from_slice(wire::MAGIC);
+        w.u16(1).u16(1);
+        send(server, wire::HELLO, w.out);
+        send(server, wire::JOB, Vec::new());
+        let mut w = Writer::default();
+        w.u8(0).u32(0).u32(0).u32(0).u32(0).u8(0).u8(0).u8(1);
+        w.bytes(b"D:20261217120000Z").bytes(b"D:20261217120000Z").bytes(b" XeTeX output 2026.12.17:1200");
+        w.u8(0).u8(0).u32(0).u32(0);
+        w.bytes(b"").bytes(b"").bytes(b"").bytes(b"").bytes(b"");
+        w.u8(0).u32(0);
+        w.u32(1).bytes(b"0 g 0 G").u8(2).u8(1);
+        w.u32(0).u32(0);
+        w.u32(31).u8(1).bytes(b"[<00> <00>]");
+        send(server, wire::SETTINGS, w.out);
+        let mut w = Writer::default();
+        w.u32(1).u8(1).u8(1).bytes(b"<< /A 1 >>").u8(0).bytes(b"");
+        send(server, wire::OBJECT, w.out);
+        let mut w = Writer::default();
+        w.u32(2).u8(4).u32(1).bytes(b"").bytes(b"").u32(1);
+        w.u32(65536).u32(65536).u32(0).u32(8);
+        send(server, wire::OBJECT, w.out);
+        let mut w = Writer::default();
+        w.u32(3).u8(1).u8(0).u8(0).bytes(b"");
+        send(server, wire::OBJECT, w.out);
+        // res, page, contents for each page; the node at pages 1 and 7.
+        let mut next = 4;
+        for index in 0..8u32 {
+            let resources = next;
+            let page = next + 1;
+            let contents = next + 2;
+            next += 3;
+            let node = if index % 6 == 0 {
+                next += 1;
+                Some(next - 1)
+            } else {
+                None
+            };
+            if index == 0 {
+                next += 1; // the form's resources: 8
+            }
+            let mut w = Writer::default();
+            w.u32(page).u8(7).u32(index + 1);
+            send(server, wire::OBJECT, w.out);
+            let mut w = Writer::default();
+            w.u32(index).u32(65536).u32(65536).u8(1);
+            w.u32(65536 * 100).u32(65536 * 100).u32(0).u32(0).bytes(b"").bytes(b"");
+            if index == 0 {
+                w.u32(2).u8(2).u32(0).u32(65536).u32(65536).u32(65536);
+                w.u8(6).u32(0).u32(65536).u32(2).u32(1).u8(2).u32(0).u32(0).u32(65536).u32(65536);
+            } else {
+                w.u32(1).u8(2).u32(0).u32(65536).u32(65536).u32(65536);
+            }
+            w.u32(0);
+            w.u32(resources).u32(contents);
+            match node {
+                Some(node) => w.u8(1).u32(node),
+                None => w.u8(0),
+            };
+            send(server, wire::PAGE, w.out);
+        }
+        assert_eq!(next, 31);
+    }
+
+    #[test]
+    fn job_numbers_are_kept_and_gaps_are_free() {
+        let mut server = Server::new();
+        numbered_job(&mut server);
+        let mut w = Writer::default();
+        w.u8(MODE_DOCUMENT).u32(0).u32(8).u8(0);
+        let pdf = send(&mut server, wire::RENDER, w.out);
+        let pdf = String::from_utf8_lossy(&pdf);
+        assert_eq!(object_text(&pdf, 1), "1 0 obj\n<< /A 1 >>\n");
+        assert!(object_text(&pdf, 5).contains("/Parent 7 0 R") && object_text(&pdf, 5).contains("/Resources 4 0 R /Contents 6 0 R"));
+        assert!(object_text(&pdf, 4).contains("/XObject << /Fm1 2 0 R >>"));
+        assert!(object_text(&pdf, 2).contains("/Resources 8 0 R"));
+        assert!(object_text(&pdf, 25).contains("/Parent 27 0 R"));
+        let leaf = object_text(&pdf, 7);
+        assert!(leaf.contains("/Count 6 /Kids [5 0 R 10 0 R 13 0 R 16 0 R 19 0 R 22 0 R ]"), "{leaf}");
+        let parent: usize = leaf.split("/Parent ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        assert!(parent > 31);
+        assert!(object_text(&pdf, parent).contains("/Count 8") && object_text(&pdf, parent).contains("/Kids [7 0 R 27 0 R ]"));
+        assert!(pdf.contains(&format!("/Pages {parent} 0 R")));
+        let xref = &pdf[pdf.rfind("\nxref\n").unwrap() + 1..];
+        let entries: Vec<&str> = xref.lines().skip(2).take_while(|line| !line.starts_with("trailer")).collect();
+        assert_eq!(entries[3], "0000000000 65535 f ");
+        assert_eq!(entries[31], "0000000000 65535 f ");
+        let free: Vec<usize> = entries.iter().enumerate().filter(|(_, entry)| entry.ends_with("f ")).map(|(n, _)| n).collect();
+        assert_eq!(free, [0, 3, 31]);
+        assert!(pdf.contains("/ID [<00> <00>]"));
+    }
+
+    #[test]
+    fn a_range_whose_pages_share_one_leaf_has_it_as_root() {
+        let mut server = Server::new();
+        numbered_job(&mut server);
+        let mut w = Writer::default();
+        w.u8(MODE_DOCUMENT).u32(6).u32(8).u8(0);
+        let pdf = send(&mut server, wire::RENDER, w.out);
+        let pdf = String::from_utf8_lossy(&pdf);
+        let root = object_text(&pdf, 27);
+        assert!(root.contains("/Count 2") && !root.contains("/Parent"), "{root}");
+        assert!(pdf.contains("/Pages 27 0 R"));
+        assert!(!pdf.contains("\n7 0 obj\n"));
+    }
+}

@@ -1,0 +1,6 @@
+CMR6
+GSJJKT
+0 10 22 40 41 43 48 49 50 51 52 53 54 59 61
+0 61 599
+[753 0 0 0 0 0 0 0 0 0 870 0 0 0 0 0 0 0 0 0 0 0 611 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 481 481 0 935 0 0 0 0 611 611 611 611 611 611 611 0 0 0 0 351 0 935]
+<</Type/FontDescriptor/CapHeight 683/Ascent 694/Descent -194/ItalicAngle 0/StemV 83/Flags 6/FontBBox[-20 -250 1193 750]/FontFile3 599 0 R/CharSet(/Gamma/Omega/macron/parenleft/parenright/plus/zero/one/two/three/four/five/six/semicolon/equal)/FontName/GSJJKT+CMR6>>

@@ -1,0 +1,6 @@
+MSBM10
+PEWLCO
+67 68 78 81 82 90
+67 90 625
+[722 722 0 0 0 0 0 0 0 0 0 722 0 0 777 722 0 0 0 0 0 0 0 666]
+<</Type/FontDescriptor/CapHeight 685/Ascent 0/Descent 0/ItalicAngle 0/StemV 40/Flags 6/FontBBox[-55 -420 2343 920]/FontFile3 625 0 R/CharSet(/C/D/N/Q/R/Z)/FontName/PEWLCO+MSBM10>>

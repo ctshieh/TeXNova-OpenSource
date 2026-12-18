@@ -1,0 +1,12 @@
+font /usr/local/texlive/2026/texmf-dist/fonts/opentype/public/lm/lmroman12-bold.otf
+name LMRoman12-Bold
+tag BHCUHY
+cidset 8000000000000000000020
+used 0 82
+fdref 36
+ffref 37
+csref 39
+wref 38
+w [82[563]]
+cidfont <</Type/Font/Subtype/CIDFontType0/BaseFont/BHCUHY+LMRoman12-Bold/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor 36 0 R/DW 280/W 38 0 R>>
+descriptor <</Type/FontDescriptor/Ascent 806/Descent -194/StemV 109/CapHeight 806/AvgWidth 618/FontBBox[-476 -289 1577 1137]/ItalicAngle 0/Flags 262150/Style<</Panose<000000000800000000000000>>>/FontName/BHCUHY+LMRoman12-Bold/FontFile3 37 0 R/CIDSet 39 0 R>>

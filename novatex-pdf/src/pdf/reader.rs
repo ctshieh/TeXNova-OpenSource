@@ -1,0 +1,1014 @@
+//! Reading PDF files for \pdfximage (pdftoepdf.cc's job, which pdfTeX
+//! does with xpdf): objects, the cross-reference table or stream, object
+//! streams, the page tree with its inherited attributes, and stream
+//! decoding for the filters included files use.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::inflate;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Obj {
+    Null,
+    Bool(bool),
+    Int(i64),
+    /// A real number with the text it was written as.
+    Real(f64, Arc<[u8]>),
+    Str(Arc<[u8]>),
+    Name(Arc<[u8]>),
+    Array(Arc<Vec<Obj>>),
+    Dict(Arc<Dict>),
+    Stream(Arc<Dict>, Arc<[u8]>),
+    Ref(u32, u16),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Dict(pub(crate) Vec<(Arc<[u8]>, Obj)>);
+
+impl Dict {
+    pub(crate) fn get(&self, key: &[u8]) -> Option<&Obj> {
+        self.0.iter().find(|(name, _)| name.as_ref() == key).map(|(_, value)| value)
+    }
+}
+
+impl Obj {
+    pub(crate) fn number(&self) -> Option<f64> {
+        match self {
+            Obj::Int(value) => Some(*value as f64),
+            Obj::Real(value, _) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn dict(&self) -> Option<&Dict> {
+        match self {
+            Obj::Dict(dict) | Obj::Stream(dict, _) => Some(dict),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ReadError(pub(crate) &'static str);
+
+type Result<T> = std::result::Result<T, ReadError>;
+
+fn is_white(byte: u8) -> bool {
+    matches!(byte, 0 | 9 | 10 | 12 | 13 | 32)
+}
+
+fn is_delimiter(byte: u8) -> bool {
+    matches!(byte, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+}
+
+struct Lexer<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+#[derive(Debug, PartialEq)]
+enum Token {
+    Obj(Obj),
+    ArrayStart,
+    ArrayEnd,
+    DictStart,
+    DictEnd,
+    Keyword(Vec<u8>),
+}
+
+impl<'a> Lexer<'a> {
+    fn skip_white(&mut self) {
+        while let Some(&byte) = self.data.get(self.pos) {
+            if is_white(byte) {
+                self.pos += 1;
+            } else if byte == b'%' {
+                while let Some(&byte) = self.data.get(self.pos) {
+                    if byte == b'\n' || byte == b'\r' {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn token(&mut self) -> Result<Token> {
+        self.skip_white();
+        let Some(&byte) = self.data.get(self.pos) else {
+            return Err(ReadError("unexpected end of file"));
+        };
+        self.pos += 1;
+        Ok(match byte {
+            b'[' => Token::ArrayStart,
+            b']' => Token::ArrayEnd,
+            b'<' if self.data.get(self.pos) == Some(&b'<') => {
+                self.pos += 1;
+                Token::DictStart
+            }
+            b'>' if self.data.get(self.pos) == Some(&b'>') => {
+                self.pos += 1;
+                Token::DictEnd
+            }
+            b'<' => {
+                let mut digits = Vec::new();
+                loop {
+                    let byte = *self.data.get(self.pos).ok_or(ReadError("unterminated hex string"))?;
+                    self.pos += 1;
+                    match byte {
+                        b'>' => break,
+                        byte if byte.is_ascii_hexdigit() => digits.push(hex_value(byte)),
+                        _ => {}
+                    }
+                }
+                if digits.len() % 2 == 1 {
+                    digits.push(0);
+                }
+                Token::Obj(Obj::Str(digits.chunks(2).map(|pair| pair[0] << 4 | pair[1]).collect::<Vec<u8>>().into()))
+            }
+            b'(' => Token::Obj(Obj::Str(self.literal_string()?.into())),
+            b'/' => {
+                let start = self.pos;
+                while self.data.get(self.pos).is_some_and(|&byte| !is_white(byte) && !is_delimiter(byte)) {
+                    self.pos += 1;
+                }
+                let mut name = Vec::new();
+                let raw = &self.data[start..self.pos];
+                let mut index = 0;
+                while index < raw.len() {
+                    if raw[index] == b'#' && index + 2 < raw.len() + 0 && raw[index + 1].is_ascii_hexdigit()
+                        && raw.get(index + 2).is_some_and(u8::is_ascii_hexdigit)
+                    {
+                        name.push(hex_value(raw[index + 1]) << 4 | hex_value(raw[index + 2]));
+                        index += 3;
+                    } else {
+                        name.push(raw[index]);
+                        index += 1;
+                    }
+                }
+                Token::Obj(Obj::Name(name.into()))
+            }
+            _ => {
+                let start = self.pos - 1;
+                while self.data.get(self.pos).is_some_and(|&byte| !is_white(byte) && !is_delimiter(byte)) {
+                    self.pos += 1;
+                }
+                let word = &self.data[start..self.pos];
+                if let Some(number) = parse_number(word) {
+                    Token::Obj(number)
+                } else {
+                    match word {
+                        b"true" => Token::Obj(Obj::Bool(true)),
+                        b"false" => Token::Obj(Obj::Bool(false)),
+                        b"null" => Token::Obj(Obj::Null),
+                        _ => Token::Keyword(word.to_vec()),
+                    }
+                }
+            }
+        })
+    }
+
+    fn literal_string(&mut self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut depth = 1;
+        loop {
+            let byte = *self.data.get(self.pos).ok_or(ReadError("unterminated string"))?;
+            self.pos += 1;
+            match byte {
+                b'(' => {
+                    depth += 1;
+                    out.push(byte);
+                }
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(out);
+                    }
+                    out.push(byte);
+                }
+                b'\\' => {
+                    let next = *self.data.get(self.pos).ok_or(ReadError("unterminated string"))?;
+                    self.pos += 1;
+                    match next {
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'b' => out.push(8),
+                        b'f' => out.push(12),
+                        b'\r' => {
+                            if self.data.get(self.pos) == Some(&b'\n') {
+                                self.pos += 1;
+                            }
+                        }
+                        b'\n' => {}
+                        b'0'..=b'7' => {
+                            let mut value = u32::from(next - b'0');
+                            for _ in 0..2 {
+                                match self.data.get(self.pos) {
+                                    Some(&digit @ b'0'..=b'7') => {
+                                        value = value * 8 + u32::from(digit - b'0');
+                                        self.pos += 1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            out.push(value as u8);
+                        }
+                        other => out.push(other),
+                    }
+                }
+                _ => out.push(byte),
+            }
+        }
+    }
+}
+
+fn hex_value(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        _ => byte - b'A' + 10,
+    }
+}
+
+fn parse_number(word: &[u8]) -> Option<Obj> {
+    let text = std::str::from_utf8(word).ok()?;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'+' | b'-' | b'.')) {
+        return None;
+    }
+    if !text.contains('.') {
+        if let Ok(value) = text.parse::<i64>() {
+            return Some(Obj::Int(value));
+        }
+    }
+    let normalized = if text.starts_with('.') || text.starts_with("-.") || text.starts_with("+.") {
+        text.replacen('.', "0.", 1)
+    } else {
+        text.to_owned()
+    };
+    let normalized = normalized.trim_end_matches('.');
+    let value = normalized.parse::<f64>().ok().or_else(|| (text == "-" || text == "+" || text == ".").then_some(0.0))?;
+    Some(Obj::Real(value, word.into()))
+}
+
+/// A parser over a buffer; `objects` resolves stream lengths given by
+/// reference.
+struct Parser<'a, 'f> {
+    lexer: Lexer<'a>,
+    file: Option<&'f PdfFile>,
+}
+
+impl Parser<'_, '_> {
+    fn object(&mut self) -> Result<Obj> {
+        let token = self.lexer.token()?;
+        self.object_from(token)
+    }
+
+    fn object_from(&mut self, token: Token) -> Result<Obj> {
+        match token {
+            Token::Obj(Obj::Int(number)) => {
+                // number generation R
+                let save = self.lexer.pos;
+                if let Ok(Token::Obj(Obj::Int(generation))) = self.lexer.token() {
+                    let after = self.lexer.pos;
+                    if let Ok(Token::Keyword(word)) = self.lexer.token() {
+                        if word == b"R" && number >= 0 && (0..=65_535).contains(&generation) {
+                            return Ok(Obj::Ref(number as u32, generation as u16));
+                        }
+                    }
+                    let _ = after;
+                }
+                self.lexer.pos = save;
+                Ok(Obj::Int(number))
+            }
+            Token::Obj(obj) => Ok(obj),
+            Token::ArrayStart => {
+                let mut items = Vec::new();
+                loop {
+                    let token = self.lexer.token()?;
+                    if token == Token::ArrayEnd {
+                        return Ok(Obj::Array(Arc::new(items)));
+                    }
+                    items.push(self.object_from(token)?);
+                }
+            }
+            Token::DictStart => {
+                let mut entries = Vec::new();
+                loop {
+                    let token = self.lexer.token()?;
+                    let key = match token {
+                        Token::DictEnd => break,
+                        Token::Obj(Obj::Name(name)) => name,
+                        _ => return Err(ReadError("dictionary key is not a name")),
+                    };
+                    let value = self.object()?;
+                    entries.push((key, value));
+                }
+                let dict = Dict(entries);
+                // A stream follows its dictionary.
+                let save = self.lexer.pos;
+                self.lexer.skip_white();
+                if self.lexer.data[self.lexer.pos..].starts_with(b"stream") {
+                    let mut start = self.lexer.pos + 6;
+                    if self.lexer.data.get(start) == Some(&b'\r') {
+                        start += 1;
+                    }
+                    if self.lexer.data.get(start) == Some(&b'\n') {
+                        start += 1;
+                    }
+                    let declared = match dict.get(b"Length") {
+                        Some(Obj::Int(length)) => Some(*length),
+                        Some(reference @ Obj::Ref(..)) => {
+                            self.file.and_then(|file| match file.resolve(reference) {
+                                Ok(Obj::Int(length)) => Some(length),
+                                _ => None,
+                            })
+                        }
+                        _ => None,
+                    };
+                    let data = self.lexer.data;
+                    let end = match declared {
+                        Some(length)
+                            if length >= 0
+                                && start + length as usize <= data.len()
+                                && find(&data[start + length as usize..], b"endstream")
+                                    .is_some_and(|at| at < 64) =>
+                        {
+                            start + length as usize
+                        }
+                        _ => {
+                            // xpdf recovers a wrong /Length by searching.
+                            let at = find(&data[start..], b"endstream").ok_or(ReadError("missing endstream"))?;
+                            let mut end = start + at;
+                            if end > start && data[end - 1] == b'\n' {
+                                end -= 1;
+                            }
+                            if end > start && data[end - 1] == b'\r' {
+                                end -= 1;
+                            }
+                            end
+                        }
+                    };
+                    self.lexer.pos = end;
+                    if let Some(at) = find(&data[end..], b"endstream") {
+                        self.lexer.pos = end + at + 9;
+                    }
+                    return Ok(Obj::Stream(Arc::new(dict), data[start..end].into()));
+                }
+                self.lexer.pos = save;
+                Ok(Obj::Dict(Arc::new(dict)))
+            }
+            Token::ArrayEnd | Token::DictEnd => Err(ReadError("unexpected delimiter")),
+            Token::Keyword(_) => Err(ReadError("unexpected keyword")),
+        }
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+fn rfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).rposition(|window| window == needle)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Entry {
+    Offset(usize),
+    Compressed { stream: u32, index: u32 },
+}
+
+/// A parsed PDF file.
+#[derive(Debug)]
+pub(crate) struct PdfFile {
+    data: Arc<[u8]>,
+    entries: HashMap<u32, Entry>,
+    trailer: Dict,
+    cache: std::sync::Mutex<HashMap<u32, Obj>>,
+}
+
+/// A page with its inherited attributes resolved.
+#[derive(Clone, Debug)]
+pub(crate) struct PdfPage {
+    pub(crate) reference: (u32, u16),
+    pub(crate) dict: Arc<Dict>,
+    pub(crate) resources: Option<Obj>,
+    pub(crate) media_box: [f64; 4],
+    pub(crate) crop_box: [f64; 4],
+    pub(crate) bleed_box: [f64; 4],
+    pub(crate) trim_box: [f64; 4],
+    pub(crate) art_box: [f64; 4],
+    pub(crate) rotate: i64,
+}
+
+impl PdfFile {
+    /// The trailer's /Info, when it is an indirect object.
+    pub(crate) fn info_ref(&self) -> Option<u32> {
+        match self.trailer.get(b"Info") {
+            Some(Obj::Ref(number, _)) => Some(*number),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn parse(data: Arc<[u8]>) -> Result<Self> {
+        let mut file = Self {
+            data,
+            entries: HashMap::new(),
+            trailer: Dict::default(),
+            cache: Default::default(),
+        };
+        if file.read_xref().is_err() || file.trailer.get(b"Root").is_none() {
+            file.reconstruct()?;
+        }
+        Ok(file)
+    }
+
+    fn read_xref(&mut self) -> Result<()> {
+        let data = self.data.clone();
+        let tail_start = data.len().saturating_sub(1024);
+        let at = rfind(&data[tail_start..], b"startxref").ok_or(ReadError("no startxref"))? + tail_start;
+        let mut lexer = Lexer { data: &data, pos: at + 9 };
+        let Token::Obj(Obj::Int(mut offset)) = lexer.token()? else {
+            return Err(ReadError("bad startxref"));
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut first = true;
+        loop {
+            if offset < 0 || offset as usize >= data.len() || !seen.insert(offset) {
+                return Err(ReadError("bad xref offset"));
+            }
+            let trailer = self.read_section(offset as usize)?;
+            if first {
+                self.trailer = trailer.clone();
+                first = false;
+            }
+            // A hybrid file's XRefStm comes before its own section's /Prev.
+            if let Some(Obj::Int(stream)) = trailer.get(b"XRefStm") {
+                let _ = self.read_section(*stream as usize);
+            }
+            match trailer.get(b"Prev") {
+                Some(Obj::Int(previous)) => offset = *previous,
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// One cross-reference section; entries already read (from a later
+    /// section) win.
+    fn read_section(&mut self, offset: usize) -> Result<Dict> {
+        let data = self.data.clone();
+        let mut lexer = Lexer { data: &data, pos: offset };
+        lexer.skip_white();
+        if data[lexer.pos..].starts_with(b"xref") {
+            lexer.pos += 4;
+            loop {
+                let token = lexer.token()?;
+                match token {
+                    Token::Keyword(word) if word == b"trailer" => break,
+                    Token::Obj(Obj::Int(start)) => {
+                        let Token::Obj(Obj::Int(count)) = lexer.token()? else {
+                            return Err(ReadError("bad xref subsection"));
+                        };
+                        for number in start..start + count {
+                            let Token::Obj(Obj::Int(position)) = lexer.token()? else {
+                                return Err(ReadError("bad xref entry"));
+                            };
+                            let _generation = lexer.token()?;
+                            let Token::Keyword(kind) = lexer.token()? else {
+                                return Err(ReadError("bad xref entry"));
+                            };
+                            if kind == b"n" && position > 0 {
+                                self.entries.entry(number as u32).or_insert(Entry::Offset(position as usize));
+                            } else {
+                                self.entries.entry(number as u32).or_insert(Entry::Offset(0));
+                            }
+                        }
+                    }
+                    _ => return Err(ReadError("bad xref table")),
+                }
+            }
+            let mut parser = Parser { lexer, file: None };
+            match parser.object()? {
+                Obj::Dict(dict) => Ok((*dict).clone()),
+                _ => Err(ReadError("bad trailer")),
+            }
+        } else {
+            // An xref stream: "n g obj << ... >> stream".
+            let mut parser = Parser { lexer, file: None };
+            let _number = parser.lexer.token()?;
+            let _generation = parser.lexer.token()?;
+            let _obj = parser.lexer.token()?;
+            let Obj::Stream(dict, raw) = parser.object()? else {
+                return Err(ReadError("bad xref stream"));
+            };
+            let decoded = decode_stream(&dict, &raw, None)?;
+            let widths: Vec<usize> = match dict.get(b"W") {
+                Some(Obj::Array(items)) => items.iter().map(|item| item.number().unwrap_or(0.0) as usize).collect(),
+                _ => return Err(ReadError("xref stream without /W")),
+            };
+            if widths.len() != 3 {
+                return Err(ReadError("bad /W"));
+            }
+            let size = match dict.get(b"Size") {
+                Some(Obj::Int(size)) => *size,
+                _ => 0,
+            };
+            let index: Vec<i64> = match dict.get(b"Index") {
+                Some(Obj::Array(items)) => items.iter().map(|item| item.number().unwrap_or(0.0) as i64).collect(),
+                _ => vec![0, size],
+            };
+            let row = widths.iter().sum::<usize>();
+            let mut rows = decoded.chunks_exact(row.max(1));
+            for pair in index.chunks(2) {
+                let [start, count] = pair else { break };
+                for number in *start..start + count {
+                    let Some(entry) = rows.next() else { break };
+                    let field = |from: usize, width: usize, default: u64| {
+                        if width == 0 {
+                            default
+                        } else {
+                            entry[from..from + width].iter().fold(0u64, |value, byte| value << 8 | u64::from(*byte))
+                        }
+                    };
+                    let kind = field(0, widths[0], 1);
+                    let second = field(widths[0], widths[1], 0);
+                    let third = field(widths[0] + widths[1], widths[2], 0);
+                    let entry = match kind {
+                        1 => Entry::Offset(second as usize),
+                        2 => Entry::Compressed { stream: second as u32, index: third as u32 },
+                        _ => Entry::Offset(0),
+                    };
+                    self.entries.entry(number as u32).or_insert(entry);
+                }
+            }
+            Ok((*dict).clone())
+        }
+    }
+
+    /// xpdf's constructXRef: every "n g obj" in the file, and the last
+    /// trailer dictionary or the catalog found.
+    fn reconstruct(&mut self) -> Result<()> {
+        let data = self.data.clone();
+        self.entries.clear();
+        let mut position = 0;
+        let mut root = None;
+        while let Some(at) = find(&data[position..], b" obj") {
+            let end = position + at;
+            // Walk back over "n g".
+            let mut start = end;
+            let mut fields = 0;
+            while fields < 2 {
+                while start > 0 && data[start - 1] == b' ' {
+                    start -= 1;
+                }
+                let digits_end = start;
+                while start > 0 && data[start - 1].is_ascii_digit() {
+                    start -= 1;
+                }
+                if start == digits_end {
+                    break;
+                }
+                fields += 1;
+            }
+            if fields == 2 {
+                let text = String::from_utf8_lossy(&data[start..end]).into_owned();
+                if let Some(number) = text.split_whitespace().next().and_then(|n| n.parse::<u32>().ok()) {
+                    self.entries.insert(number, Entry::Offset(start));
+                }
+            }
+            position = end + 4;
+        }
+        if let Some(at) = rfind(&data, b"trailer") {
+            let mut parser = Parser { lexer: Lexer { data: &data, pos: at + 7 }, file: None };
+            if let Ok(Obj::Dict(dict)) = parser.object() {
+                self.trailer = (*dict).clone();
+            }
+        }
+        if self.trailer.get(b"Root").is_none() {
+            let numbers: Vec<u32> = self.entries.keys().copied().collect();
+            for number in numbers {
+                if let Ok(Obj::Dict(dict)) = self.object(number) {
+                    if matches!(dict.get(b"Type"), Some(Obj::Name(name)) if name.as_ref() == b"Catalog") {
+                        root = Some(number);
+                    }
+                }
+            }
+            let root = root.ok_or(ReadError("no catalog"))?;
+            self.trailer.0.push((b"Root".as_slice().into(), Obj::Ref(root, 0)));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn object(&self, number: u32) -> Result<Obj> {
+        if let Some(cached) = self.cache.lock().unwrap().get(&number) {
+            return Ok(cached.clone());
+        }
+        let object = match self.entries.get(&number) {
+            None | Some(Entry::Offset(0)) => Obj::Null,
+            Some(&Entry::Offset(offset)) => {
+                let mut parser = Parser { lexer: Lexer { data: &self.data, pos: offset }, file: Some(self) };
+                let _number = parser.lexer.token()?;
+                let _generation = parser.lexer.token()?;
+                match parser.lexer.token()? {
+                    Token::Keyword(word) if word == b"obj" => {}
+                    _ => return Err(ReadError("object header expected")),
+                }
+                parser.object()?
+            }
+            Some(&Entry::Compressed { stream, index }) => {
+                let Obj::Stream(dict, raw) = self.object(stream)? else {
+                    return Err(ReadError("object stream expected"));
+                };
+                let decoded = decode_stream(&dict, &raw, Some(self))?;
+                let count = match dict.get(b"N") {
+                    Some(Obj::Int(n)) => *n as usize,
+                    _ => 0,
+                };
+                let first = match dict.get(b"First") {
+                    Some(Obj::Int(n)) => *n as usize,
+                    _ => 0,
+                };
+                let mut lexer = Lexer { data: &decoded, pos: 0 };
+                let mut offset = None;
+                for position in 0..count {
+                    let Token::Obj(Obj::Int(_)) = lexer.token()? else { break };
+                    let Token::Obj(Obj::Int(relative)) = lexer.token()? else { break };
+                    if position == index as usize {
+                        offset = Some(relative as usize);
+                    }
+                }
+                let offset = offset.ok_or(ReadError("object not in its stream"))?;
+                let mut parser = Parser { lexer: Lexer { data: &decoded, pos: first + offset }, file: Some(self) };
+                parser.object()?
+            }
+        };
+        self.cache.lock().unwrap().insert(number, object.clone());
+        Ok(object)
+    }
+
+    pub(crate) fn resolve(&self, object: &Obj) -> Result<Obj> {
+        let mut current = object.clone();
+        for _ in 0..32 {
+            match current {
+                Obj::Ref(number, _) => current = self.object(number)?,
+                other => return Ok(other),
+            }
+        }
+        Err(ReadError("reference loop"))
+    }
+
+    fn resolved(&self, dict: &Dict, key: &[u8]) -> Option<Obj> {
+        dict.get(key).and_then(|value| self.resolve(value).ok()).filter(|value| *value != Obj::Null)
+    }
+
+    /// The page tree's leaves in order, with Resources, MediaBox, CropBox
+    /// and Rotate inherited as xpdf's PageAttrs inherits them.
+    pub(crate) fn pages(&self) -> Result<Vec<PdfPage>> {
+        let root = self.trailer.get(b"Root").ok_or(ReadError("no root"))?;
+        let catalog = self.resolve(root)?;
+        let catalog = catalog.dict().ok_or(ReadError("bad catalog"))?;
+        let tree = catalog.get(b"Pages").ok_or(ReadError("no page tree"))?.clone();
+        let mut pages = Vec::new();
+        let inherited = Inherited { resources: None, media_box: None, crop_box: None, rotate: 0 };
+        self.collect_pages(&tree, &inherited, &mut pages, 0)?;
+        Ok(pages)
+    }
+
+    fn collect_pages(&self, node: &Obj, inherited: &Inherited, pages: &mut Vec<PdfPage>, depth: u32) -> Result<()> {
+        if depth > 64 {
+            return Err(ReadError("page tree too deep"));
+        }
+        let reference = match node {
+            Obj::Ref(number, generation) => (*number, *generation),
+            _ => (0, 0),
+        };
+        let resolved = self.resolve(node)?;
+        let Some(dict) = resolved.dict() else { return Ok(()) };
+        let rect = |key: &[u8]| -> Option<[f64; 4]> {
+            match self.resolved(dict, key)? {
+                Obj::Array(items) if items.len() == 4 => {
+                    let mut values = [0.0; 4];
+                    for (slot, item) in values.iter_mut().zip(items.iter()) {
+                        *slot = self.resolve(item).ok()?.number()?;
+                    }
+                    // xpdf normalizes so that x1 <= x2 and y1 <= y2.
+                    if values[0] > values[2] {
+                        values.swap(0, 2);
+                    }
+                    if values[1] > values[3] {
+                        values.swap(1, 3);
+                    }
+                    Some(values)
+                }
+                _ => None,
+            }
+        };
+        let here = Inherited {
+            resources: self.resolved(dict, b"Resources").or_else(|| inherited.resources.clone()),
+            media_box: rect(b"MediaBox").or(inherited.media_box),
+            crop_box: rect(b"CropBox").or(inherited.crop_box),
+            rotate: match self.resolved(dict, b"Rotate") {
+                Some(value) => value.number().unwrap_or(0.0) as i64,
+                None => inherited.rotate,
+            },
+        };
+        let is_tree = matches!(self.resolved(dict, b"Type"), Some(Obj::Name(name)) if name.as_ref() == b"Pages")
+            || dict.get(b"Kids").is_some();
+        if is_tree {
+            if let Some(Obj::Array(kids)) = self.resolved(dict, b"Kids") {
+                for kid in kids.iter() {
+                    self.collect_pages(kid, &here, pages, depth + 1)?;
+                }
+            }
+            return Ok(());
+        }
+        // PageAttrs: the default MediaBox is US Letter; CropBox defaults
+        // to it and is clipped to it; the other boxes default to the
+        // CropBox and are clipped to the MediaBox.
+        let media = here.media_box.unwrap_or([0.0, 0.0, 612.0, 792.0]);
+        let clip = |r: [f64; 4]| [r[0].max(media[0]), r[1].max(media[1]), r[2].min(media[2]), r[3].min(media[3])];
+        let crop = here.crop_box.map_or(media, clip);
+        let other = |key: &[u8]| rect(key).map_or(crop, clip);
+        pages.push(PdfPage {
+            reference,
+            dict: Arc::new(dict.clone()),
+            resources: here.resources,
+            media_box: media,
+            crop_box: crop,
+            bleed_box: other(b"BleedBox"),
+            trim_box: other(b"TrimBox"),
+            art_box: other(b"ArtBox"),
+            rotate: here.rotate,
+        });
+        Ok(())
+    }
+
+    /// A named destination's page (xpdf findDest, then findPage): the
+    /// catalog's /Dests dictionary or the /Names /Dests name tree.
+    pub(crate) fn find_dest_page(&self, name: &[u8]) -> Option<(u32, u16)> {
+        let catalog = self.resolve(self.trailer.get(b"Root")?).ok()?;
+        let catalog = catalog.dict()?;
+        let mut dest = None;
+        if let Some(Obj::Dict(dests)) = self.resolved(catalog, b"Dests") {
+            dest = self.resolved(&dests, name);
+        }
+        if dest.is_none() {
+            if let Some(Obj::Dict(names)) = self.resolved(catalog, b"Names") {
+                if let Some(tree) = self.resolved(&names, b"Dests") {
+                    dest = self.name_tree_lookup(&tree, name, 0);
+                }
+            }
+        }
+        let dest = match dest? {
+            Obj::Dict(dict) => self.resolved(&dict, b"D")?,
+            other => other,
+        };
+        match dest {
+            Obj::Array(items) => match items.first()? {
+                Obj::Ref(number, generation) => Some((*number, *generation)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn name_tree_lookup(&self, node: &Obj, name: &[u8], depth: u32) -> Option<Obj> {
+        if depth > 32 {
+            return None;
+        }
+        let node = self.resolve(node).ok()?;
+        let dict = node.dict()?;
+        if let Some(Obj::Array(names)) = self.resolved(dict, b"Names") {
+            for pair in names.chunks(2) {
+                if let [Obj::Str(key), value] = pair {
+                    if key.as_ref() == name {
+                        return self.resolve(value).ok();
+                    }
+                }
+            }
+        }
+        if let Some(Obj::Array(kids)) = self.resolved(dict, b"Kids") {
+            for kid in kids.iter() {
+                if let Some(found) = self.name_tree_lookup(kid, name, depth + 1) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+}
+
+struct Inherited {
+    resources: Option<Obj>,
+    media_box: Option<[f64; 4]>,
+    crop_box: Option<[f64; 4]>,
+    rotate: i64,
+}
+
+/// A stream's data with its filters applied. Supports FlateDecode (with
+/// PNG and TIFF predictors), ASCIIHexDecode and ASCII85Decode.
+pub(crate) fn decode_stream(dict: &Dict, raw: &[u8], file: Option<&PdfFile>) -> Result<Vec<u8>> {
+    let resolve = |object: &Obj| match file {
+        Some(file) => file.resolve(object).unwrap_or(Obj::Null),
+        None => object.clone(),
+    };
+    let filters: Vec<Obj> = match dict.get(b"Filter").map(resolve) {
+        None | Some(Obj::Null) => Vec::new(),
+        Some(Obj::Array(items)) => items.iter().map(resolve).collect(),
+        Some(other) => vec![other],
+    };
+    let parameters: Vec<Obj> = match dict.get(b"DecodeParms").map(resolve) {
+        None | Some(Obj::Null) => Vec::new(),
+        Some(Obj::Array(items)) => items.iter().map(resolve).collect(),
+        Some(other) => vec![other],
+    };
+    let mut data = raw.to_vec();
+    for (index, filter) in filters.iter().enumerate() {
+        let Obj::Name(name) = filter else {
+            return Err(ReadError("bad filter"));
+        };
+        data = match name.as_ref() {
+            b"FlateDecode" | b"Fl" => {
+                let inflated = inflate::inflate_zlib(&data, true).map_err(|_| ReadError("bad flate data"))?;
+                match parameters.get(index) {
+                    Some(Obj::Dict(parameters)) => predict(inflated, parameters)?,
+                    _ => inflated,
+                }
+            }
+            b"ASCIIHexDecode" | b"AHx" => {
+                let digits: Vec<u8> = data
+                    .iter()
+                    .take_while(|&&byte| byte != b'>')
+                    .filter(|byte| byte.is_ascii_hexdigit())
+                    .map(|&byte| hex_value(byte))
+                    .collect();
+                digits.chunks(2).map(|pair| pair[0] << 4 | pair.get(1).copied().unwrap_or(0)).collect()
+            }
+            b"ASCII85Decode" | b"A85" => ascii85(&data),
+            _ => return Err(ReadError("unsupported filter")),
+        };
+    }
+    Ok(data)
+}
+
+fn ascii85(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut group = Vec::with_capacity(5);
+    for &byte in data {
+        match byte {
+            b'~' => break,
+            b'z' if group.is_empty() => out.extend_from_slice(&[0; 4]),
+            b'!'..=b'u' => {
+                group.push(u32::from(byte - b'!'));
+                if group.len() == 5 {
+                    let value = group.iter().fold(0u32, |value, digit| value.wrapping_mul(85).wrapping_add(*digit));
+                    out.extend_from_slice(&value.to_be_bytes());
+                    group.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+    if group.len() > 1 {
+        let kept = group.len() - 1;
+        while group.len() < 5 {
+            group.push(84);
+        }
+        let value = group.iter().fold(0u32, |value, digit| value.wrapping_mul(85).wrapping_add(*digit));
+        out.extend_from_slice(&value.to_be_bytes()[..kept]);
+    }
+    out
+}
+
+fn predict(data: Vec<u8>, parameters: &Dict) -> Result<Vec<u8>> {
+    let integer = |key: &[u8], default: i64| match parameters.get(key) {
+        Some(Obj::Int(value)) => *value,
+        _ => default,
+    };
+    let predictor = integer(b"Predictor", 1);
+    if predictor < 2 {
+        return Ok(data);
+    }
+    let colors = integer(b"Colors", 1).max(1) as usize;
+    let bits = integer(b"BitsPerComponent", 8).max(1) as usize;
+    let columns = integer(b"Columns", 1).max(1) as usize;
+    let pixel = (colors * bits).div_ceil(8);
+    let row = (colors * bits * columns).div_ceil(8);
+    if predictor == 2 {
+        // TIFF predictor 2, for 8-bit components.
+        let mut out = data;
+        if bits == 8 {
+            for line in out.chunks_mut(row) {
+                for index in colors..line.len() {
+                    line[index] = line[index].wrapping_add(line[index - colors]);
+                }
+            }
+        }
+        return Ok(out);
+    }
+    Ok(png_unfilter(&data, row, pixel))
+}
+
+/// PNG row filters (each row starts with its filter type).
+pub(crate) fn png_unfilter(data: &[u8], row: usize, pixel: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut previous = vec![0u8; row];
+    for chunk in data.chunks(row + 1) {
+        let Some((&kind, line)) = chunk.split_first() else { break };
+        let mut current = line.to_vec();
+        current.resize(row, 0);
+        for index in 0..row {
+            let left = if index >= pixel { current[index - pixel] } else { 0 };
+            let up = previous[index];
+            let up_left = if index >= pixel { previous[index - pixel] } else { 0 };
+            let add = match kind {
+                1 => left,
+                2 => up,
+                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                4 => {
+                    let p = i16::from(left) + i16::from(up) - i16::from(up_left);
+                    let (pa, pb, pc) = ((p - i16::from(left)).abs(), (p - i16::from(up)).abs(), (p - i16::from(up_left)).abs());
+                    if pa <= pb && pa <= pc {
+                        left
+                    } else if pb <= pc {
+                        up
+                    } else {
+                        up_left
+                    }
+                }
+                _ => 0,
+            };
+            current[index] = current[index].wrapping_add(add);
+        }
+        out.extend_from_slice(&current);
+        previous = current;
+    }
+    out
+}
+
+/// Writes a direct object as PDF syntax; references go through `refer`.
+pub(crate) fn write_object(object: &Obj, out: &mut Vec<u8>, refer: &mut dyn FnMut(u32, u16) -> usize) {
+    match object {
+        Obj::Null => out.extend_from_slice(b"null"),
+        Obj::Bool(value) => out.extend_from_slice(if *value { b"true" } else { b"false" }),
+        Obj::Int(value) => out.extend_from_slice(value.to_string().as_bytes()),
+        Obj::Real(_, text) => out.extend_from_slice(text),
+        Obj::Str(text) => write_string(text, out),
+        Obj::Name(name) => write_name(name, out),
+        Obj::Array(items) => {
+            out.push(b'[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(b' ');
+                }
+                write_object(item, out, refer);
+            }
+            out.push(b']');
+        }
+        Obj::Dict(dict) => write_dict(dict, out, refer),
+        Obj::Stream(dict, _) => write_dict(dict, out, refer),
+        Obj::Ref(number, generation) => {
+            let new = refer(*number, *generation);
+            out.extend_from_slice(format!("{new} 0 R").as_bytes());
+        }
+    }
+}
+
+pub(crate) fn write_dict(dict: &Dict, out: &mut Vec<u8>, refer: &mut dyn FnMut(u32, u16) -> usize) {
+    out.extend_from_slice(b"<<");
+    for (key, value) in &dict.0 {
+        write_name(key, out);
+        out.push(b' ');
+        write_object(value, out, refer);
+    }
+    out.extend_from_slice(b">>");
+}
+
+pub(crate) fn write_name(name: &[u8], out: &mut Vec<u8>) {
+    out.push(b'/');
+    for &byte in name {
+        if byte <= b' ' || byte >= 0x7f || is_delimiter(byte) || byte == b'#' {
+            out.extend_from_slice(format!("#{byte:02X}").as_bytes());
+        } else {
+            out.push(byte);
+        }
+    }
+}
+
+pub(crate) fn write_string(text: &[u8], out: &mut Vec<u8>) {
+    out.push(b'(');
+    for &byte in text {
+        match byte {
+            b'(' | b')' | b'\\' => {
+                out.push(b'\\');
+                out.push(byte);
+            }
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            _ => out.push(byte),
+        }
+    }
+    out.push(b')');
+}

@@ -1,0 +1,12 @@
+font /usr/local/texlive/2026/texmf-dist/fonts/opentype/public/lm/lmroman10-bold.otf
+name LMRoman10-Bold
+tag VQJHQY
+cidset 800000002001200000804000004008
+used 0 34 47 50 72 81 105 116
+fdref 80
+ffref 81
+csref 83
+wref 82
+w [34[818]47[639]50[527]72[319]81[575]105[447]116[607]]
+cidfont <</Type/Font/Subtype/CIDFontType0/BaseFont/VQJHQY+LMRoman10-Bold/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor 80 0 R/DW 280/W 82 0 R>>
+descriptor <</Type/FontDescriptor/Ascent 806/Descent -194/StemV 114/CapHeight 806/AvgWidth 632/FontBBox[-486 -295 1607 1133]/ItalicAngle 0/Flags 262150/Style<</Panose<000000000800000000000000>>>/FontName/VQJHQY+LMRoman10-Bold/FontFile3 81 0 R/CIDSet 83 0 R>>

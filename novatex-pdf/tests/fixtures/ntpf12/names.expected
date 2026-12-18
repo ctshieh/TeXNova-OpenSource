@@ -1,0 +1,69 @@
+1 0 obj
+<<
+/Font << /F1 4 0 R /F3 5 0 R >>
+/ProcSet [ /PDF /Text ]
+>>
+3 0 obj
+<<
+/Length 129       
+>>
+stream
+BT
+/F1 9.9626 Tf 72 761.72 Td [(A)]TJ/F1 11.9552 Tf [(B)]TJ/F3 9.9626 Tf [(C)]TJ/F1 9.9626 Tf [(D)]TJ [(E)]TJ [(F)]TJ [(G)]TJ
+ET
+
+endstream
+4 0 obj
+<<
+/Type /Font
+/Subtype /Type1
+/BaseFont /ZQKWBZ+CMR10
+/FontDescriptor 12 0 R
+/FirstChar 65
+/LastChar 71
+/Widths 8 0 R
+>>
+5 0 obj
+<<
+/Type /Font
+/Subtype /Type1
+/BaseFont /UNRHAG+CMBX10
+/FontDescriptor 10 0 R
+/FirstChar 67
+/LastChar 67
+/Widths 7 0 R
+>>
+7 0 obj
+[830.6]
+8 0 obj
+[750 708.3 722.2 763.9 680.6 652.8 784.7]
+10 0 obj
+<<
+/Type /FontDescriptor
+/FontName /UNRHAG+CMBX10
+/Flags 4
+/FontBBox [-56 -250 1164 750]
+/Ascent 694
+/CapHeight 686
+/Descent -194
+/ItalicAngle 0
+/StemV 114
+/XHeight 444
+/CharSet (/C)
+/FontFile 9 0 R
+>>
+12 0 obj
+<<
+/Type /FontDescriptor
+/FontName /ZQKWBZ+CMR10
+/Flags 4
+/FontBBox [-40 -250 1009 750]
+/Ascent 694
+/CapHeight 683
+/Descent -194
+/ItalicAngle 0
+/StemV 69
+/XHeight 431
+/CharSet (/A/B/D/E/F/G)
+/FontFile 11 0 R
+>>

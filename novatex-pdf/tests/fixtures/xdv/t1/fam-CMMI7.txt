@@ -1,0 +1,6 @@
+CMMI7
+IHFQBD
+110
+110 110 35
+[706]
+<</Type/FontDescriptor/CapHeight 683/Ascent 694/Descent -194/ItalicAngle -14.04/StemV 81/Flags 70/FontBBox[-1 -250 1171 750]/FontFile3 35 0 R/CharSet(/n)/FontName/IHFQBD+CMMI7>>

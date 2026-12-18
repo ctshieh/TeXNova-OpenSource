@@ -1,0 +1,12 @@
+font /usr/local/texlive/2026/texmf-dist/fonts/opentype/public/lm/lmroman7-regular.otf
+name LMRoman7-Regular
+tag YLEHGQ
+cidset 8000000000000000000020
+used 0 82
+fdref 76
+ffref 77
+csref 79
+wref 78
+w [82[569]]
+cidfont <</Type/Font/Subtype/CIDFontType0/BaseFont/YLEHGQ+LMRoman7-Regular/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor 76 0 R/DW 280/W 78 0 R>>
+descriptor <</Type/FontDescriptor/Ascent 806/Descent -194/StemV 79/CapHeight 806/AvgWidth 621/FontBBox[-483 -292 1562 1124]/ItalicAngle 0/Flags 6/Style<</Panose<000000000500000000000000>>>/FontName/YLEHGQ+LMRoman7-Regular/FontFile3 77 0 R/CIDSet 79 0 R>>

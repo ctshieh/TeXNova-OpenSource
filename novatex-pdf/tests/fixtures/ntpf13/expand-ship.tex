@@ -1,0 +1,13 @@
+\catcode`\{=1 \catcode`\}=2 \catcode`\#=6 \catcode`\^=7 \catcode`\$=3 \catcode`\_=8 \def\space{ }
+\pdfoutput=1 \pdfcompresslevel=0 \tracingonline=1
+\showboxdepth=100 \showboxbreadth=10000 \hbadness=10000 \vbadness=10000
+\parindent=0pt \tolerance=10000 \parfillskip=0pt \pdfadjustspacing=2
+\pdfmapline{cmr10 CMR10 <cmr10.pfb}
+\message{[begin]}
+\font\f=cmr10 \f \pdffontexpand\f 20 20 1 autoexpand
+\setbox0\hbox{aaaa aaaa}\dimen0=\wd0 \advance\dimen0 by 51095sp
+\setbox9\vbox{\hsize\dimen0 \noindent aaaa aaaa\par}
+\setbox8\vbox{\hsize\dimen0 \noindent aaaa\kern3pt AV\par}
+\setbox7\vbox{\unvbox9 \unvbox8}\showbox7 \shipout\box7
+\message{[end]}
+\end

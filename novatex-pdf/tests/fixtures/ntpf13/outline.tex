@@ -1,0 +1,13 @@
+\catcode`\{=1 \catcode`\}=2 \catcode`\#=6 \pdfoutput=1 \pdfcompresslevel=0 \pdfobjcompresslevel=0
+\pdfdest name{sec} fit
+\pdfoutline goto name{sec} count -1 {Intro (a) \string\\ b}
+\pdfoutline goto num 3 {(already)}
+\pdfoutline goto page 1 {/Fit} {<FEFF0041>}
+\pdfoutline user{<< /S /URI /URI (http://x) >>} {Plain}
+\pdfoutline goto file{f.pdf} name{x} newwindow {T}
+\pdfoutline goto file{f.pdf} page 2 {/FitH 3} nonewwindow {T2}
+\pdfoutline goto name{a b} {Sp)ace}
+\pdfcatalog{} openaction goto page 1 {/Fit}
+\pdfdest num 3 fit
+\shipout\hbox{x}
+\end

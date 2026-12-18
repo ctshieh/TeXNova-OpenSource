@@ -1,0 +1,6 @@
+MSAM10
+HCKNPG
+9 41 42 92
+9 92 638
+[777 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 666 666 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 722]
+<</Type/FontDescriptor/CapHeight 0/Ascent 0/Descent 0/ItalicAngle 0/StemV 40/Flags 6/FontBBox[8 -463 1331 1003]/FontFile3 638 0 R/CharSet(/anticlockwise/therefore/because/angle)/FontName/HCKNPG+MSAM10>>

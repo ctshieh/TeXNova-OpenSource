@@ -1,0 +1,170 @@
+--- default
+<<
+/Producer (@PRODUCER@)
+/Creator (TeX)
+/CreationDate (D:20251217000000Z)
+/ModDate (D:20251217000000Z)
+/Trapped /False
+/PTEX.Fullbanner (@BANNER@)
+>>
+--- replace-three
+<<
+/Producer (Me) /Creator (You) /Trapped /True
+/CreationDate (D:20251217000000Z)
+/ModDate (D:20251217000000Z)
+/PTEX.Fullbanner (@BANNER@)
+>>
+--- producer-twice
+<<
+/Producer (A)/Producer (B)
+/Creator (TeX)
+/CreationDate (D:20251217000000Z)
+/ModDate (D:20251217000000Z)
+/Trapped /False
+/PTEX.Fullbanner (@BANNER@)
+>>
+--- joined
+<<
+/Producer (@PRODUCER@)
+/Trapped/False/Creator (b)
+/CreationDate (D:20251217000000Z)
+/ModDate (D:20251217000000Z)
+/PTEX.Fullbanner (@BANNER@)
+>>
+--- dates
+<<
+/Producer (@PRODUCER@)
+/CreationDate (D:2000) /ModDate (D:2001) /Title (T)
+/Creator (TeX)
+/Trapped /False
+/PTEX.Fullbanner (@BANNER@)
+>>
+--- creationdate-only
+<<
+/Producer (@PRODUCER@)
+/CreationDate (x)
+/Creator (TeX)
+/ModDate (D:20251217000000Z)
+/Trapped /False
+/PTEX.Fullbanner (@BANNER@)
+>>
+--- omitdate
+<<
+/Producer (@PRODUCER@)
+/Creator (TeX)
+/Trapped /False
+/PTEX.Fullbanner (@BANNER@)
+>>
+--- omitdate-moddate
+<<
+/Producer (@PRODUCER@)
+/ModDate (m)
+/Creator (TeX)
+/Trapped /False
+/PTEX.Fullbanner (@BANNER@)
+>>
+--- suppress-banner
+<<
+/Producer (@PRODUCER@)
+/Creator (TeX)
+/CreationDate (D:20251217000000Z)
+/ModDate (D:20251217000000Z)
+/Trapped /False
+>>
+--- leading-space
+<<
+ /Producer (X) /Trapped/Unknown
+/Creator (TeX)
+/CreationDate (D:20251217000000Z)
+/ModDate (D:20251217000000Z)
+/PTEX.Fullbanner (@BANNER@)
+>>
+--- in-string
+<<
+/Author (/Producer)
+/Creator (TeX)
+/CreationDate (D:20251217000000Z)
+/ModDate (D:20251217000000Z)
+/Trapped /False
+/PTEX.Fullbanner (@BANNER@)
+>>
+--- no-slash
+<<
+/Producer (@PRODUCER@)
+/Author (Producer)
+/Creator (TeX)
+/CreationDate (D:20251217000000Z)
+/ModDate (D:20251217000000Z)
+/Trapped /False
+/PTEX.Fullbanner (@BANNER@)
+>>
+--- prefix
+<<
+/ProducerX (a)
+/Creator (TeX)
+/CreationDate (D:20251217000000Z)
+/ModDate (D:20251217000000Z)
+/Trapped /False
+/PTEX.Fullbanner (@BANNER@)
+>>
+--- lowercase
+<<
+/Producer (@PRODUCER@)
+/producer (a)
+/Creator (TeX)
+/CreationDate (D:20251217000000Z)
+/ModDate (D:20251217000000Z)
+/Trapped /False
+/PTEX.Fullbanner (@BANNER@)
+>>
+--- hash-escape
+<<
+/Producer#20 (a)
+/Creator (TeX)
+/CreationDate (D:20251217000000Z)
+/ModDate (D:20251217000000Z)
+/Trapped /False
+/PTEX.Fullbanner (@BANNER@)
+>>
+--- empty
+<<
+/Producer (@PRODUCER@)
+/Creator (TeX)
+/CreationDate (D:20251217000000Z)
+/ModDate (D:20251217000000Z)
+/Trapped /False
+/PTEX.Fullbanner (@BANNER@)
+>>
+--- hyperref-default
+<<
+/Producer (@PRODUCER@)
+/Author()/Title()/Subject()/Creator(LaTeX with hyperref)/Keywords()
+/CreationDate (D:20251217000000Z)
+/ModDate (D:20251217000000Z)
+/Trapped /False
+/PTEX.Fullbanner (@BANNER@)
+>>
+--- hyperref-producer-creator
+<<
+/Author()/Title()/Subject()/Creator(\376\377\000C\0001)/Producer(\376\377\000P\0001)/Keywords()
+/CreationDate (D:20251217000000Z)
+/ModDate (D:20251217000000Z)
+/Trapped /False
+/PTEX.Fullbanner (@BANNER@)
+>>
+--- hyperref-empty
+<<
+/Author()/Title()/Subject()/Creator()/Producer()/Keywords()
+/CreationDate (D:20251217000000Z)
+/ModDate (D:20251217000000Z)
+/Trapped /False
+/PTEX.Fullbanner (@BANNER@)
+>>
+--- hyperref-trapped
+<<
+/Producer (@PRODUCER@)
+/Author()/Title(\376\377\000T)/Subject()/Creator(LaTeX with hyperref)/Keywords()/Trapped/True
+/CreationDate (D:20251217000000Z)
+/ModDate (D:20251217000000Z)
+/PTEX.Fullbanner (@BANNER@)
+>>

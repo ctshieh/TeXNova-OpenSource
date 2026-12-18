@@ -1,0 +1,9 @@
+\catcode`\{=1 \catcode`\}=2 \pdfoutput=1 \pdfcompresslevel=0 \pdfobjcompresslevel=0 \catcode`\#=6
+\font\a=cmr10 \a \hsize=40pt \parindent=0pt \tolerance=10000
+\def\probe#1{\immediate\pdfobj{(probe)}\immediate\write16{#1: \the\pdflastobj}}
+\probe{before}
+\setbox1\vbox{\indent\pdfstartlink user{/A << /S /URI /URI (x) >>}aaa bbb ccc ddd eee\pdfendlink\immediate\write16{link: \the\pdflastlink}\par}
+\probe{after box}
+\shipout\box1
+\probe{after ship}
+\end

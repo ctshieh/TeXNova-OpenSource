@@ -1,0 +1,1004 @@
+//! Images for \pdfximage: reading (writeimg.c read_image, writepng.c
+//! read_png_info, writejpg.c read_jpg_info, pdftoepdf.cc read_pdf_info)
+//! and writing them as XObjects (write_png, write_jpg, write_epdf).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::inflate;
+use super::reader::{self, Dict, Obj, PdfFile};
+use super::{Pdf, PdfError};
+
+/// pdftex.web's pdf_box_spec_media … pdf_box_spec_art.
+pub const BOX_MEDIA: u8 = 1;
+pub const BOX_CROP: u8 = 2;
+pub const BOX_BLEED: u8 = 3;
+pub const BOX_TRIM: u8 = 4;
+pub const BOX_ART: u8 = 5;
+
+#[derive(Clone, Debug)]
+pub(crate) struct Image {
+    pub(crate) data: Arc<[u8]>,
+    pub(crate) kind: ImageKind,
+    /// Pixels for bitmaps; scaled points for a PDF page (bp2int).
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) x_res: i32,
+    pub(crate) y_res: i32,
+    pub(crate) rotate: i32,
+    pub(crate) pages: i32,
+    pub(crate) colordepth: i32,
+    /// The `colorspace` object number, 0 for none.
+    pub(crate) colorspace: i32,
+    /// NTPF 1.4: the alpha group's number (a PNG with an alpha channel),
+    /// else 0.
+    pub(crate) alpha_group: usize,
+    /// NTPF 1.4: \pdfsuppressptexinfo & 14 when the image is written; none
+    /// before 1.4 (no /PTEX keys).
+    pub(crate) suppress: Option<u8>,
+}
+
+impl PartialEq for Image {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.data, &other.data)
+            && self.width == other.width
+            && self.height == other.height
+            && self.colorspace == other.colorspace
+            && match (&self.kind, &other.kind) {
+                (ImageKind::Pdf(a), ImageKind::Pdf(b)) => a.page == b.page && a.page_box == b.page_box,
+                (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
+            }
+    }
+}
+
+impl Eq for Image {}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ImageKind {
+    Png(PngInfo),
+    Jpeg { bits: u8, components: u8 },
+    Pdf(PdfImage),
+}
+
+pub(crate) type ReplacedFontRef = super::epdf_font::ReplacedFont;
+
+#[derive(Clone, Debug)]
+pub(crate) struct PdfImage {
+    pub(crate) file: Arc<PdfFile>,
+    /// 1-based selected page.
+    pub(crate) page: usize,
+    pub(crate) page_box: u8,
+    pub(crate) orig_x: i32,
+    pub(crate) orig_y: i32,
+    /// The page's Type 1 fonts that pdfTeX replaces by map fonts.
+    pub(crate) fonts: Vec<super::epdf_font::ReplacedFont>,
+    /// NTPF 1.4: the file name OBJECT 3 gives, for /PTEX.FileName.
+    pub(crate) name: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PngInfo {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    pub(crate) color_type: u8,
+    interlace: u8,
+    palette: Vec<u8>,
+    transparency: Option<Vec<u8>>,
+    gamma: Option<u32>,
+    /// cHRM, iCCP, sBIT, sRGB, bKGD, hIST or sPLT present (writepng.c's
+    /// copy test).
+    blocks_copy: bool,
+    idat: Vec<(usize, usize)>,
+}
+
+impl ImageKind {
+    pub(crate) fn is_pdf(&self) -> bool {
+        matches!(self, ImageKind::Pdf(_))
+    }
+}
+
+/// bp2int (writeimg.c): epdf_* are C floats.
+fn bp2int(value: f64) -> i32 {
+    let single = value as f32;
+    (f64::from(single) * (6_578_176.0 / 100.0)).round() as i32
+}
+
+/// readimage: the file's type by its header, else by its extension.
+pub(crate) fn read_image(
+    name: &[u8],
+    data: Arc<[u8]>,
+    page: i32,
+    page_name: Option<&[u8]>,
+    colorspace: i32,
+    page_box: u8,
+    font_lookup: &dyn Fn(&[u8]) -> Option<Arc<super::epdf_font::MapFont>>,
+) -> Result<Image, String> {
+    let lower = name.to_ascii_lowercase();
+    let kind = if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        b'j'
+    } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        b'p'
+    } else if data.starts_with(b"%PDF-1.") || data.starts_with(b"%PDF-2.") {
+        b'f'
+    } else if lower.ends_with(b".png") {
+        b'p'
+    } else if lower.ends_with(b".jpg") || lower.ends_with(b".jpeg") {
+        b'j'
+    } else if lower.ends_with(b".pdf") {
+        b'f'
+    } else {
+        return Err("unknown type of image".to_owned());
+    };
+    match kind {
+        b'p' => read_png(data, colorspace),
+        b'j' => read_jpeg(data, colorspace),
+        _ => read_pdf(data, page, page_name, colorspace, page_box, font_lookup),
+    }
+}
+
+fn read_png(data: Arc<[u8]>, colorspace: i32) -> Result<Image, String> {
+    let fail = || "libpng: internal error".to_owned();
+    let mut info = PngInfo::default();
+    let mut x_res = 0;
+    let mut y_res = 0;
+    let mut at = 8;
+    while at + 8 <= data.len() {
+        let length = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        let kind = &data[at + 4..at + 8];
+        let body = data.get(at + 8..at + 8 + length).ok_or_else(fail)?;
+        match kind {
+            b"IHDR" if length >= 13 => {
+                info.width = u32::from_be_bytes(body[0..4].try_into().unwrap());
+                info.height = u32::from_be_bytes(body[4..8].try_into().unwrap());
+                info.bit_depth = body[8];
+                info.color_type = body[9];
+                info.interlace = body[12];
+            }
+            b"PLTE" => info.palette = body.to_vec(),
+            b"tRNS" => info.transparency = Some(body.to_vec()),
+            b"gAMA" if length >= 4 => info.gamma = Some(u32::from_be_bytes(body[0..4].try_into().unwrap())),
+            b"cHRM" | b"iCCP" | b"sBIT" | b"sRGB" | b"bKGD" | b"hIST" | b"sPLT" => info.blocks_copy = true,
+            b"pHYs" if length >= 9 && body[8] == 1 => {
+                // round(0.0254 * pixels per meter).
+                let x = u32::from_be_bytes(body[0..4].try_into().unwrap());
+                let y = u32::from_be_bytes(body[4..8].try_into().unwrap());
+                x_res = (0.0254 * f64::from(x)).round() as i32;
+                y_res = (0.0254 * f64::from(y)).round() as i32;
+            }
+            b"IDAT" => info.idat.push((at + 8, length)),
+            b"IEND" => break,
+            _ => {}
+        }
+        at += 12 + length;
+    }
+    if info.width == 0 || info.height == 0 {
+        return Err(fail());
+    }
+    Ok(Image {
+        width: info.width as i32,
+        height: info.height as i32,
+        x_res,
+        y_res,
+        rotate: 0,
+        pages: 1,
+        colordepth: i32::from(info.bit_depth),
+        colorspace,
+        alpha_group: 0,
+        suppress: None,
+        kind: ImageKind::Png(info),
+        data,
+    })
+}
+
+fn read_jpeg(data: Arc<[u8]>, colorspace: i32) -> Result<Image, String> {
+    let two = |at: usize| -> Option<u16> { Some(u16::from_be_bytes([*data.get(at)?, *data.get(at + 1)?])) };
+    if two(0) != Some(0xFFD8) {
+        return Err("reading JPEG image failed (no JPEG header found)".to_owned());
+    }
+    let mut x_res: f64 = 0.0;
+    let mut y_res: f64 = 0.0;
+    if two(2) == Some(0xFFE0) && data.get(6..11) == Some(b"JFIF\0") {
+        let units = data.get(13).copied().unwrap_or(0);
+        x_res = f64::from(two(14).unwrap_or(0));
+        y_res = f64::from(two(16).unwrap_or(0));
+        // img_xres is an integer: *= 2.54 truncates.
+        match units {
+            1 => {}
+            2 => {
+                x_res = (x_res * 2.54).trunc();
+                y_res = (y_res * 2.54).trunc();
+            }
+            _ => {
+                x_res = 0.0;
+                y_res = 0.0;
+            }
+        }
+        if x_res == 0.0 && y_res != 0.0 {
+            x_res = y_res;
+        }
+        if y_res == 0.0 && x_res != 0.0 {
+            y_res = x_res;
+        }
+    } else if two(2) == Some(0xFFE1) {
+        let length = usize::from(two(4).unwrap_or(0));
+        if length > 7 && data.get(6..11) == Some(b"Exif\0") {
+            if let Some((x, y)) = exif_resolution(&data[6..(4 + length).min(data.len())]) {
+                x_res = f64::from(x);
+                y_res = f64::from(y);
+            }
+        }
+    }
+    let mut at = 0;
+    loop {
+        if data.get(at) != Some(&0xFF) {
+            return Err("reading JPEG image failed (no marker found)".to_owned());
+        }
+        let marker = *data.get(at + 1).ok_or("reading JPEG image failed (premature file end)")?;
+        at += 2;
+        match marker {
+            0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+                return Err("unsupported type of compression".to_owned());
+            }
+            0xC0..=0xC3 => {
+                let bits = *data.get(at + 2).ok_or("reading JPEG image failed (premature file end)")?;
+                let height = two(at + 3).unwrap_or(0);
+                let width = two(at + 5).unwrap_or(0);
+                let components = data.get(at + 7).copied().unwrap_or(0);
+                if !matches!(components, 1 | 3 | 4) {
+                    return Err(format!("Unsupported color space {components}"));
+                }
+                return Ok(Image {
+                    width: i32::from(width),
+                    height: i32::from(height),
+                    x_res: x_res as i32,
+                    y_res: y_res as i32,
+                    rotate: 0,
+                    pages: 1,
+                    colordepth: i32::from(bits),
+                    colorspace,
+                    alpha_group: 0,
+                    suppress: None,
+                    kind: ImageKind::Jpeg { bits, components },
+                    data,
+                });
+            }
+            0xD8 | 0xD9 | 0x01 | 0xD0..=0xD7 => {}
+            _ => at += usize::from(two(at).ok_or("reading JPEG image failed (premature file end)")?),
+        }
+    }
+}
+
+/// writejpg.c read_APP1_Exif: XResolution and YResolution of IFD0, in
+/// dots per inch when ResolutionUnit is 2 (or missing) and per cm when 3.
+fn exif_resolution(app: &[u8]) -> Option<(i32, i32)> {
+    let tiff = app.get(6..)?;
+    let little = match tiff.get(0..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |at: usize| -> Option<u32> {
+        let bytes = [*tiff.get(at)?, *tiff.get(at + 1)?];
+        Some(u32::from(if little { u16::from_le_bytes(bytes) } else { u16::from_be_bytes(bytes) }))
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        let bytes: [u8; 4] = tiff.get(at..at + 4)?.try_into().ok()?;
+        Some(if little { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) })
+    };
+    let ifd = u32_at(4)? as usize;
+    let count = u16_at(ifd)? as usize;
+    let (mut x, mut y, mut unit) = (0.0, 0.0, 2);
+    for index in 0..count {
+        let entry = ifd + 2 + index * 12;
+        let tag = u16_at(entry)?;
+        let rational = || -> Option<f64> {
+            let offset = u32_at(entry + 8)? as usize;
+            let denominator = u32_at(offset + 4)?;
+            (denominator != 0).then(|| f64::from(u32_at(offset).unwrap_or(0)) / f64::from(denominator))
+        };
+        match tag {
+            0x11A => x = rational().unwrap_or(0.0),
+            0x11B => y = rational().unwrap_or(0.0),
+            0x128 => unit = u16_at(entry + 8)?,
+            _ => {}
+        }
+    }
+    let factor = match unit {
+        3 => 2.54,
+        2 => 1.0,
+        _ => 0.0,
+    };
+    Some(((x * factor) as i32, (y * factor) as i32))
+}
+
+fn read_pdf(
+    data: Arc<[u8]>,
+    page: i32,
+    page_name: Option<&[u8]>,
+    colorspace: i32,
+    page_box: u8,
+    font_lookup: &dyn Fn(&[u8]) -> Option<Arc<super::epdf_font::MapFont>>,
+) -> Result<Image, String> {
+    let file = PdfFile::parse(data.clone()).map_err(|error| format!("PDF inclusion: {}", error.0))?;
+    let pages = file.pages().map_err(|error| format!("PDF inclusion: {}", error.0))?;
+    let count = pages.len();
+    let index = match page_name {
+        Some(name) => {
+            let reference = file
+                .find_dest_page(name)
+                .ok_or_else(|| format!("PDF inclusion: invalid destination <{}>", String::from_utf8_lossy(name)))?;
+            pages.iter().position(|page| page.reference == reference).ok_or_else(|| {
+                format!("PDF inclusion: destination is not a page <{}>", String::from_utf8_lossy(name))
+            })?
+        }
+        None => {
+            if page <= 0 || page as usize > count {
+                return Err(format!("PDF inclusion: required page does not exist <{count}>"));
+            }
+            page as usize - 1
+        }
+    };
+    let selected = &pages[index];
+    let rect = page_rect(selected, page_box);
+    let (orig_x, width) = (rect[0], rect[2] - rect[0]);
+    let (orig_y, height) = (rect[1], rect[3] - rect[1]);
+    let mut rotate = selected.rotate % 360;
+    if rotate < 0 {
+        rotate += 360;
+    }
+    // copyFontResources: the font references of the page's /Font.
+    let mut fonts: Vec<super::epdf_font::ReplacedFont> = Vec::new();
+    if let Some(Ok(Obj::Dict(resources))) = selected.resources.as_ref().map(|resources| file.resolve(resources)) {
+        if let Some(Ok(Obj::Dict(entries))) = resources.get(b"Font").map(|fonts| file.resolve(fonts)) {
+            for (_, value) in &entries.0 {
+                let &Obj::Ref(number, _) = value else { continue };
+                if fonts.iter().any(|font| font.object == number) {
+                    continue;
+                }
+                if let Some(font) = super::epdf_font::replaced_font(&file, number, font_lookup) {
+                    fonts.push(font);
+                }
+            }
+        }
+    }
+    Ok(Image {
+        width: bp2int(width),
+        height: bp2int(height),
+        x_res: 0,
+        y_res: 0,
+        rotate: rotate as i32,
+        pages: count as i32,
+        colordepth: 0,
+        colorspace,
+        alpha_group: 0,
+        suppress: None,
+        kind: ImageKind::Pdf(PdfImage {
+            file: Arc::new(file),
+            page: index + 1,
+            page_box,
+            orig_x: bp2int(orig_x),
+            orig_y: bp2int(orig_y),
+            fonts,
+            name: Vec::new(),
+        }),
+        data,
+    })
+}
+
+fn page_rect(page: &reader::PdfPage, page_box: u8) -> [f64; 4] {
+    match page_box {
+        BOX_MEDIA => page.media_box,
+        BOX_BLEED => page.bleed_box,
+        BOX_TRIM => page.trim_box,
+        BOX_ART => page.art_box,
+        _ => page.crop_box,
+    }
+}
+
+pub(crate) use super::epdf_font::{font_map, strip_subset_tag, MapFont};
+
+/// Image parameters pdfTeX fixes when PDF output starts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ImageOptions {
+    pub(crate) hicolor: bool,
+    pub(crate) apply_gamma: bool,
+    pub(crate) gamma: i32,
+    pub(crate) image_gamma: i32,
+}
+
+/// Objects copied from included PDF files: each file's object numbers
+/// map to the output's (pdftoepdf.cc's inObjList, kept per document).
+#[derive(Default)]
+pub(crate) struct Imports {
+    documents: HashMap<usize, HashMap<u32, usize>>,
+    pending: Vec<(Arc<PdfFile>, u32, usize)>,
+    /// NTPF 1.4: included pages' groups to write, each under its number.
+    groups: Vec<(Arc<PdfFile>, Obj, usize)>,
+    /// Font dictionaries pdfTeX rewrites (objFont), by document and number.
+    replaced: HashMap<(usize, u32), super::epdf_font::ReplacedFont>,
+    pub(crate) fonts: super::epdf_font::EpdfFonts,
+}
+
+impl Imports {
+    fn refer(&mut self, pdf: &mut Pdf, file: &Arc<PdfFile>, number: u32) -> usize {
+        let key = Arc::as_ptr(file) as *const u8 as usize;
+        let map = self.documents.entry(key).or_default();
+        if let Some(&new) = map.get(&number) {
+            // The job lists an object copied before under its number
+            // again: that place in its list is taken.
+            if pdf.preset.front() == Some(&new) {
+                pdf.preset.pop_front();
+            }
+            return new;
+        }
+        // NTPF 1.3: a replaced font's dictionary takes the job's number.
+        let new = match self.replaced.get(&(key, number)).and_then(|font| font.numbers) {
+            Some(numbers) => numbers.dict,
+            None => pdf.reserve(),
+        };
+        map.insert(number, new);
+        self.pending.push((file.clone(), number, new));
+        new
+    }
+
+    /// writeRefs: every object an included page referred to, and the
+    /// ones those refer to.
+    pub(crate) fn flush(&mut self, pdf: &mut Pdf) -> Result<(), PdfError> {
+        for (file, group, new) in std::mem::take(&mut self.groups) {
+            if pdf.is_written(new) {
+                continue;
+            }
+            let group = file.resolve(&group).unwrap_or(Obj::Null);
+            let mut refs = Vec::new();
+            reader::write_object(&group, &mut Vec::new(), &mut |number, _| {
+                refs.push(number);
+                0
+            });
+            let numbers: HashMap<u32, usize> = refs.into_iter().map(|number| (number, self.refer(pdf, &file, number))).collect();
+            let mut out = Vec::new();
+            reader::write_object(&group, &mut out, &mut |number, _| numbers[&number]);
+            pdf.object_bytes(new, &out)?;
+        }
+        while let Some((file, number, new)) = self.pending.pop() {
+            let object = file.object(number).unwrap_or(Obj::Null);
+            let key = Arc::as_ptr(&file) as *const u8 as usize;
+            if let (Some(font), Obj::Dict(dict)) = (self.replaced.get(&(key, number)).cloned(), &object) {
+                let mut out = Vec::new();
+                let mut fonts = std::mem::take(&mut self.fonts);
+                fonts.font_dict(pdf, dict, &font, &mut out, &mut |value, out, pdf| {
+                    let mut refs = Vec::new();
+                    reader::write_object(value, &mut Vec::new(), &mut |number, _| {
+                        refs.push(number);
+                        0
+                    });
+                    let numbers: HashMap<u32, usize> =
+                        refs.into_iter().map(|number| (number, self.refer(pdf, &file, number))).collect();
+                    reader::write_object(value, out, &mut |number, _| numbers[&number]);
+                })?;
+                self.fonts = fonts;
+                pdf.object_bytes(new, &out)?;
+                continue;
+            }
+            let mut out = Vec::new();
+            let mut refs = Vec::new();
+            reader::write_object(&object, &mut out, &mut |number, _| {
+                refs.push(number);
+                0
+            });
+            // Allocate the referenced objects, then write with their numbers.
+            let mut numbers = HashMap::new();
+            for number in refs {
+                let target = self.refer(pdf, &file, number);
+                numbers.insert(number, target);
+            }
+            out.clear();
+            reader::write_object(&object, &mut out, &mut |number, _| numbers[&number]);
+            match &object {
+                Obj::Stream(_, raw) => {
+                    out.extend_from_slice(b"\nstream\n");
+                    out.extend_from_slice(raw);
+                    out.extend_from_slice(b"\nendstream");
+                    // The dictionary's /Length may be a reference or wrong:
+                    // write the real one.
+                    let rewritten = with_length(&object, raw.len(), &numbers);
+                    pdf.object_bytes(new, &rewritten)?;
+                }
+                _ => pdf.object_bytes(new, &out)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A stream object's dictionary with /Length set to `length`, then its data.
+fn with_length(object: &Obj, length: usize, numbers: &HashMap<u32, usize>) -> Vec<u8> {
+    let Obj::Stream(dict, raw) = object else { unreachable!() };
+    let mut entries: Vec<(Arc<[u8]>, Obj)> =
+        dict.0.iter().filter(|(key, _)| key.as_ref() != b"Length").cloned().collect();
+    entries.push((b"Length".as_slice().into(), Obj::Int(length as i64)));
+    let mut out = Vec::new();
+    reader::write_dict(&Dict(entries), &mut out, &mut |number, _| numbers[&number]);
+    out.extend_from_slice(b"\nstream\n");
+    out.extend_from_slice(raw);
+    out.extend_from_slice(b"\nendstream");
+    out
+}
+
+/// pdf_write_image: the image's XObject at `number`, its attr first.
+pub(crate) fn write_image(
+    pdf: &mut Pdf,
+    imports: &mut Imports,
+    number: usize,
+    image: &Image,
+    attr: &[u8],
+    options: ImageOptions,
+) -> Result<(), PdfError> {
+    let mut head = Vec::new();
+    if !attr.is_empty() {
+        head.extend_from_slice(attr);
+        head.push(b'\n');
+    }
+    match &image.kind {
+        ImageKind::Jpeg { bits, components } => {
+            head.extend_from_slice(
+                format!(
+                    "/Type /XObject\n/Subtype /Image\n/Width {}\n/Height {}\n/BitsPerComponent {bits}\n/Length {}\n/ColorSpace ",
+                    image.width,
+                    image.height,
+                    image.data.len()
+                )
+                .as_bytes(),
+            );
+            if image.colorspace != 0 {
+                head.extend_from_slice(format!("{} 0 R\n", image.colorspace).as_bytes());
+            } else {
+                head.extend_from_slice(match components {
+                    1 => b"/DeviceGray\n".as_slice(),
+                    3 => b"/DeviceRGB\n",
+                    _ => b"/DeviceCMYK\n/Decode [1 0 1 0 1 0 1 0]\n",
+                });
+            }
+            head.extend_from_slice(b"/Filter /DCTDecode\n");
+            pdf.raw_stream(number, &head, &image.data)
+        }
+        ImageKind::Png(info) => write_png(pdf, number, head, image, info, options),
+        ImageKind::Pdf(included) => write_pdf_page(pdf, imports, number, head, image, included),
+    }
+}
+
+fn write_png(
+    pdf: &mut Pdf,
+    number: usize,
+    mut head: Vec<u8>,
+    image: &Image,
+    info: &PngInfo,
+    options: ImageOptions,
+) -> Result<(), PdfError> {
+    let bad = |_| PdfError::Image("libpng: internal error".to_owned());
+    head.extend_from_slice(b"/Type /XObject\n/Subtype /Image\n");
+    let has_trns = info.transparency.is_some();
+    let mut copy = !has_trns;
+    if info.bit_depth == 16 && !options.hicolor {
+        copy = false;
+    }
+    if options.apply_gamma {
+        copy = false;
+    }
+    let colorspace = |head: &mut Vec<u8>, name: &str| {
+        if image.colorspace != 0 {
+            head.extend_from_slice(format!("{} 0 R\n", image.colorspace).as_bytes());
+        } else {
+            head.extend_from_slice(name.as_bytes());
+        }
+    };
+    if copy
+        && info.interlace == 0
+        && matches!(info.color_type, 0 | 2)
+        && info.gamma.is_none_or(|gamma| gamma == 100_000)
+        && !info.blocks_copy
+    {
+        // copy_png: the IDAT data with a PNG predictor.
+        head.extend_from_slice(
+            format!(
+                "/Width {}\n/Height {}\n/BitsPerComponent {}\n/ColorSpace ",
+                info.width, info.height, info.bit_depth
+            )
+            .as_bytes(),
+        );
+        colorspace(&mut head, if info.color_type == 0 { "/DeviceGray\n" } else { "/DeviceRGB\n" });
+        head.extend_from_slice(
+            format!(
+                "/Filter/FlateDecode\n/DecodeParms<</Colors {}/Columns {}/BitsPerComponent {}/Predictor 10>>\n",
+                if info.color_type == 2 { 3 } else { 1 },
+                info.width,
+                info.bit_depth
+            )
+            .as_bytes(),
+        );
+        let mut idat = Vec::new();
+        for &(start, length) in &info.idat {
+            idat.extend_from_slice(&image.data[start..start + length]);
+        }
+        return pdf.raw_stream(number, &head, &idat);
+    }
+    // Decode with libpng's transformations: tRNS to alpha, 16 bits to 8
+    // without \pdfimagehicolor, interlace handling. Gamma is applied only
+    // with \pdfimageapplygamma.
+    let mut idat = Vec::new();
+    for &(start, length) in &info.idat {
+        idat.extend_from_slice(&image.data[start..start + length]);
+    }
+    let raw = inflate::inflate_zlib(&idat, true).map_err(bad)?;
+    let channels: usize = match info.color_type {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => return Err(PdfError::Image(format!("unsupported type of color_type <{}>", info.color_type))),
+    };
+    let depth = usize::from(info.bit_depth);
+    let (width, height) = (info.width as usize, info.height as usize);
+    let samples = deinterlace(&raw, width, height, channels, depth, info.interlace != 0);
+    // samples: one u16 per channel per pixel, at the file's depth.
+    let mut color_type = info.color_type;
+    let mut channels_out = channels;
+    let mut pixels = samples;
+    let mut depth_out = depth;
+    if let Some(trns) = &info.transparency {
+        // png_set_tRNS_to_alpha: expands palette to RGBA and adds alpha.
+        match info.color_type {
+            3 => {
+                let mut expanded = Vec::with_capacity(width * height * 4);
+                for &index in &pixels {
+                    let index = usize::from(index);
+                    for channel in 0..3 {
+                        expanded.push(u16::from(info.palette.get(index * 3 + channel).copied().unwrap_or(0)));
+                    }
+                    expanded.push(u16::from(trns.get(index).copied().unwrap_or(255)));
+                }
+                pixels = expanded;
+                color_type = 6;
+                channels_out = 4;
+                depth_out = 8;
+            }
+            0 | 2 => {
+                let key: Vec<u16> =
+                    trns.chunks(2).map(|pair| u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)])).collect();
+                let mut expanded = Vec::with_capacity(width * height * (channels + 1));
+                let opaque = if depth == 16 { 65_535 } else { (1 << depth) - 1 };
+                for pixel in pixels.chunks(channels) {
+                    let transparent = pixel.iter().zip(&key).all(|(a, b)| a == b) && key.len() >= channels;
+                    if depth < 8 {
+                        // Expanded to 8 bits.
+                        for &value in pixel {
+                            expanded.push(value * 255 / opaque);
+                        }
+                        expanded.push(if transparent { 0 } else { 255 });
+                    } else {
+                        expanded.extend_from_slice(pixel);
+                        expanded.push(if transparent { 0 } else { opaque });
+                    }
+                }
+                pixels = expanded;
+                color_type = if info.color_type == 0 { 4 } else { 6 };
+                channels_out = channels + 1;
+                depth_out = depth.max(8);
+            }
+            _ => {}
+        }
+    }
+    if depth_out == 16 && !options.hicolor {
+        for value in &mut pixels {
+            *value >>= 8;
+        }
+        depth_out = 8;
+    }
+    head.extend_from_slice(format!("/Width {width}\n/Height {height}\n/BitsPerComponent {depth_out}\n/ColorSpace ").as_bytes());
+    let color_channels = channels_out - usize::from(matches!(color_type, 4 | 6));
+    match color_type {
+        3 => {
+            let palette = pdf.reserve();
+            if image.colorspace != 0 {
+                head.extend_from_slice(format!("{} 0 R\n", image.colorspace).as_bytes());
+            } else {
+                head.extend_from_slice(
+                    format!("[/Indexed /DeviceRGB {} {palette} 0 R]\n", info.palette.len() / 3 - 1).as_bytes(),
+                );
+            }
+            let body = pack(&pixels, depth_out, width, 1);
+            pdf.raw_stream(number, &head, &body)?;
+            pdf.raw_stream(palette, b"", &info.palette)
+        }
+        0 | 2 => {
+            colorspace(&mut head, if color_type == 0 { "/DeviceGray\n" } else { "/DeviceRGB\n" });
+            let body = pack(&pixels, depth_out, width, color_channels);
+            pdf.raw_stream(number, &head, &body)
+        }
+        _ => {
+            colorspace(&mut head, if color_type == 4 { "/DeviceGray\n" } else { "/DeviceRGB\n" });
+            let smask = pdf.reserve();
+            head.extend_from_slice(format!("/SMask {smask} 0 R\n").as_bytes());
+            let mut color = Vec::with_capacity(pixels.len());
+            let mut alpha = Vec::with_capacity(pixels.len() / channels_out);
+            for pixel in pixels.chunks(channels_out) {
+                color.extend_from_slice(&pixel[..color_channels]);
+                alpha.push(pixel[color_channels]);
+            }
+            let body = pack(&color, depth_out, width, color_channels);
+            pdf.raw_stream(number, &head, &body)?;
+            // The SMask is 8-bit when the image is 16-bit.
+            let alpha_depth = if depth_out == 16 { 8 } else { depth_out };
+            if depth_out == 16 {
+                for value in &mut alpha {
+                    *value >>= 8;
+                }
+            }
+            let mask_head = format!(
+                "/Type /XObject\n/Subtype /Image\n/Width {width}\n/Height {height}\n/BitsPerComponent {alpha_depth}\n/ColorSpace /DeviceGray\n"
+            );
+            let body = pack(&alpha, alpha_depth, width, 1);
+            pdf.raw_stream(smask, mask_head.as_bytes(), &body)?;
+            if image.alpha_group != 0 {
+                pdf.write_alpha_group()?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Unfiltered PNG samples, Adam7 interlacing undone, one u16 per sample.
+fn deinterlace(raw: &[u8], width: usize, height: usize, channels: usize, depth: usize, interlaced: bool) -> Vec<u16> {
+    let bits_per_pixel = channels * depth;
+    let pixel_bytes = bits_per_pixel.div_ceil(8);
+    let mut out = vec![0u16; width * height * channels];
+    let read_samples = |row: &[u8], count: usize| -> Vec<u16> {
+        let mut samples = Vec::with_capacity(count * channels);
+        for index in 0..count * channels {
+            let value = match depth {
+                16 => u16::from_be_bytes([row[index * 2], row[index * 2 + 1]]),
+                8 => u16::from(row[index]),
+                _ => {
+                    let bit = index * depth;
+                    let byte = row[bit / 8];
+                    u16::from((byte >> (8 - depth - bit % 8)) & ((1 << depth) - 1) as u8)
+                }
+            };
+            samples.push(value);
+        }
+        samples
+    };
+    let passes: &[(usize, usize, usize, usize)] = if interlaced {
+        &[(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
+    } else {
+        &[(0, 0, 1, 1)]
+    };
+    let mut at = 0;
+    for &(x0, y0, dx, dy) in passes {
+        if x0 >= width || y0 >= height {
+            continue;
+        }
+        let columns = (width - x0).div_ceil(dx);
+        let rows = (height - y0).div_ceil(dy);
+        let row_bytes = (columns * bits_per_pixel).div_ceil(8);
+        let length = (row_bytes + 1) * rows;
+        let pass = raw.get(at..(at + length).min(raw.len())).unwrap_or(&[]);
+        at += length;
+        let mut unfiltered = reader::png_unfilter(pass, row_bytes, pixel_bytes);
+        unfiltered.resize(row_bytes * rows, 0);
+        for row in 0..rows {
+            let samples = read_samples(&unfiltered[row * row_bytes..(row + 1) * row_bytes], columns);
+            let y = y0 + row * dy;
+            for column in 0..columns {
+                let x = x0 + column * dx;
+                let target = (y * width + x) * channels;
+                out[target..target + channels].copy_from_slice(&samples[column * channels..(column + 1) * channels]);
+            }
+        }
+    }
+    out
+}
+
+/// Samples packed into rows at `depth` bits, each row byte-aligned.
+fn pack(samples: &[u16], depth: usize, width: usize, channels: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    match depth {
+        16 => {
+            for value in samples {
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+        }
+        8 => out.extend(samples.iter().map(|&value| value as u8)),
+        _ => {
+            for row in samples.chunks(width * channels) {
+                let mut byte = 0u8;
+                let mut used = 0;
+                for &value in row {
+                    byte |= (value as u8) << (8 - depth - used);
+                    used += depth;
+                    if used == 8 {
+                        out.push(byte);
+                        byte = 0;
+                        used = 0;
+                    }
+                }
+                if used > 0 {
+                    out.push(byte);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// write_epdf: the page as a Form XObject with its resources and
+/// contents copied.
+/// A PDF literal string: `\`, `(` and `)` escaped, bytes outside
+/// printable ASCII as three octal digits.
+fn literal(text: &[u8]) -> Vec<u8> {
+    let mut out = vec![b'('];
+    for &byte in text {
+        match byte {
+            b'\\' | b'(' | b')' => out.extend_from_slice(&[b'\\', byte]),
+            0x20..=0x7e => out.push(byte),
+            _ => out.extend_from_slice(format!("\\{byte:03o}").as_bytes()),
+        }
+    }
+    out.push(b')');
+    out
+}
+
+/// NTPF 1.4: whether an included PDF page has a /Group.
+pub(crate) fn has_page_group(image: &Image) -> bool {
+    let ImageKind::Pdf(included) = &image.kind else { return false };
+    included.file.pages().ok().and_then(|pages| pages.get(included.page.wrapping_sub(1)).map(|page| page.dict.get(b"Group").is_some())).unwrap_or(false)
+}
+
+/// NTPF 1.4: a copy of an included page's /Group at `number`, for a page
+/// group whose number the image's own writing did not take.
+pub(crate) fn write_page_group(pdf: &mut Pdf, imports: &mut Imports, number: usize, image: &Image) -> Result<(), PdfError> {
+    let fail = |error: reader::ReadError| PdfError::Image(format!("PDF inclusion: {}", error.0));
+    let ImageKind::Pdf(included) = &image.kind else { return Err(PdfError::Image("page group of an image that is not a PDF".into())) };
+    let file = &included.file;
+    let pages = file.pages().map_err(fail)?;
+    let group = pages
+        .get(included.page.wrapping_sub(1))
+        .and_then(|page| page.dict.get(b"Group"))
+        .ok_or_else(|| PdfError::Image("page group of a page without /Group".into()))?;
+    let group = file.resolve(group).map_err(fail)?;
+    let mut refs = Vec::new();
+    reader::write_object(&group, &mut Vec::new(), &mut |number, _| {
+        refs.push(number);
+        0
+    });
+    let numbers: HashMap<u32, usize> = refs.into_iter().map(|old| (old, imports.refer(pdf, file, old))).collect();
+    let mut out = Vec::new();
+    reader::write_object(&group, &mut out, &mut |old, _| numbers[&old]);
+    pdf.object_bytes(number, &out)?;
+    imports.flush(pdf)
+}
+
+fn write_pdf_page(
+    pdf: &mut Pdf,
+    imports: &mut Imports,
+    number: usize,
+    mut head: Vec<u8>,
+    image: &Image,
+    included: &PdfImage,
+) -> Result<(), PdfError> {
+    let file = &included.file;
+    let key = Arc::as_ptr(file) as *const u8 as usize;
+    for font in &included.fonts {
+        imports.replaced.entry((key, font.object)).or_insert_with(|| font.clone());
+    }
+    let fail = |error: reader::ReadError| PdfError::Image(format!("PDF inclusion: {}", error.0));
+    let pages = file.pages().map_err(fail)?;
+    let page = &pages[included.page - 1];
+    head.extend_from_slice(b"/Type /XObject\n/Subtype /Form\n/FormType 1\n");
+    // NTPF 1.4: pdfTeX's own keys, as \pdfsuppressptexinfo left them when
+    // the image was written; the file's /Info is the first object copied.
+    if let Some(suppress) = image.suppress {
+        if suppress & 2 == 0 {
+            head.extend_from_slice(b"/PTEX.FileName ");
+            head.extend_from_slice(&literal(&included.name));
+            head.push(b'\n');
+        }
+        if suppress & 4 == 0 {
+            head.extend_from_slice(format!("/PTEX.PageNumber {}\n", included.page).as_bytes());
+        }
+        if let Some(info) = file.info_ref().filter(|_| suppress & 8 == 0) {
+            let number = imports.refer(pdf, file, info);
+            head.extend_from_slice(format!("/PTEX.InfoDict {number} 0 R\n").as_bytes());
+        }
+    }
+    let rect = page_rect(page, included.page_box);
+    let real = |value: f64| -> String {
+        let text = format!("{value:.8}");
+        let text = text.trim_end_matches('0').trim_end_matches('.');
+        if text == "-0" { "0".to_owned() } else { text.to_owned() }
+    };
+    let rotate = page.rotate;
+    if rotate != 0 && rotate % 90 == 0 {
+        let scale = match ((rotate % 360) + 360) % 360 {
+            90 => Some([0.0, -1.0, 1.0, 0.0, rect[0] - rect[1], rect[1] + rect[2]]),
+            180 => Some([-1.0, 0.0, 0.0, -1.0, rect[0] + rect[2], rect[1] + rect[3]]),
+            270 => Some([0.0, 1.0, -1.0, 0.0, rect[0] + rect[3], rect[1] - rect[0]]),
+            _ => None,
+        };
+        if let Some(scale) = scale {
+            head.extend_from_slice(
+                format!("/Matrix [{}]\n", scale.iter().map(|value| real(*value)).collect::<Vec<_>>().join(" ")).as_bytes(),
+            );
+        }
+    }
+    head.extend_from_slice(
+        format!("/BBox [{} {} {} {}]\n", real(rect[0]), real(rect[1]), real(rect[2]), real(rect[3])).as_bytes(),
+    );
+    let mut refer_numbers: Vec<(u32, usize)> = Vec::new();
+    let mut write = |object: &Obj, out: &mut Vec<u8>, pdf: &mut Pdf, imports: &mut Imports| {
+        let mut refs = Vec::new();
+        reader::write_object(object, &mut Vec::new(), &mut |number, _| {
+            refs.push(number);
+            0
+        });
+        for number in refs {
+            let new = imports.refer(pdf, file, number);
+            refer_numbers.push((number, new));
+        }
+        reader::write_object(object, out, &mut |number, _| {
+            refer_numbers.iter().find(|(old, _)| *old == number).map_or(0, |(_, new)| *new)
+        });
+    };
+    if let Some(group) = page.dict.get(b"Group") {
+        head.extend_from_slice(b"/Group ");
+        if image.suppress.is_some() {
+            // NTPF 1.4: the group is an object of its own, direct or not,
+            // under the number the job gives it (not shared with other
+            // images of the file); written once.
+            let number = pdf.preset.pop_front().unwrap_or_else(|| pdf.reserve());
+            head.extend_from_slice(format!("{number} 0 R").as_bytes());
+            if !pdf.is_written(number) && imports.groups.iter().all(|(_, _, pending)| *pending != number) {
+                imports.groups.push((file.clone(), group.clone(), number));
+            }
+        } else {
+            write(group, &mut head, pdf, imports);
+        }
+        head.push(b'\n');
+    }
+    if let Some(resources) = &page.resources {
+        head.extend_from_slice(b"/Resources ");
+        write(resources, &mut head, pdf, imports);
+        head.push(b'\n');
+    }
+    let contents = page.dict.get(b"Contents").map(|contents| file.resolve(contents)).transpose().map_err(fail)?;
+    match contents {
+        Some(Obj::Stream(dict, raw)) => {
+            // Variant B: the stream copied without recompressing.
+            for key in [b"Filter".as_slice(), b"DecodeParms"] {
+                if let Some(value) = dict.get(key) {
+                    let value = file.resolve(value).map_err(fail)?;
+                    head.push(b'/');
+                    head.extend_from_slice(key);
+                    head.push(b' ');
+                    write(&value, &mut head, pdf, imports);
+                    head.push(b'\n');
+                }
+            }
+            pdf.raw_stream(number, &head, &raw)?;
+        }
+        Some(Obj::Array(items)) => {
+            let mut body = Vec::new();
+            for (index, item) in items.iter().enumerate() {
+                if let Ok(Obj::Stream(dict, raw)) = file.resolve(item) {
+                    body.extend_from_slice(&reader::decode_stream(&dict, &raw, Some(file)).map_err(fail)?);
+                }
+                if index + 1 < items.len() {
+                    body.push(b'\n');
+                }
+            }
+            pdf.raw_stream(number, &head, &body)?;
+        }
+        _ => pdf.raw_stream(number, &head, b"")?,
+    }
+    imports.flush(pdf)
+}

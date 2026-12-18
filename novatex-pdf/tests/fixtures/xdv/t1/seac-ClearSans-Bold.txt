@@ -1,0 +1,7 @@
+ClearSans-Bold
+RASXIK
+45 46 65 67 68 83 86 97 98 100 101 102 103 106 107 109 110 111 114 115 116 117 118 120 121 127 146 197 201 220 224 228 231 233 239 241 244 246 252
+45 252 11
+[383.8 285.2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 652.8 0 650.9 641.1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 600.1 0 0 606.9 0 0 0 0 0 0 0 0 0 0 556.2 594.2 0 594.2 558.1 321.8 594.2 0 0 274.9 537.1 0 874 594.2 581.1 0 0 410.2 501 360.8 594.2 507.8 0 526.9 529.8 0 0 0 0 0 383.8 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 600.1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 652.8 0 0 0 561 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 702.1 0 0 0 556.2 0 0 0 556.2 0 0 517.1 0 558.1 0 0 0 0 0 268.1 0 594.2 0 0 581.1 0 581.1 0 0 0 0 0 594.2]
+<</Type/FontDescriptor/CapHeight 1384/Ascent 1489/Descent -395/ItalicAngle 0/StemV 88/Flags 262148/FontBBox[-410 -629 2884 2206]/FontFile3 11 0 R/CharSet(/hyphen/period/A/C/D/S/V/a/b/d/e/f/g/j/k/m/n/o/r/s/t/u/v/x/y/Scaron/Aring/Eacute/Udieresis/agrave/adieresis/ccedilla/eacute/idieresis/ntilde/ocircumflex/odieresis/udieresis/caron/ring/acute/E/dieresis/U/grave/tilde/circumflex)/FontName/RASXIK+ClearSans-Bold>>
+clr_zxbkm4.enc

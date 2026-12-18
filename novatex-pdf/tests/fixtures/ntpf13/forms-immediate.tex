@@ -1,0 +1,6 @@
+\catcode`\{=1 \catcode`\}=2 \pdfoutput=1 \pdfcompresslevel=0 \pdfobjcompresslevel=0
+\font\a=cmr10 \font\b=cmbx10
+\setbox0\hbox{\b E}\immediate\pdfxform0 \edef\fe{\the\pdflastxform}
+\shipout\hbox{\a A}
+\immediate\write16{fe=\fe}
+\end

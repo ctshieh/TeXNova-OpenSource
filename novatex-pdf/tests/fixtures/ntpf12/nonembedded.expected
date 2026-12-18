@@ -1,0 +1,121 @@
+1 0 obj
+<<
+/Font << /F1 4 0 R /F2 5 0 R /F3 6 0 R /F4 7 0 R >>
+/ProcSet [ /PDF /Text ]
+>>
+3 0 obj
+<<
+/Length 117       
+>>
+stream
+BT
+/F1 9.9626 Tf 72 762.791 Td [(AB.)]TJ/F2 9.9626 Tf [(AB)20(.)]TJ/F3 9.9626 Tf [(AB.)]TJ/F4 9.9626 Tf [(AB.)]TJ
+ET
+
+endstream
+4 0 obj
+<<
+/Type /Font
+/Subtype /Type1
+/BaseFont /Times-Roman
+/FontDescriptor 17 0 R
+/FirstChar 46
+/LastChar 66
+/Widths 16 0 R
+/Encoding 15 0 R
+>>
+5 0 obj
+<<
+/Type /Font
+/Subtype /Type1
+/BaseFont /Helvetica
+/FontDescriptor 14 0 R
+/FirstChar 46
+/LastChar 66
+/Widths 13 0 R
+>>
+6 0 obj
+<<
+/Type /Font
+/Subtype /Type1
+/BaseFont /Foo-Bar
+/FontDescriptor 12 0 R
+/FirstChar 46
+/LastChar 66
+/Widths 11 0 R
+>>
+7 0 obj
+<<
+/Type /Font
+/Subtype /Type1
+/BaseFont /CMBX10
+/FontDescriptor 10 0 R
+/FirstChar 46
+/LastChar 66
+/Widths 9 0 R
+>>
+9 0 obj
+[319.4 575 575 575 575 575 575 575 575 575 575 575 319.4 319.4 350 894.4 543.1 543.1 894.4 869.4 818.1]
+10 0 obj
+<<
+/Type /FontDescriptor
+/FontName /CMBX10
+/Flags 4
+/FontBBox [0 -194 1150 694]
+/Ascent 694
+/CapHeight 686
+/Descent -194
+/ItalicAngle 0
+/StemV 106
+/XHeight 444
+>>
+11 0 obj
+[277.8 500 500 500 500 500 500 500 500 500 500 500 277.8 277.8 277.8 777.8 472.2 472.2 777.8 750 708.3]
+12 0 obj
+<<
+/Type /FontDescriptor
+/FontName /Foo-Bar
+/Flags 34
+/FontBBox [0 -194 1000 694]
+/Ascent 694
+/CapHeight 683
+/Descent -194
+/ItalicAngle 0
+/StemV 93
+/XHeight 431
+>>
+13 0 obj
+[278 278 556 556 556 556 556 556 556 556 556 556 278 278 584 584 584 556 1015 667 667]
+14 0 obj
+<<
+/Type /FontDescriptor
+/FontName /Helvetica
+/Flags 32
+/FontBBox [0 -213 1000 712]
+/Ascent 712
+/CapHeight 712
+/Descent -213
+/ItalicAngle 0
+/StemV 93
+/XHeight 523
+>>
+15 0 obj
+<<
+/Type /Encoding
+/Differences [46/period 65/A/B]
+>>
+16 0 obj
+[250 278 500 500 500 500 500 500 500 500 500 500 278 278 564 564 564 444 921 722 667]
+17 0 obj
+<<
+/Type /FontDescriptor
+/FontName /Times-Roman
+/Flags 34
+/FontBBox [0 -216 1000 678]
+/Ascent 678
+/CapHeight 651
+/Descent -216
+/ItalicAngle 0
+/StemV 83
+/XHeight 450
+>>

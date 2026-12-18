@@ -1,0 +1,6 @@
+CMMI7
+MPMFMF
+116 117 118 119
+116 119 641
+[431 675 571 826]
+<</Type/FontDescriptor/CapHeight 683/Ascent 694/Descent -194/ItalicAngle -14.04/StemV 81/Flags 70/FontBBox[-1 -250 1171 750]/FontFile3 641 0 R/CharSet(/t/u/v/w)/FontName/MPMFMF+CMMI7>>

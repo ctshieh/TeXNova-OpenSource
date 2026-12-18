@@ -1,0 +1,6 @@
+CMSY7
+FVPALK
+48 112
+48 112 56
+[329 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 938]
+<</Type/FontDescriptor/CapHeight 683/Ascent 0/Descent 0/ItalicAngle -14.04/StemV 49/Flags 70/FontBBox[-15 -951 1251 782]/FontFile3 56 0 R/CharSet(/prime/radical)/FontName/FVPALK+CMSY7>>
