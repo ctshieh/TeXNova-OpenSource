@@ -2299,6 +2299,50 @@ fn xetex_images_as_the_xdv_driver_writes_them() {
         let shown: Vec<&str> = all.lines().filter(|line| line.ends_with(" Do")).collect();
         let expected: Vec<String> = [0, 1, 2, 0, 3].iter().map(|&index| format!("/{}{index} Do", prefixes[index])).collect();
         assert_eq!(shown, expected, "{name}");
+        // Each placed box's lower left is its tag 5 position, from TeX's
+        // origin (the page's cm), y upwards.
+        let job = fixture15(name);
+        let page = &job.messages.iter().find(|(kind, _)| *kind == wire::PAGE).unwrap().1;
+        let mut r = Reader::new(page);
+        r.u32().unwrap();
+        r.u32().unwrap();
+        r.u32().unwrap();
+        if r.u8().unwrap() == 1 {
+            for _ in 0..4 {
+                r.u32().unwrap();
+            }
+            r.bytes().unwrap();
+            r.bytes().unwrap();
+        }
+        let marks: Vec<[i32; 5]> = (0..r.count().unwrap())
+            .map(|_| {
+                assert_eq!(r.u8().unwrap(), 5, "{name}: only image marks");
+                [r.i32().unwrap(), r.i32().unwrap(), r.i32().unwrap(), r.i32().unwrap(), r.i32().unwrap()]
+            })
+            .collect();
+        assert_eq!(marks.len(), 5);
+        let lines: Vec<&str> = all.lines().collect();
+        let placed: Vec<(Vec<f64>, &str)> = lines
+            .windows(2)
+            .filter(|pair| pair[1].ends_with(" Do") && pair[0].ends_with(" cm"))
+            .map(|pair| (pair[0].split_whitespace().take(6).map(|n| n.parse().unwrap()).collect(), pair[1]))
+            .collect();
+        for (mark, (cm, shown)) in marks.iter().zip(&placed) {
+            let index = mark[2] as usize;
+            let object = object_text(&text, index);
+            let (mut x, mut y) = (cm[4], cm[5]);
+            if object.contains("/Subtype /Form") {
+                let bbox = numbers_after(object, "/BBox", 4);
+                let m = if object.contains("/Matrix") { numbers_after(object, "/Matrix", 6) } else { vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0] };
+                let corners = [(bbox[0], bbox[1]), (bbox[2], bbox[1]), (bbox[0], bbox[3]), (bbox[2], bbox[3])];
+                let px = corners.iter().map(|&(a, b)| m[0] * a + m[2] * b + m[4]).fold(f64::MAX, f64::min);
+                let py = corners.iter().map(|&(a, b)| m[1] * a + m[3] * b + m[5]).fold(f64::MAX, f64::min);
+                x += cm[0] * px;
+                y += cm[3] * py;
+            }
+            let (want_x, want_y) = (f64::from(mark[0]) / 65781.76, -f64::from(mark[1]) / 65781.76);
+            assert!((x - want_x).abs() < 0.002 && (y - want_y).abs() < 0.002, "{name} {shown}: ({x}, {y}) for ({want_x}, {want_y})");
+        }
     }
 }
 
@@ -2418,4 +2462,40 @@ fn pdftex_outlines_keep_an_empty_user_action() {
     let pdf = String::from_utf8_lossy(&job.pdf()).into_owned();
     assert!(object_text(&pdf, 3).contains("/A 1 0 R"), "{}", object_text(&pdf, 3));
     assert!(pdf.contains("/Type /Outlines"));
+}
+
+/// XeTeX mode's /Producer: SETTINGS' producer when the job gives one
+/// (with the 1.4 tail, numbering nothing), unless \pdfinfo names /Producer.
+#[test]
+#[ignore = "needs TeX Live"]
+fn engine_1_producer_from_settings_unless_the_info_gives_one() {
+    for (info, expected) in [(&b""[..], "/Producer(TestProducer)"), (b"/Producer(X)", "/Producer(X)")] {
+        let mut job = xetex_job(Settings { numbering: Some((0, None)), info: (info, false), ..Settings::default() }, |_| {}, |_| {});
+        let at = job.messages.iter().position(|(kind, _)| *kind == wire::SETTINGS).unwrap();
+        job.messages[at].1.extend(settings14(None, b"TestProducer"));
+        let at = job.messages.iter().position(|(kind, _)| *kind == wire::PAGE).unwrap();
+        job.messages[at].1.extend([0u8; 9].into_iter().chain([0u8; 8]));
+        let pdf = job.pdf();
+        let objects = compressed_objects(&pdf);
+        let info = objects.values().find(|object| object.contains("/Producer")).expect("an information dictionary");
+        assert!(info.contains(expected) && info.matches("/Producer").count() == 1, "{info}");
+    }
+}
+
+/// XeTeX mode: a link whose action is an empty user action is written as
+/// pdfTeX mode writes it, without /Subtype and /A.
+#[test]
+#[ignore = "needs TeX Live"]
+fn engine_1_link_with_an_empty_user_action() {
+    let pdf = xetex_job(Settings::default(), |_| {}, |marks| {
+        marks.count += 1;
+        marks.out.u8(7).u8(0).u32(0).u32(0).u32((10 * PT) as u32).u32((7 * PT) as u32);
+        marks.out.u8(1).bytes(b"/Border [0 0 0]").u8(0).bytes(b"");
+    })
+    .pdf();
+    let text = String::from_utf8_lossy(&pdf).into_owned();
+    dump("engine1-empty-user-link", &pdf);
+    let start = text.find("/Type /Annot").expect("an annotation");
+    let annot = &text[start..start + text[start..].find("endobj").unwrap()];
+    assert!(!annot.contains("/A ") && !annot.contains("/Subtype") && annot.contains("/Rect ["), "{annot}");
 }

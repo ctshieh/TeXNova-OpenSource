@@ -166,6 +166,8 @@ pub struct Document {
     pub(crate) font_attrs: Vec<(usize, Vec<u8>)>,
     /// A XeTeX job: its pages are written as xdvipdfmx writes the XDV.
     pub(crate) xetex: bool,
+    /// XeTeX mode: SETTINGS' producer, numbered job or not.
+    pub(crate) xetex_producer: Option<Vec<u8>>,
     /// \pdfinfoomitdate was positive at the end of the job.
     pub(crate) info_omit_date: bool,
     /// The numbers the job assigned beyond its object table (NTPF 1.1).
@@ -892,7 +894,8 @@ impl Records {
                 // (pdf:bann), without a /Type it does not give; a link
                 // always has /Subtype /Link and its action as /A.
                 let mut text = if self.xetex && !is_link { b"<<\n".to_vec() } else { b"<<\n/Type /Annot\n".to_vec() };
-                let user = |action: &PdfAction| matches!(action, PdfAction::User(_)) && !self.xetex;
+                // An empty user action is written as in pdfTeX mode.
+                let user = |action: &PdfAction| matches!(action, PdfAction::User(text) if !self.xetex || text.is_empty());
                 match &annotation.kind {
                     AnnotationKind::Annot(data) => {
                         text.extend_from_slice(data);
@@ -1088,7 +1091,7 @@ pub(crate) fn xetex_records(
         && settings.first_outline == 0
         && document.pages_attr.is_empty()
         && !document.info_omit_date
-        && document.numbering.as_ref().is_none_or(|numbering| numbering.producer.is_none())
+        && document.xetex_producer.is_none()
     {
         return Ok(None);
     }
@@ -1146,7 +1149,7 @@ pub(crate) fn xetex_records(
         catalog: catalog.into_bytes(),
         info: settings.info.clone(),
         info_omit_date: document.info_omit_date,
-        producer: document.numbering.as_ref().and_then(|numbering| numbering.producer.clone()),
+        producer: document.xetex_producer.clone(),
         pages_attr: document.pages_attr.clone(),
     }))
 }

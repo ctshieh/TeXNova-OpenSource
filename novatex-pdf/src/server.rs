@@ -331,8 +331,7 @@ impl Server {
             last: *last,
             id: id.clone(),
             banner: banner.clone().filter(|_| ptex),
-            // XeTeX mode's /Info takes the producer in every mode 0 job.
-            producer: producer.clone().filter(|_| ptex || (settings.xetex && mode == MODE_DOCUMENT)),
+            producer: producer.clone().filter(|_| ptex),
             pages: page_numbers
                 .into_iter()
                 .map(|own| own.map(|own| pdf::PageNumbers { group: own.group.filter(|_| ptex), ..own }))
@@ -491,6 +490,7 @@ impl Server {
                     image_options: settings.image_options,
                     font_attrs,
                     xetex: settings.xetex,
+                    xetex_producer: settings.producer.filter(|_| settings.xetex),
                     info_omit_date: settings.info_omit_date,
                     names: tables.font_names(),
                     form_page,
@@ -576,6 +576,8 @@ struct Settings {
     glyph_lists: Vec<u32>,
     /// NTPF 1.1: the job's last object number and the trailer's /ID.
     numbering: Option<(usize, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)>,
+    /// NTPF 1.4: the /Producer text, also in a job that numbers nothing.
+    producer: Option<Vec<u8>>,
 }
 
 fn decode_settings(payload: &[u8], server: &Server) -> Result<Settings, Failure> {
@@ -622,6 +624,7 @@ fn decode_settings(payload: &[u8], server: &Server) -> Result<Settings, Failure>
         glyph_lists.push(r.u32()?);
     }
     // NTPF 1.1: the job numbers objects as pdfTeX does.
+    let mut given_producer = None;
     let numbering = if r.is_empty() {
         None
     } else {
@@ -653,9 +656,11 @@ fn decode_settings(payload: &[u8], server: &Server) -> Result<Settings, Failure>
         }
         // `last` 0: the job numbers nothing (a numbering job's pages
         // take numbers, so its `last` is never 0), as in 1.1.
+        given_producer.clone_from(&producer);
         (last != 0).then_some((last, id, banner, producer))
     };
     Ok(Settings {
+        producer: given_producer,
         numbering,
         xetex,
         paper,
