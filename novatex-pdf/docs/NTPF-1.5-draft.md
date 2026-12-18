@@ -1,5 +1,8 @@
 # NTPF 1.5 — draft
 
+> Superseded for 1.5 by NTPF-1.5.md: 1.5 holds only OBJECT 3's two
+> fields. The candidates below are left to a later minor version.
+
 A draft, not frozen: NTPF 1.4 (NTPF-1.4.md, frozen at sha256 566c663c…)
 plus what this file lists. Three new fields and the 1.4.1 errata. It
 follows 1.4's rule: a minor version adds message kinds or trailing

@@ -475,7 +475,7 @@ fn write_pages(
     pdf.alpha_group = numbering
         .and_then(|numbering| numbering.alpha_group)
         .filter(|group| !numbering.is_some_and(|numbering| numbering.image_objects.values().any(|parts| parts.contains(group))));
-    let mut records = Records::write_objects(&mut pdf, settings)?;
+    let mut records = Records::write_objects(&mut pdf, settings, false)?;
     let catalog = pdf.reserve();
     // With the job's numbers the tree is pdfTeX's: leaves the job
     // numbered, parents of six made at the end.
@@ -802,12 +802,14 @@ struct Records {
     dest_names: Vec<(Arc<[u8]>, usize)>,
     dests_shipped: std::collections::HashSet<DestId>,
     annotations_used: std::collections::HashSet<i32>,
+    /// XeTeX mode: written as the XDV driver writes them (NTPF 1.5).
+    xetex: bool,
 }
 
 impl Records {
     /// The job's objects 1..=n that are written as they are, then its
     /// actions.
-    fn write_objects(pdf: &mut Pdf, settings: &PdfSettings) -> Result<Self, PdfError> {
+    fn write_objects(pdf: &mut Pdf, settings: &PdfSettings, xetex: bool) -> Result<Self, PdfError> {
         let mut records = Self {
             written: vec![false; settings.objects.len()],
             page_numbers: HashMap::new(),
@@ -815,6 +817,7 @@ impl Records {
             dest_names: Vec::new(),
             dests_shipped: std::collections::HashSet::new(),
             annotations_used: std::collections::HashSet::new(),
+            xetex,
         };
         for (index, object) in settings.objects.iter().enumerate() {
             let number = index + 1;
@@ -884,15 +887,19 @@ impl Records {
                 if let Some(index) = object.checked_sub(1).filter(|index| *index < self.written.len()) {
                     self.written[index] = true;
                 }
-                let mut text = b"<<\n/Type /Annot\n".to_vec();
                 let is_link = matches!(annotation.kind, AnnotationKind::Link { .. });
+                // XeTeX mode: an annotation's text is the whole dictionary
+                // (pdf:bann), without a /Type it does not give; a link
+                // always has /Subtype /Link and its action as /A.
+                let mut text = if self.xetex && !is_link { b"<<\n".to_vec() } else { b"<<\n/Type /Annot\n".to_vec() };
+                let user = |action: &PdfAction| matches!(action, PdfAction::User(_)) && !self.xetex;
                 match &annotation.kind {
                     AnnotationKind::Annot(data) => {
                         text.extend_from_slice(data);
                         text.push(b'\n');
                     }
                     AnnotationKind::Link { attr, action } => {
-                        if !matches!(**action, PdfAction::User(_)) {
+                        if !user(action) {
                             text.extend_from_slice(b"/Subtype /Link\n");
                         }
                         if !attr.is_empty() {
@@ -906,7 +913,7 @@ impl Records {
                 let (x1, y1) = pdf_coordinates(page_paper, right, top);
                 text.extend_from_slice(format!("/Rect [{} {} {} {}]\n", bp(x0, 3), bp(y0, 3), bp(x1, 3), bp(y1, 3)).as_bytes());
                 if let AnnotationKind::Link { action, .. } = &annotation.kind {
-                    if !matches!(**action, PdfAction::User(_)) {
+                    if !user(action) {
                         text.extend_from_slice(b"/A ");
                     }
                     let mut lookup = |key: ObjectKey<'_>| -> i32 {
@@ -1017,7 +1024,7 @@ impl Records {
     /// The outlines, the name tree and \pdfnames; returns the catalog's
     /// entries after /Pages.
     fn catalog_entries(&mut self, pdf: &mut Pdf, settings: &PdfSettings) -> Result<String, PdfError> {
-        let outlines = write_outlines(pdf, settings)?;
+        let outlines = write_outlines(pdf, settings, self.xetex)?;
         // <Output name tree>: the named destinations, sorted, and \pdfnames.
         self.dest_names.sort_by(|a, b| a.0.cmp(&b.0));
         let dests = if self.dest_names.is_empty() {
@@ -1049,8 +1056,10 @@ impl Records {
             format!(" /Names {names} 0 R")
         };
         let outlines = outlines.map_or_else(String::new, |outlines| format!(" /Outlines {outlines} 0 R"));
+        // XeTeX mode: /OpenAction comes from the catalog's text only.
         let open_action = settings
             .open_action
+            .filter(|_| !self.xetex)
             .map_or_else(String::new, |action| format!(" /OpenAction {action} 0 R"));
         Ok(format!("{outlines}{names}{}{open_action}", spaced(&settings.catalog)))
     }
@@ -1079,6 +1088,7 @@ pub(crate) fn xetex_records(
         && settings.first_outline == 0
         && document.pages_attr.is_empty()
         && !document.info_omit_date
+        && document.numbering.as_ref().is_none_or(|numbering| numbering.producer.is_none())
     {
         return Ok(None);
     }
@@ -1086,7 +1096,7 @@ pub(crate) fn xetex_records(
     for _ in &settings.objects {
         pdf.reserve();
     }
-    let mut records = Records::write_objects(&mut pdf, settings)?;
+    let mut records = Records::write_objects(&mut pdf, settings, true)?;
     let mut imports = image::Imports::default();
     let mut stacks = ColorStacks::new(settings);
     let mut written_pages = Vec::new();
@@ -1110,7 +1120,7 @@ pub(crate) fn xetex_records(
             .images
             .iter()
             .filter_map(|&object| match settings.object(object) {
-                Some(PdfObject::Image { index, .. }) => Some((format!("Im{index}"), object as u32)),
+                Some(PdfObject::Image { image, index, .. }) => Some((image_name(image, *index), object as u32)),
                 _ => None,
             })
             .collect();
@@ -1136,6 +1146,7 @@ pub(crate) fn xetex_records(
         catalog: catalog.into_bytes(),
         info: settings.info.clone(),
         info_omit_date: document.info_omit_date,
+        producer: document.numbering.as_ref().and_then(|numbering| numbering.producer.clone()),
         pages_attr: document.pages_attr.clone(),
     }))
 }
@@ -1422,8 +1433,8 @@ impl XObjects<'_> {
             }
         }
         for object in &resources.images {
-            if let Some(PdfObject::Image { index, .. }) = settings.object(*object) {
-                std::fmt::Write::write_fmt(&mut entries, format_args!(" /Im{index} {object} 0 R")).unwrap();
+            if let Some(PdfObject::Image { image, index, .. }) = settings.object(*object) {
+                std::fmt::Write::write_fmt(&mut entries, format_args!(" /{} {object} 0 R", image_name(image, *index))).unwrap();
             }
         }
         entries.push_str(" >>");
@@ -1432,7 +1443,9 @@ impl XObjects<'_> {
 }
 
 /// <Output outlines> and <Output PDF outline entries>.
-fn write_outlines(pdf: &mut Pdf, settings: &PdfSettings) -> Result<Option<usize>, PdfError> {
+/// XeTeX mode: the root has no /Type, and an entry whose action is an
+/// empty user action has no /A (NTPF 1.5).
+fn write_outlines(pdf: &mut Pdf, settings: &PdfSettings, xetex: bool) -> Result<Option<usize>, PdfError> {
     if settings.first_outline == 0 {
         return Ok(None);
     }
@@ -1492,13 +1505,22 @@ fn write_outlines(pdf: &mut Pdf, settings: &PdfSettings) -> Result<Option<usize>
     }
     pdf.object(
         root as usize,
-        &format!("<<\n/Type /Outlines\n/First {} 0 R\n/Last {last} 0 R\n/Count {k}\n>>", settings.first_outline),
+        &format!(
+            "<<\n{}/First {} 0 R\n/Last {last} 0 R\n/Count {k}\n>>",
+            if xetex { "" } else { "/Type /Outlines\n" },
+            settings.first_outline
+        ),
     )?;
     let mut numbers: Vec<i32> = outlines.keys().copied().collect();
     numbers.sort_unstable();
     for number in numbers {
         let outline = &outlines[&number];
-        let mut text = format!("<<\n/Title {} 0 R\n/A {} 0 R\n", outline.title, outline.action);
+        let no_action = xetex
+            && matches!(settings.object(outline.action), Some(PdfObject::Action(PdfAction::User(text))) if text.is_empty());
+        let mut text = format!("<<\n/Title {} 0 R\n", outline.title);
+        if !no_action {
+            text.push_str(&format!("/A {} 0 R\n", outline.action));
+        }
         for (key, value) in [("Parent", outline.parent), ("Prev", outline.prev), ("Next", outline.next), ("First", outline.first), ("Last", outline.last)] {
             if value != 0 {
                 text.push_str(&format!("/{key} {value} 0 R\n"));
@@ -2212,6 +2234,11 @@ impl Text {
 
 /// A page's paper as write_document gives it: its own \pdfpagewidth and
 /// origins in PDF mode, else the shipped box's.
+/// An image's resource name: /Im⟨index⟩, or (NTPF 1.5) /Fm⟨index⟩.
+fn image_name(image: &image::Image, index: i32) -> String {
+    format!("{}{index}", if image.form_name { "Fm" } else { "Im" })
+}
+
 /// out_image: image `object` at `width` by `height` with its lower left
 /// at (x, y), in sp from the stream's origin; None for an object that is
 /// not an image.
@@ -2241,7 +2268,7 @@ pub(crate) fn image_placement(settings: &PdfSettings, object: i32, width: i32, h
         ),
     };
     let mut out = text.into_bytes();
-    out.extend_from_slice(format!("/Im{index} Do\nQ\n").as_bytes());
+    out.extend_from_slice(format!("/{} Do\nQ\n", image_name(image, *index)).as_bytes());
     Some(out)
 }
 

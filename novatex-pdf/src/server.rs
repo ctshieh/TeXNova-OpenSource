@@ -331,7 +331,8 @@ impl Server {
             last: *last,
             id: id.clone(),
             banner: banner.clone().filter(|_| ptex),
-            producer: producer.clone().filter(|_| ptex),
+            // XeTeX mode's /Info takes the producer in every mode 0 job.
+            producer: producer.clone().filter(|_| ptex || (settings.xetex && mode == MODE_DOCUMENT)),
             pages: page_numbers
                 .into_iter()
                 .map(|own| own.map(|own| pdf::PageNumbers { group: own.group.filter(|_| ptex), ..own }))
@@ -1097,6 +1098,19 @@ fn decode_object<'p>(payload: &'p [u8], server: &Server) -> Result<(PdfObject, V
                     included.name = name.to_vec();
                 }
             }
+            if server.minor >= 5 {
+                // NTPF 1.5: the resource name's prefix and the PDF page's
+                // /Matrix, 0 or 1 each.
+                let flag = |r: &mut Reader<'_>, what: &str| -> Result<bool, Failure> {
+                    match r.u8()? {
+                        0 => Ok(false),
+                        1 => Ok(true),
+                        other => Err(Failure::protocol(format!("OBJECT 3 {what} {other}"))),
+                    }
+                };
+                image.form_name = flag(&mut r, "resource prefix")?;
+                image.always_matrix = flag(&mut r, "matrix")?;
+            }
             PdfObject::Image { image: Arc::new(image), attr, index, size }
         }
         4 => {
@@ -1121,6 +1135,11 @@ fn decode_object<'p>(payload: &'p [u8], server: &Server) -> Result<(PdfObject, V
         5 => PdfObject::Direct(r.bytes()?.to_vec()),
         6 => {
             let action = r.i32()?;
+            // No action 0 in any minor version: a bookmark without /A has an
+            // empty user action.
+            if action == 0 {
+                return Err(Failure::protocol("OBJECT 6 with action 0"));
+            }
             let title = r.i32()?;
             let count = r.i32()?;
             let attr = r.bytes()?.to_vec();

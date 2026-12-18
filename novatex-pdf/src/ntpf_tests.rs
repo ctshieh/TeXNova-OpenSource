@@ -2024,9 +2024,10 @@ fn numbers_after(text: &str, key: &str, count: usize) -> Vec<f64> {
 #[ignore = "needs TeX Live"]
 fn engine_1_writes_links_destinations_outlines_and_info() {
     let settings = Settings {
-        outlines: (Some(3), 13),
+        // XeTeX mode takes /OpenAction from the catalog's text only.
+        outlines: (Some(2), 13),
         info: (b"/Title (XeTeX records)", false),
-        catalog: b"/PageMode /UseOutlines",
+        catalog: b"/PageMode /UseOutlines /OpenAction 3 0 R",
         ..Settings::default()
     };
     let job = xetex_job(
@@ -2075,7 +2076,8 @@ fn engine_1_writes_links_destinations_outlines_and_info() {
             marks.out.u8(1).bytes(b"/Border [0 0 0]").u8(1).u8(0).u8(1).bytes(b"sec").u8(0);
             marks.count += 1;
             marks.out.u8(7).u8(1).u32(10).u32(0).u32((70 * PT) as u32).u32((40 * PT) as u32).u32((77 * PT) as u32);
-            marks.out.u8(1).bytes(b"").u8(0).bytes(b"/A << /S /URI /URI (https://example.org) >>");
+            // XeTeX mode: the engine gives a link's /A dictionary as user text.
+            marks.out.u8(1).bytes(b"").u8(0).bytes(b"<< /S /URI /URI (https://example.org) >>");
             marks.count += 1;
             marks.out.u8(8).u8(1).bytes(b"sec").u8(0).u8(0).u32((10 * PT) as u32).u32((60 * PT) as u32);
             for _ in 0..4 {
@@ -2094,7 +2096,7 @@ fn engine_1_writes_links_destinations_outlines_and_info() {
     assert!(page.contains("/Annots[9 0 R 10 0 R]"), "{page}");
     assert_eq!(text.matches("/Type /Annot\n").count(), 2);
     assert!(flat(9).contains("/Subtype /Link /Border [0 0 0]") && flat(9).contains("/A << /S /GoTo /D (sec) >>"), "{}", flat(9));
-    assert!(flat(10).contains("/URI (https://example.org)"), "{}", flat(10));
+    assert!(flat(10).contains("/Subtype /Link /Rect") && flat(10).contains("/A << /S /URI /URI (https://example.org) >>"), "{}", flat(10));
     // xdvipdfmx's A4 with TeX's origin 72bp from the top left.
     let x = |h: i32| 72.0 + f64::from(h) / 65781.76;
     let y = |v: i32| 841.89 - 72.0 - f64::from(v) / 65781.76;
@@ -2111,13 +2113,16 @@ fn engine_1_writes_links_destinations_outlines_and_info() {
     assert!(flat(1).ends_with("<< /S /GoTo /D (sec) >>"), "{}", flat(1));
     assert!(flat(3).ends_with("<< /S /GoTo /D [8 0 R /Fit] >>"), "{}", flat(3));
     assert!(flat(13).contains("/Title 4 0 R /A 1 0 R") && flat(13).contains("/First 14 0 R"), "{}", flat(13));
-    // The outlines' root as engine 0 writes it (outlines_use_the_structured_actions_and_titles).
-    assert!(text.contains("/Type /Outlines\n/First 13 0 R\n/Last 15 0 R\n/Count 3\n"), "the outlines' root");
+    // The outlines' root as engine 0 writes it (outlines_use_the_structured_actions_and_titles),
+    // without /Type as the XDV driver writes it.
+    assert!(text.contains(" obj\n<<\n/First 13 0 R\n/Last 15 0 R\n/Count 3\n"), "the outlines' root");
+    assert!(!text.contains("/Type /Outlines"));
     // The catalog and the information dictionary.
     let catalog = objects.values().find(|object| object.contains("/Type/Catalog")).expect("a catalog");
     for entry in ["/Outlines ", "/Names ", "/PageMode /UseOutlines", "/OpenAction 3 0 R"] {
         assert!(catalog.contains(entry), "{entry} in {catalog}");
     }
+    assert_eq!(catalog.matches("/OpenAction").count(), 1, "{catalog}");
     let info = objects.values().find(|object| object.contains("/Producer")).expect("an information dictionary");
     assert!(info.contains("/Title (XeTeX records)") && info.contains("/CreationDate"), "{info}");
     // The glyphs are xdvipdfmx's still.
@@ -2241,4 +2246,176 @@ fn engine_1_writes_records_of_a_range() {
             assert_eq!(flat, "1 0 obj [2 0 R /Fit]");
         }
     }
+}
+
+// NTPF 1.5 and XeTeX mode as the XDV driver writes it: recorded streams
+// (tests/fixtures/ntpf15), each as 1.4 and 1.5 jobs.
+
+fn fixture15(name: &str) -> Job {
+    let data = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ntpf15").join(name)).unwrap();
+    let mut input = &data[..];
+    let mut messages = Vec::new();
+    while let Some(message) = wire::read_message(&mut input).unwrap() {
+        messages.push(message);
+    }
+    Job { messages }
+}
+
+/// The keys of a dictionary's text, in order, at its top level.
+fn top_keys(dict: &str) -> Vec<String> {
+    let dict = dict.trim_start();
+    dict_keys(dict.strip_prefix("<<").unwrap_or(dict)).0
+}
+
+/// Images: one shared PNG and three PDF pages (rotated 90, cropped, with a
+/// /Group), shown five times. 1.5 names PDF pages /Fm⟨index⟩ and gives
+/// each a /Matrix; 1.4 names them /Im⟨index⟩ with a /Matrix only where
+/// the page is rotated. No /PTEX keys, no page /Group.
+#[test]
+fn xetex_images_as_the_xdv_driver_writes_them() {
+    for (name, prefixes, matrices) in [
+        ("e1-images-15.ntpf", ["Im", "Fm", "Fm", "Fm"], [None, Some("[0 -1 1 0 0 200]"), Some("[1 0 0 1 0 0]"), Some("[1 0 0 1 0 0]")]),
+        ("e1-images-14.ntpf", ["Im", "Im", "Im", "Im"], [None, Some("[0 -1 1 0 0 200]"), None, None]),
+    ] {
+        let pdf = fixture15(name).pdf();
+        let text = String::from_utf8_lossy(&pdf).into_owned();
+        let objects = compressed_objects(&pdf);
+        let page = objects.values().find(|object| object.contains("/Type/Page") && !object.contains("/Type/Pages")).expect("a page");
+        assert!(!page.contains("/Group"), "{name}: {page}");
+        let resources: usize = page.split("/Resources ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        let entries: String = (0..4).map(|index| format!("/{}{index} {} 0 R", prefixes[index], index + 1)).collect();
+        assert!(objects[&resources].contains(&format!("/XObject<<{entries}>>")), "{name}: {}", objects[&resources]);
+        for (index, matrix) in matrices.iter().enumerate() {
+            let object = object_text(&text, index + 1);
+            match matrix {
+                Some(matrix) => assert!(object.contains(&format!("/Matrix {matrix}\n")), "{name} {index}: {object}"),
+                None => assert!(!object.contains("/Matrix"), "{name} {index}: {object}"),
+            }
+            assert!(!object.contains("/PTEX"), "{name} {index}: {object}");
+        }
+        assert!(object_text(&text, 3).contains("/BBox [10 20 210 320]"));
+        assert!(object_text(&text, 4).contains("/Group "));
+        let all = readable(&pdf);
+        let shown: Vec<&str> = all.lines().filter(|line| line.ends_with(" Do")).collect();
+        let expected: Vec<String> = [0, 1, 2, 0, 3].iter().map(|&index| format!("/{}{index} Do", prefixes[index])).collect();
+        assert_eq!(shown, expected, "{name}");
+    }
+}
+
+/// hyperref's records: a GoTo link (kind 1, its action given as user
+/// text), a URI annotation without /Type (kind 0), three destinations,
+/// One (closed) > Two, then Three without /A; /Info and the catalog.
+/// The 1.4 and 1.5 jobs give the same PDF.
+#[test]
+fn xetex_links_outlines_info_and_catalog_as_the_xdv_driver_writes_them() {
+    let pdf = fixture15("e1-links-15.ntpf").pdf();
+    assert_eq!(fixture15("e1-links-14.ntpf").pdf(), pdf);
+    let text = String::from_utf8_lossy(&pdf).into_owned();
+    let objects = compressed_objects(&pdf);
+    let page_number = objects.iter().find(|(_, object)| object.contains("/Type/Page") && !object.contains("/Type/Pages")).map(|(n, _)| *n).unwrap();
+    let page = &objects[&page_number];
+    let annots: Vec<usize> = page.split("/Annots[").nth(1).unwrap().split(']').next().unwrap().split(" 0 R").filter_map(|n| n.trim().parse().ok()).collect();
+    assert_eq!(annots.len(), 2, "{page}");
+    let dict = |number: usize| {
+        let object = object_text(&text, number);
+        object[object.find("<<").unwrap()..object.rfind(">>").unwrap() + 2].to_owned()
+    };
+    let mut goto = None;
+    let mut uri = None;
+    for &number in &annots {
+        let mut keys = top_keys(&dict(number));
+        keys.sort();
+        if dict(number).contains("/URI") { uri = Some(keys) } else { goto = Some(keys) }
+    }
+    let sorted = |keys: &[&str]| {
+        let mut keys: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(goto.unwrap(), sorted(&["/Type", "/Subtype", "/Border", "/H", "/C", "/Rect", "/A"]));
+    assert_eq!(uri.unwrap(), sorted(&["/Subtype", "/Border", "/A", "/Rect"]));
+    // The destinations.
+    let names = text.split("/Names [").nth(1).unwrap().split(']').next().unwrap();
+    assert_eq!(names.matches(" 0 R").count(), 3, "{names}");
+    // The outlines: a root without /Type, One closed over Two, Three
+    // without /A.
+    let catalog = objects.values().find(|object| object.contains("/Type/Catalog")).unwrap();
+    let root: usize = catalog.split("/Outlines ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    let root_text = dict(root);
+    assert_eq!(top_keys(&root_text), ["/First", "/Last", "/Count"]);
+    assert!(root_text.contains("/Count 2"), "{root_text}");
+    let first: usize = root_text.split("/First ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    let last: usize = root_text.split("/Last ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(dict(first).contains("/Count -1") && dict(first).contains("/A "), "{}", dict(first));
+    assert!(!top_keys(&dict(last)).contains(&"/A".to_owned()), "{}", dict(last));
+    assert!(dict(last).contains(&format!("/Dest [{page_number} 0 R /XYZ 0 100 null]")), "{}", dict(last));
+    // /Info and the catalog.
+    let info = objects.values().find(|object| object.contains("/Producer")).unwrap();
+    let mut info_keys = top_keys(info);
+    info_keys.sort();
+    assert_eq!(info_keys, sorted(&["/Title", "/Creator", "/CreationDate", "/Producer"]), "{info}");
+    assert!(info.contains("/Title(My Title)") && info.contains("/Creator(LaTeX with hyperref)"), "{info}");
+    assert!(catalog.contains("/PageMode/UseOutlines"), "{catalog}");
+    assert_eq!(catalog.matches("/OpenAction").count(), 1, "{catalog}");
+    assert!(catalog.contains(&format!("/OpenAction[{page_number} 0 R/Fit]")), "{catalog}");
+}
+
+/// OBJECT 6's action 0 is no action in any minor version.
+#[test]
+fn an_outline_with_action_0_is_refused() {
+    match fixture15("e1-action0-15.ntpf").run().pop().expect("a reply") {
+        Err((code, fields)) => assert_eq!((code, fields[0].as_str()), (14, "OBJECT 6 with action 0")),
+        Ok(_) => panic!("a PDF"),
+    }
+}
+
+/// pdfTeX mode: a 1.5 OBJECT 3 with prefix 0 and matrix 0 gives the 1.4
+/// bytes; other values are ERROR 14.
+#[test]
+#[ignore = "needs TeX Live"]
+fn a_1_5_pdftex_image_gives_the_1_4_bytes() {
+    let job = |minor: u16, trailing: &[u8]| {
+        let mut job = Job::new(minor);
+        job.blob(3, &fixture14("g.pdf")).blob(4, &fixture14("a.png"));
+        job.settings(Settings::default());
+        image14(&mut job, 1, 3, "./g.pdf", &[], 0, 0);
+        job.messages.last_mut().unwrap().1.extend_from_slice(trailing);
+        image14(&mut job, 2, 4, "./a.png", &[], 0, 0);
+        job.messages.last_mut().unwrap().1.extend_from_slice(trailing);
+        let mut marks = Marks::default();
+        marks.image(0, 100 * PT, 1, 6_578_176, 6_578_176);
+        marks.image(0, 200 * PT, 2, 6_578_176, 6_578_176);
+        job.page(0, &marks, None);
+        job.render(0, 0, 1);
+        job
+    };
+    assert_eq!(job(5, &[0, 0]).pdf(), job(4, &[]).pdf());
+    for trailing in [[2u8, 0], [0, 2]] {
+        assert!(matches!(job(5, &trailing).run().pop(), Some(Err((14, _)))), "{trailing:?}");
+    }
+}
+
+/// pdfTeX mode keeps /A for an outline entry whose action is an empty user
+/// action (`\pdfoutline user{}`), pointing at the empty object.
+#[test]
+fn pdftex_outlines_keep_an_empty_user_action() {
+    let mut job = Job::new(5);
+    job.settings(Settings { outlines: (None, 3), ..Settings::default() });
+    direct(&mut job, 1, |w| {
+        w.u8(1).u8(0).bytes(b"");
+    });
+    direct(&mut job, 2, |w| {
+        w.u8(0).bytes(b"A");
+    });
+    let mut w = Writer::default();
+    w.u32(3).u8(6).u32(1).u32(2).u32(0).bytes(b"");
+    for field in [0u32, 0, 0, 0, 0] {
+        w.u32(field);
+    }
+    job.send(wire::OBJECT, w);
+    job.page(0, &Marks::default(), None);
+    job.render(0, 0, 1);
+    let pdf = String::from_utf8_lossy(&job.pdf()).into_owned();
+    assert!(object_text(&pdf, 3).contains("/A 1 0 R"), "{}", object_text(&pdf, 3));
+    assert!(pdf.contains("/Type /Outlines"));
 }

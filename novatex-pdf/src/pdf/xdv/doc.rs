@@ -109,6 +109,8 @@ pub(crate) struct Prelude {
     /// \pdfinfo's text, and \pdfinfoomitdate.
     pub info: Vec<u8>,
     pub info_omit_date: bool,
+    /// SETTINGS' producer, for /Producer in place of the backend's name.
+    pub producer: Option<Vec<u8>>,
     /// \pdfpagesattr's text.
     pub pages_attr: Vec<u8>,
 }
@@ -869,7 +871,8 @@ pub(crate) fn write_document(
         info_dict.set("Creator", Obj::Str(clock.dvi_comment("XeTeX").into_bytes()));
     }
     if !given(b"/Producer") {
-        info_dict.set("Producer", Obj::Str(b"NovaTeX".to_vec()));
+        let producer = prelude.and_then(|prelude| prelude.producer.clone());
+        info_dict.set("Producer", Obj::Str(producer.unwrap_or_else(|| b"NovaTeX".to_vec())));
     }
     let omit_date = prelude.is_some_and(|prelude| prelude.info_omit_date);
     if let Some(clock) = clock.filter(|_| !given(b"/CreationDate") && !omit_date) {

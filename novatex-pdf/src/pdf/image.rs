@@ -36,6 +36,10 @@ pub(crate) struct Image {
     /// NTPF 1.4: \pdfsuppressptexinfo & 14 when the image is written; none
     /// before 1.4 (no /PTEX keys).
     pub(crate) suppress: Option<u8>,
+    /// NTPF 1.5: the resource name is /Fm⟨index⟩, not /Im⟨index⟩.
+    pub(crate) form_name: bool,
+    /// NTPF 1.5: a PDF page's form has a /Matrix also without /Rotate.
+    pub(crate) always_matrix: bool,
 }
 
 impl PartialEq for Image {
@@ -186,6 +190,8 @@ fn read_png(data: Arc<[u8]>, colorspace: i32) -> Result<Image, String> {
         colorspace,
         alpha_group: 0,
         suppress: None,
+        form_name: false,
+        always_matrix: false,
         kind: ImageKind::Png(info),
         data,
     })
@@ -259,6 +265,8 @@ fn read_jpeg(data: Arc<[u8]>, colorspace: i32) -> Result<Image, String> {
                     colorspace,
                     alpha_group: 0,
                     suppress: None,
+                    form_name: false,
+                    always_matrix: false,
                     kind: ImageKind::Jpeg { bits, components },
                     data,
                 });
@@ -373,6 +381,8 @@ fn read_pdf(
         colorspace,
         alpha_group: 0,
         suppress: None,
+        form_name: false,
+        always_matrix: false,
         kind: ImageKind::Pdf(PdfImage {
             file: Arc::new(file),
             page: index + 1,
@@ -918,8 +928,10 @@ fn write_pdf_page(
         if text == "-0" { "0".to_owned() } else { text.to_owned() }
     };
     let rotate = page.rotate;
-    if rotate != 0 && rotate % 90 == 0 {
+    if (rotate != 0 && rotate % 90 == 0) || image.always_matrix {
         let scale = match ((rotate % 360) + 360) % 360 {
+            // NTPF 1.5: the XDV driver's matrix without a rotation.
+            0 => Some([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
             90 => Some([0.0, -1.0, 1.0, 0.0, rect[0] - rect[1], rect[1] + rect[2]]),
             180 => Some([-1.0, 0.0, 0.0, -1.0, rect[0] + rect[2], rect[1] + rect[3]]),
             270 => Some([0.0, 1.0, -1.0, 0.0, rect[0] + rect[3], rect[1] - rect[0]]),
