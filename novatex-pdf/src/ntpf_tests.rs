@@ -1206,7 +1206,7 @@ fn outlines_use_the_structured_actions_and_titles() {
     assert!(flat(14).contains("/Title 5 0 R /A 2 0 R") && flat(14).contains("/Parent 13 0 R"), "{}", flat(14));
     assert!(flat(15).contains("/Prev 13 0 R"), "{}", flat(15));
     assert!(pdf.contains("/OpenAction 3 0 R"));
-    assert!(pdf.contains("/Type /Outlines"));
+    assert!(pdf.contains("/Type /Outlines\n/First 13 0 R\n/Last 15 0 R\n/Count 3\n"), "the outlines' root");
 }
 
 /// A dimension as TeX prints it, back in sp.
@@ -2111,7 +2111,8 @@ fn engine_1_writes_links_destinations_outlines_and_info() {
     assert!(flat(1).ends_with("<< /S /GoTo /D (sec) >>"), "{}", flat(1));
     assert!(flat(3).ends_with("<< /S /GoTo /D [8 0 R /Fit] >>"), "{}", flat(3));
     assert!(flat(13).contains("/Title 4 0 R /A 1 0 R") && flat(13).contains("/First 14 0 R"), "{}", flat(13));
-    assert!(text.contains("/Type /Outlines"));
+    // The outlines' root as engine 0 writes it (outlines_use_the_structured_actions_and_titles).
+    assert!(text.contains("/Type /Outlines\n/First 13 0 R\n/Last 15 0 R\n/Count 3\n"), "the outlines' root");
     // The catalog and the information dictionary.
     let catalog = objects.values().find(|object| object.contains("/Type/Catalog")).expect("a catalog");
     for entry in ["/Outlines ", "/Names ", "/PageMode /UseOutlines", "/OpenAction 3 0 R"] {
@@ -2153,4 +2154,91 @@ fn engine_1_writes_images() {
     assert_eq!(cm, "q\n100 0 0 50 9.963 -49.813 cm\n");
     // Text after the image is still shown.
     assert!(all[placed..].contains("BT") || all[..placed].contains("BT"), "the glyphs");
+}
+
+/// An included PDF page (OBJECT 3 of g.pdf) in XeTeX mode: its form
+/// XObject with what it uses copied, placed as out_image places a PDF.
+#[test]
+#[ignore = "needs TeX Live"]
+fn engine_1_writes_pdf_images() {
+    let job = xetex_job(
+        Settings::default(),
+        |job| {
+            job.blob(3, &fixture14("g.pdf"));
+            image14(job, 1, 3, "./g.pdf", &[], 0, 0);
+        },
+        |marks| {
+            marks.image(10 * PT, 150 * PT, 1, 6_578_176, 6_578_176);
+        },
+    );
+    let pdf = job.pdf();
+    dump("engine1-pdf-image", &pdf);
+    let text = String::from_utf8_lossy(&pdf).into_owned();
+    let image = object_text(&text, 1);
+    assert!(image.contains("/Subtype /Form") && image.contains("/BBox"), "{image}");
+    let objects = compressed_objects(&pdf);
+    let page = objects.values().find(|object| object.contains("/Type/Page") && !object.contains("/Type/Pages")).expect("a page");
+    let resources: usize = page.split("/Resources ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!(objects[&resources].contains("/XObject<</Im1 1 0 R>>"), "{}", objects[&resources]);
+    let all = readable(&pdf);
+    let placed = all.find("/Im1 Do\nQ").expect("a Do of the image");
+    let cm = &all[all[..placed].rfind("q\n").unwrap()..placed];
+    assert!(cm.ends_with(" cm\n") && cm.split_whitespace().count() == 8, "{cm}");
+    // Every reference resolves to an object the PDF holds.
+    let held = |number: usize| text.contains(&format!("\n{number} 0 obj\n")) || objects.contains_key(&number);
+    for part in text.split(" 0 R") {
+        if let Some(number) = part.rsplit(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse::<usize>().ok()) {
+            assert!(held(number), "{number} 0 R is not in the PDF");
+        }
+    }
+}
+
+/// A link on page 2 to a destination on page 1, rendered whole and as
+/// the range of page 2 alone: each page keeps its annotations and the
+/// job's page number (OBJECT 7), an unshipped destination points at the
+/// first written page.
+#[test]
+#[ignore = "needs TeX Live"]
+fn engine_1_writes_records_of_a_range() {
+    let job = |first: u32| {
+        let mut job = xetex_job(
+            Settings::default(),
+            |job| {
+                let mut w = Writer::default();
+                w.u32(1).u8(8).u8(1).bytes(b"sec");
+                job.send(wire::OBJECT, w);
+                job.page_object(2, 2);
+                let mut marks = Marks::default();
+                marks.count += 1;
+                marks.out.u8(7).u8(0).u32(0).u32((40 * PT) as u32).u32((50 * PT) as u32).u32((47 * PT) as u32);
+                marks.out.u8(1).bytes(b"").u8(1).u8(0).u8(1).bytes(b"sec").u8(0);
+                job.page(1, &marks, None);
+            },
+            |marks| {
+                marks.count += 1;
+                marks.out.u8(8).u8(1).bytes(b"sec").u8(1).u32((10 * PT) as u32).u32((60 * PT) as u32);
+                for _ in 0..4 {
+                    marks.out.u32(0);
+                }
+            },
+        );
+        job.messages.pop();
+        job.render(0, first, 2);
+        job
+    };
+    for first in [0, 1] {
+        let pdf = job(first).pdf();
+        dump(&format!("engine1-range-{first}"), &pdf);
+        let text = String::from_utf8_lossy(&pdf).into_owned();
+        let objects = compressed_objects(&pdf);
+        let page = objects.get(&2).unwrap_or_else(|| panic!("object 2 is not page 2: {objects:?}"));
+        assert!(page.contains("/Type/Page") && page.contains("/Annots["), "{page}");
+        let flat = object_text(&text, 1).split_whitespace().collect::<Vec<_>>().join(" ");
+        if first == 0 {
+            assert!(flat.starts_with("1 0 obj << /D [") && flat.contains("/Fit]"), "{flat}");
+            assert!(text.contains("/Names [(sec) 1 0 R]"), "the name tree");
+        } else {
+            assert_eq!(flat, "1 0 obj [2 0 R /Fit]");
+        }
+    }
 }
