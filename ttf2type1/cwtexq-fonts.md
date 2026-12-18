@@ -1,5 +1,7 @@
 # cwTeX Q TTF → CJKutf8 Type 1 子字型
 
+> 2026-12-18：工具已通用化，`--font FILE [--face N] [--family NAME]` 可轉任何 TrueType 字型（TTF／TTC），不檢查雜湊；本文件說明的 cwTeX Q 轉換是預設的 `--preset cwtexq`，輸出與先前逐位元組相同。通用用法見工具開頭的說明或 TeXNova-OpenSource 的 `ttf2type1/README.md`。
+
 `tools/cwtexq-type1.py` 把 cwTeX Q v0.42 的五個 TTF 轉成 CJKutf8 用的 Unicode 平面 Type 1 子字型。NovaTeX Gen-2 與 pdflatex 讀同一組產物，排出的 PDF 相同。只用 Python 標準函式庫，執行時不連網，也不需要 FontForge、fontTools 或 t1utils。
 
 ```

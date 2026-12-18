@@ -14,7 +14,7 @@ The TeXNova app itself, its NovaTeX engine and its other components are
 | Directory | What it is | Used by |
 |---|---|---|
 | [`novatex-pdf/`](novatex-pdf) | TeXNova's PDF backend: a separate program that writes PDF from pages NovaTeX has typeset (pdfTeX mode) and from XeTeX pages. It ports parts of pdfTeX and dvipdfmx/xdvipdfmx, both GPL. | Shipped inside TeXNova.app as `Contents/MacOS/novatex-pdf` |
-| [`cwtexq-tools/`](cwtexq-tools) | The scripts that convert the cwTeX Q v0.42 TrueType fonts (GPL-2.0-or-later with a font embedding exception, and OFL 1.1 for the ZH families) to the Type 1 subfonts of the `cwtex-q-*` font packages that TeXNova's Library downloads. | The cwTeX Q packages of TeXNova's Library (Bundle Manager), version 0.42-2 |
+| [`ttf2type1/`](ttf2type1) | A TrueType (TTF/TTC) to Type 1 converter for pdfLaTeX's CJKutf8: one Type 1 subfont per Unicode plane, with TFM, map and `.fd` files. Its cwTeX Q preset and `build-cwtexq-package.sh` make the `cwtex-q-*` font packages that TeXNova's Library downloads. See [ttf2type1/README.md](ttf2type1/README.md). | The cwTeX Q packages of TeXNova's Library (Bundle Manager), version 0.42-2; the reference for TeXNova's font conversion |
 
 ### Versions
 
@@ -51,21 +51,17 @@ To use a modified `novatex-pdf` with TeXNova, replace
 `TeXNova.app/Contents/MacOS/novatex-pdf` with your build (then re-sign the
 app ad hoc: `codesign --force --deep --sign - TeXNova.app`).
 
-### cwtexq-tools
+### ttf2type1
 
-Needs Python 3 (standard library only) and the `ttf/` folder of
-[cwtex-q-fonts-TTFs v0.42](https://github.com/l10n-tw/cwtex-q-fonts-TTFs/releases/tag/v0.42)
-(its parent folder holds `copying.txt`, `license.txt`, `OFL.txt`, `README.md`).
+Needs Python 3.9 or later (standard library only). Any TrueType font:
 
 ```sh
-CWTEXQ_TOOL=cwtexq-tools/cwtexq-type1.py CWTEXQ_NOTES=cwtexq-tools/cwtexq-fonts.md \
-    sh cwtexq-tools/build-cwtexq-package.sh path/to/cwtex-q-fonts-TTFs-0.42/ttf out
+python3 -I ttf2type1/ttf2type1.py OUTDIR --font FONT.ttf [--family NAME]
 ```
 
-This writes the `cwtex-q-base` and `cwtex-q-<family>` packages to `out/`.
-The converter alone: `python3 -I cwtexq-tools/cwtexq-type1.py OUTDIR --ttf-dir TTF_DIR [--zh]`.
-The tool checks each TTF against v0.42's SHA-256. Its notes (in Traditional
-Chinese) are in [`cwtexq-fonts.md`](cwtexq-tools/cwtexq-fonts.md).
+The full guide, with installation into a TeX tree, a CJKutf8 example, the cwTeX Q
+preset and troubleshooting, is [`ttf2type1/README.md`](ttf2type1/README.md)
+(Traditional Chinese and English).
 
 ## Getting the source on request
 
@@ -85,7 +81,7 @@ sending it.
 | 目錄 | 說明 | 用在哪裡 |
 |---|---|---|
 | [`novatex-pdf/`](novatex-pdf) | TeXNova 的 PDF 後端，獨立程式，把 NovaTeX 排好的頁面（pdfTeX 模式）與 XeTeX 頁面寫成 PDF。移植了 pdfTeX 與 dvipdfmx／xdvipdfmx 的部分程式碼（皆為 GPL）。 | 隨 TeXNova.app 出貨，位置 `Contents/MacOS/novatex-pdf` |
-| [`cwtexq-tools/`](cwtexq-tools) | 把 cwTeX Q v0.42 TrueType 字型（一般版 GPL-2.0-or-later 加字型嵌入例外，ZH 版 OFL 1.1）轉成 Type 1 子字型、打包成 `cwtex-q-*` 字型套件的腳本。 | TeXNova 資源庫（Bundle Manager）下載的 cwTeX Q 套件，版本 0.42-2 |
+| [`ttf2type1/`](ttf2type1) | TrueType（TTF／TTC）轉 Type 1 的工具，供 pdfLaTeX 的 CJKutf8 使用：每個 Unicode 平面一個 Type 1 子字型，附 TFM、map 與 `.fd`。其 cwTeX Q 預設與 `build-cwtexq-package.sh` 產生 TeXNova 資源庫下載的 `cwtex-q-*` 字型套件。用法見 [ttf2type1/README.md](ttf2type1/README.md)。 | TeXNova 資源庫（Bundle Manager）的 cwTeX Q 套件，版本 0.42-2；TeXNova 字型轉換的參考實作 |
 
 ### 版本
 
@@ -94,7 +90,7 @@ sending it.
 ### 建置
 
 - **novatex-pdf**：需要 Rust（stable）。在 `novatex-pdf/` 執行 `cargo build --locked --release`。依賴由 `Cargo.lock` 固定。要讓 TeXNova 改用你修改後的版本，替換 `TeXNova.app/Contents/MacOS/novatex-pdf`，再以 `codesign --force --deep --sign - TeXNova.app` 重新簽章。
-- **cwtexq-tools**：需要 Python 3（只用標準函式庫）與 cwtex-q-fonts-TTFs v0.42 的 `ttf/` 資料夾，指令見上方英文段落。工具會核對每個 TTF 的 v0.42 SHA-256。說明文件為 [`cwtexq-fonts.md`](cwtexq-tools/cwtexq-fonts.md)。
+- **ttf2type1**：需要 Python 3.9 以上（只用標準函式庫），可轉任何 TrueType 字型：`python3 -I ttf2type1/ttf2type1.py OUTDIR --font 字型.ttf`。安裝、CJKutf8 範例、cwTeX Q 預設與疑難排解見 [`ttf2type1/README.md`](ttf2type1/README.md)。
 
 ### 來信索取原始碼
 

@@ -1,7 +1,39 @@
 #!/usr/bin/env python3
-"""CJKutf8 Type 1 fonts from the cwTeX Q TrueType fonts.
+"""ttf2type1: CJKutf8 Type 1 fonts from TrueType fonts, any TTF or TTC, or the cwTeX Q set.
 
-    cwtexq-type1.py OUTDIR [--ttf-dir DIR] [--license-dir DIR] [--zh]
+This file is tools/cwtexq-type1.py in TeXNova's tree (its first name, which
+the cwTeX Q preset's output still carries so that it stays byte for byte the
+same) and ttf2type1/ttf2type1.py in TeXNova-OpenSource (GPL-2.0-or-later).
+Python 3.9 or later, standard library only; nothing is fetched.
+
+Any TrueType font:
+
+    ttf2type1.py OUTDIR --font FILE [--face N] [--family NAME] [--weight W]
+                    [--alias NAME ...] [--license FILE ...] [--planes HH,HH,...]
+                    [--measure]
+
+    --font FILE    a TrueType font (.ttf) or collection (.ttc, .otf with
+                   TrueType outlines); CFF-outline OpenType is not converted
+    --face N       the font in a collection, counted from 0 (default 0)
+    --family NAME  the CJK family (\\CJKfamily{NAME}), also the subfont
+                   prefix NAMEu<hh> and the map file NAME.map; lower-case
+                   letters and digits. Default: the font's PostScript name
+                   (name ID 6), else its family name, lower-cased, letters
+                   and digits only
+    --weight W     the Type 1 /Weight (default: the font's subfamily name)
+    --alias NAME   another CJK family name for the same subfonts: an extra
+                   c70NAME.fd (repeatable)
+    --license FILE a license file to copy beside the output (repeatable)
+
+No hashes are checked. A variable font (fvar), a font without a usable
+Unicode cmap, and a font whose OS/2 fsType is Restricted License embedding
+are refused; the other fsType restrictions (preview & print, editable, no
+subsetting, bitmap only) are reported as warnings: the output is a plane-
+by-plane subset that pdfTeX embeds (and subsets again) in PDFs.
+
+The cwTeX Q preset (the default without --font; --preset cwtexq says so):
+
+    ttf2type1.py OUTDIR [--preset cwtexq] [--ttf-dir DIR] [--license-dir DIR] [--zh]
                     [--planes HH,HH,...] [--measure] [--any-version] [FAMILY ...]
 
 reads cwTeX Q TTFs (v0.42) and writes, for each family (default: all five),
@@ -104,16 +136,43 @@ SHA256 = {
 # TrueType reading (the tables a Type 1 conversion needs)
 
 
+class FontError(Exception):
+    """A font this tool cannot or may not convert."""
+
+
 class TrueType:
-    def __init__(self, path):
+    def __init__(self, path, face=0):
         with open(path, "rb") as handle:
             self.data = data = handle.read()
         self.sha256 = hashlib.sha256(data).hexdigest()
-        count = struct.unpack(">H", data[4:6])[0]
+        # A collection (TTC): the face's table directory; table offsets are
+        # from the start of the file either way.
+        directory = 0
+        if data[:4] == b"ttcf":
+            faces = struct.unpack(">I", data[8:12])[0]
+            if not 0 <= face < faces:
+                raise FontError(f"{path}: face {face} is not in this collection (faces 0-{faces - 1})")
+            directory = struct.unpack(">I", data[12 + 4 * face : 16 + 4 * face])[0]
+        elif face:
+            raise FontError(f"{path}: not a font collection, so --face must be 0")
+        self.faces = struct.unpack(">I", data[8:12])[0] if data[:4] == b"ttcf" else 1
+        version = data[directory : directory + 4]
+        if version == b"OTTO":
+            raise FontError(f"{path}: CFF (PostScript) outlines; only TrueType outlines (glyf) are converted")
+        if version not in (b"\x00\x01\x00\x00", b"true"):
+            raise FontError(f"{path}: not a TrueType font")
+        count = struct.unpack(">H", data[directory + 4 : directory + 6])[0]
         self.tables = {}
         for index in range(count):
-            tag, _, offset, length = struct.unpack(">4sIII", data[12 + 16 * index : 28 + 16 * index])
+            at = directory + 12 + 16 * index
+            tag, _, offset, length = struct.unpack(">4sIII", data[at : at + 16])
             self.tables[tag.decode("latin-1")] = (offset, length)
+        missing = [tag for tag in ("head", "hhea", "hmtx", "maxp", "loca", "glyf", "cmap", "name", "post") if tag not in self.tables]
+        if missing:
+            raise FontError(f"{path}: no {', '.join(missing)} table")
+        self.variable = "fvar" in self.tables
+        os2 = self.table("OS/2") if "OS/2" in self.tables else b""
+        self.fs_type = struct.unpack(">H", os2[8:10])[0] if len(os2) >= 10 else 0
         head = self.table("head")
         self.units_per_em = struct.unpack(">H", head[18:20])[0]
         self.long_loca = struct.unpack(">h", head[50:52])[0] == 1
@@ -130,12 +189,14 @@ class TrueType:
         else:
             self.loca = [2 * v for v in struct.unpack(f">{self.glyph_count + 1}H", loca[: 2 * (self.glyph_count + 1)])]
         self.glyf_offset = self.tables["glyf"][0]
-        self.cmap = self.read_cmap()
+        try:
+            self.cmap = self.read_cmap()
+        except ValueError as error:
+            raise FontError(f"{path}: {error}") from None
         self.names = self.read_names()
         post = self.table("post")
         self.italic_angle = struct.unpack(">i", post[4:8])[0] / 65536
         self.underline_position, self.underline_thickness = struct.unpack(">hh", post[8:12])
-        os2 = self.table("OS/2")
         self.cap_height = struct.unpack(">h", os2[88:90])[0] if len(os2) >= 90 else 0
 
     def table(self, tag):
@@ -733,18 +794,74 @@ def license_files(directory, extra):
     return found
 
 
-def build_family(out, key, path, zh, planes_wanted, measure, any_version):
+def preset_spec(key, path, zh, any_version):
+    """The cwTeX Q preset's family `key`: names, aliases, v0.42's hash."""
     stem = FAMILIES[key][1 if zh else 0]
-    weight = FAMILIES[key][2]
-    family = "cw" + key + ("zh" if zh else "")
+    return {
+        "path": path,
+        "face": 0,
+        "stem": stem,
+        "source_name": stem + ".ttf",
+        "family": "cw" + key + ("zh" if zh else ""),
+        "weight": FAMILIES[key][2],
+        "title": FAMILIES[key][3],
+        "aliases": FAMILIES[key][5 if zh else 4],
+        "sha256": None if any_version else SHA256[stem],
+        "map_comment": "% pdfTeX map for the cwTeX Q Type 1 subfonts made by cwtexq-type1.py\n",
+    }
+
+
+# OS/2 fsType (OpenType spec): bits 0-3 are the embedding permission.
+FS_RESTRICTED = 0x0002
+FS_WARNINGS = [
+    (0x0004, "Preview & Print embedding only: PDFs that embed it may be viewed and printed, not edited"),
+    (0x0008, "Editable embedding only"),
+    (0x0100, "No subsetting: the font may only be embedded whole, but this tool and pdfTeX embed subsets"),
+    (0x0200, "Bitmap embedding only: its outlines may not be embedded"),
+]
+
+
+def font_spec(path, face, family, weight, aliases):
+    """Any TrueType font: its family name, weight and title, from the font
+    unless given."""
+    font = TrueType(path, face)
+    if font.variable:
+        raise FontError(f"{path}: a variable font (fvar table); convert a static instance instead")
+    if font.fs_type & 0x000F == FS_RESTRICTED:
+        raise FontError(f"{path}: OS/2 fsType {font.fs_type:#06x}, Restricted License embedding: "
+                        "the font's license does not allow embedding it, so it is not converted")
+    warnings = [text for bit, text in FS_WARNINGS if font.fs_type & bit]
+    if not family:
+        source = font.names.get(6) or font.names.get(1) or os.path.splitext(os.path.basename(path))[0]
+        family = "".join(c for c in source.lower() if c.isascii() and c.isalnum())
+    if not family or not all(c.isascii() and (c.islower() or c.isdigit()) for c in family):
+        raise FontError(f"family name {family!r}: use lower-case ASCII letters and digits (--family)")
+    stem = os.path.splitext(os.path.basename(path))[0]
+    return font, {
+        "path": path,
+        "face": face,
+        "stem": stem,
+        "source_name": os.path.basename(path) + (f" (face {face})" if face else ""),
+        "family": family,
+        "weight": weight or font.names.get(2) or "Regular",
+        "title": font.names.get(4) or font.names.get(1) or stem,
+        "aliases": aliases,
+        "sha256": None,
+        "map_comment": f"% pdfTeX map for the Type 1 subfonts made by cwtexq-type1.py from {stem}\n",
+        "warnings": warnings,
+    }
+
+
+def build_family(out, spec, planes_wanted, measure, font=None):
+    path, stem, weight, family = spec["path"], spec["stem"], spec["weight"], spec["family"]
     prefix = family + "u"
     started = time.perf_counter()
-    font = TrueType(path)
-    if font.sha256 != SHA256[stem] and not any_version:
+    font = font or TrueType(path, spec["face"])
+    if spec["sha256"] and font.sha256 != spec["sha256"]:
         sys.exit(f"{path}: SHA-256 {font.sha256} is not cwTeX Q v0.42's (--any-version converts it anyway)")
     version = font.names.get(5, "").replace("Version ", "").split(";")[0].strip() or "0"
     notice = (
-        f"Converted to Type 1 by TeXNova from {stem}.ttf {version}. "
+        f"Converted to Type 1 by TeXNova from {spec['source_name']} {version}. "
         + font.names.get(0, "").replace("\n", " ").replace("\r", " ")
     )
     stats = ErrorStats() if measure else None
@@ -779,14 +896,16 @@ def build_family(out, key, path, zh, planes_wanted, measure, any_version):
                 handle.write(data)
             files.append(file_name)
         map_lines.append(f"{name} {name} <{name}.pfb")
+    if not planes and planes_wanted is None:
+        raise FontError(f"{path}: its cmap maps no character of the BMP that this tool converts")
     with open(os.path.join(out, family + ".map"), "w") as handle:
-        handle.write("% pdfTeX map for the cwTeX Q Type 1 subfonts made by cwtexq-type1.py\n")
+        handle.write(spec["map_comment"])
         handle.write("\n".join(map_lines) + "\n")
-    # The family and Gen-1's aliases of it, each its own C70 family on the
-    # same subfonts.
-    for name in [family] + FAMILIES[key][5 if zh else 4]:
-        fd = f"""% CJKutf8 font definition for {FAMILIES[key][3]}: the Type 1 subfonts
-% {prefix}<plane> that TeXNova's cwtexq-type1.py made from {stem}.ttf {version}.
+    # The family and its aliases (Gen-1's names for cwTeX Q), each its own
+    # C70 family on the same subfonts.
+    for name in [family] + spec["aliases"]:
+        fd = f"""% CJKutf8 font definition for {spec["title"]}: the Type 1 subfonts
+% {prefix}<plane> that TeXNova's cwtexq-type1.py made from {spec["source_name"]} {version}.
 \\ProvidesFile{{c70{name}.fd}}
 \\ifdefined\\pdfmapfile\\ifnum\\pdfoutput>0 \\pdfmapfile{{+{family}.map}}\\fi\\fi
 \\DeclareFontFamily{{C70}}{{{name}}}{{\\hyphenchar \\font\\m@ne}}
@@ -802,9 +921,9 @@ def build_family(out, key, path, zh, planes_wanted, measure, any_version):
     report = {
         "family": family,
         "cjk_family": family,
-        "aliases": FAMILIES[key][5 if zh else 4],
+        "aliases": spec["aliases"],
         "subfont_prefix": prefix,
-        "source": {"file": stem + ".ttf", "sha256": font.sha256, "version": version, "units_per_em": font.units_per_em},
+        "source": {"file": spec["source_name"], "sha256": font.sha256, "version": version, "units_per_em": font.units_per_em},
         "planes": [f"{plane:02x}" for plane in sorted(planes)],
         "glyphs": total_glyphs,
         "outlines": len(converted),
@@ -826,6 +945,7 @@ def main():
     out = args.pop(0)
     ttf_dir, zh, planes, measure, keys = None, False, None, False, []
     license_dir, any_version = None, False
+    font_path, face, family, weight, aliases, license_paths, preset = None, 0, None, None, [], [], None
     while args:
         arg = args.pop(0)
         if arg == "--ttf-dir":
@@ -840,21 +960,105 @@ def main():
             license_dir = args.pop(0)
         elif arg == "--any-version":
             any_version = True
+        elif arg == "--preset":
+            preset = args.pop(0)
+            if preset != "cwtexq":
+                sys.exit(f"unknown preset {preset} (the one preset is cwtexq)")
+        elif arg == "--font":
+            font_path = args.pop(0)
+        elif arg == "--face":
+            face = int(args.pop(0))
+        elif arg == "--family":
+            family = args.pop(0)
+        elif arg == "--weight":
+            weight = args.pop(0)
+        elif arg == "--alias":
+            aliases.append(args.pop(0))
+        elif arg == "--license":
+            license_paths.append(args.pop(0))
         elif arg in FAMILIES:
             keys.append(arg)
         else:
             sys.exit(f"unknown argument {arg}\n\n{__doc__}")
-    keys = keys or list(FAMILIES)
-    stems = [FAMILIES[key][1 if zh else 0] for key in keys]
-    ttf_dir = ttf_dir or find_ttf_dir(stems)
-    if not ttf_dir:
-        sys.exit("no cwTeX Q TTF directory: pass --ttf-dir or set CWTEXQ_TTF_DIR")
+    if font_path:
+        if preset or keys or zh or ttf_dir or license_dir or any_version:
+            sys.exit("--font converts one font; --preset, --zh, --ttf-dir, --license-dir, --any-version and family keys belong to the cwTeX Q preset")
+        convert_font(out, font_path, face, family, weight, aliases, license_paths, planes, measure)
+        return
+    if face or family or weight or aliases or license_paths:
+        sys.exit("--face, --family, --weight, --alias and --license go with --font")
+    convert_preset(out, ttf_dir, zh, planes, measure, keys, license_dir, any_version)
+
+
+def read_manifest(out):
     os.makedirs(out, exist_ok=True)
     manifest_path = os.path.join(out, "cwtexq-manifest.json")
     manifest = {"tool": "cwtexq-type1.py", "tool_version": TOOL_VERSION, "families": {}, "files": {}}
     if os.path.exists(manifest_path):
         with open(manifest_path) as handle:
             manifest = json.load(handle)
+    return manifest_path, manifest
+
+
+def record(out, manifest, report, files, licenses):
+    manifest["families"][report["family"]] = report
+    for name in files + licenses:
+        with open(os.path.join(out, name), "rb") as handle:
+            data = handle.read()
+        manifest["files"][name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    summary = f"{report['family']}: {report['glyphs']} glyphs in {len(report['planes'])} planes, {report['seconds']} s"
+    if "outline_error" in report:
+        error = report["outline_error"]
+        summary += f", outline error max {error['max_units']} rms {error['rms_units']} (1/1000 em)"
+    print(summary)
+
+
+def write_manifest(manifest_path, manifest, licenses):
+    manifest["licenses"] = sorted(set(manifest.get("licenses", [])) | set(licenses))
+    with open(manifest_path, "w") as handle:
+        json.dump(manifest, handle, indent=1, sort_keys=True)
+        handle.write("\n")
+
+
+def convert_font(out, path, face, family, weight, aliases, license_paths, planes, measure):
+    try:
+        font, spec = font_spec(path, face, family, weight, aliases)
+    except (FontError, OSError) as error:
+        sys.exit(f"cwtexq-type1.py: {error}")
+    for warning in spec["warnings"]:
+        print(f"warning: {path}: OS/2 fsType {font.fs_type:#06x}: {warning}. Check the font's license.", file=sys.stderr)
+    licenses = []
+    for license_path in license_paths:
+        if not os.path.isfile(license_path):
+            sys.exit(f"license file {license_path} not found")
+    manifest_path, manifest = read_manifest(out)
+    for license_path in license_paths:
+        shutil.copyfile(license_path, os.path.join(out, os.path.basename(license_path)))
+        licenses.append(os.path.basename(license_path))
+    if not licenses:
+        print(f"warning: no --license file: distribute {spec['family']}'s files only with the font's own license", file=sys.stderr)
+    try:
+        report, files = build_family(out, spec, planes, measure, font)
+    except FontError as error:
+        sys.exit(f"cwtexq-type1.py: {error}")
+    if face:
+        report["source"]["face"] = face
+    # The font's license description (name ID 13), its first line only.
+    description = (font.names.get(13) or "").strip().splitlines()
+    report["license"] = (description[0][:200] if description else "") or "see the font's own license"
+    if spec["warnings"]:
+        report["fs_type"] = font.fs_type
+    record(out, manifest, report, files, licenses)
+    write_manifest(manifest_path, manifest, licenses)
+
+
+def convert_preset(out, ttf_dir, zh, planes, measure, keys, license_dir, any_version):
+    keys = keys or list(FAMILIES)
+    stems = [FAMILIES[key][1 if zh else 0] for key in keys]
+    ttf_dir = ttf_dir or find_ttf_dir(stems)
+    if not ttf_dir:
+        sys.exit("no cwTeX Q TTF directory: pass --ttf-dir or set CWTEXQ_TTF_DIR")
+    manifest_path, manifest = read_manifest(out)
     licenses = []
     extra = [d for d in (license_dir, os.environ.get("CWTEXQ_LICENSE_DIR")) if d]
     found = [p for p in license_files(ttf_dir, extra) if not zh or os.path.basename(p) in ("OFL.txt", "README.md")]
@@ -868,25 +1072,12 @@ def main():
         path = locate(ttf_dir, stem)
         if not path:
             sys.exit(f"{stem}.ttf not found in {ttf_dir}")
-        report, files = build_family(out, key, path, zh, planes, measure, any_version)
+        report, files = build_family(out, preset_spec(key, path, zh, any_version), planes, measure)
         report["license"] = (
             "SIL Open Font License 1.1 (OFL.txt)" if zh else "GPL-2.0-or-later with font embedding exception (copying.txt, license.txt)"
         )
-        manifest["families"][report["family"]] = report
-        for name in files + licenses:
-            with open(os.path.join(out, name), "rb") as handle:
-                data = handle.read()
-            manifest["files"][name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
-        summary = f"{report['family']}: {report['glyphs']} glyphs in {len(report['planes'])} planes, {report['seconds']} s"
-        if "outline_error" in report:
-            error = report["outline_error"]
-            summary += f", outline error max {error['max_units']} rms {error['rms_units']} (1/1000 em)"
-        print(summary)
-    manifest["licenses"] = sorted(set(manifest.get("licenses", [])) | set(licenses))
-    with open(manifest_path, "w") as handle:
-        json.dump(manifest, handle, indent=1, sort_keys=True)
-        handle.write("\n")
-
+        record(out, manifest, report, files, licenses)
+    write_manifest(manifest_path, manifest, licenses)
 
 if __name__ == "__main__":
     main()
