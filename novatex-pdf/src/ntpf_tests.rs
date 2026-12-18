@@ -2670,3 +2670,65 @@ fn engine_1_color_stacks_carry_to_the_next_page() {
         assert!(color < second.find(" re f").unwrap(), "{second}");
     }
 }
+
+/// One image (OBJECT 1 from blob 4) shown on a page, in pdfTeX or XeTeX
+/// mode; its PDF.
+fn one_image(xetex: bool, data: &[u8], name: &str) -> Vec<u8> {
+    let mut job = Job::new(4);
+    job.blob(4, data);
+    job.settings(Settings::default());
+    if xetex {
+        let at = job.messages.iter().position(|(kind, _)| *kind == wire::SETTINGS).unwrap();
+        job.messages[at].1[0] = 1;
+    }
+    image14(&mut job, 1, 4, name, &[], 0, 0);
+    let mut marks = Marks::default();
+    marks.image(0, 100 * PT, 1, 6_578_176, 6_578_176);
+    job.page(0, &marks, None);
+    job.render(0, 0, 1);
+    job.pdf()
+}
+
+/// The dictionary of stream object `number`, and its data.
+fn stream_object(pdf: &[u8], number: usize) -> (String, Vec<u8>) {
+    let head = format!("\n{number} 0 obj\n");
+    let start = pdf.windows(head.len()).position(|w| w == head.as_bytes()).unwrap() + head.len();
+    let body = start + pdf[start..].windows(7).position(|w| w == b"stream\n").unwrap();
+    let end = body + 7 + pdf[body + 7..].windows(10).position(|w| w == b"\nendstream").unwrap();
+    (String::from_utf8_lossy(&pdf[start..body]).into_owned(), pdf[body + 7..end].to_vec())
+}
+
+/// A PNG with an alpha channel: XeTeX mode Flate-compresses the samples
+/// and the SMask, as the XDV driver does; pdfTeX mode writes them as
+/// they are.
+#[test]
+fn alpha_png_samples_are_compressed_in_xetex_mode() {
+    for xetex in [false, true] {
+        let pdf = one_image(xetex, &fixture14("a.png"), "./a.png");
+        let (dict, data) = stream_object(&pdf, 1);
+        let smask: usize = dict.split("/SMask ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        let (mask_dict, mask_data) = stream_object(&pdf, smask);
+        let (color, alpha) = if xetex {
+            assert!(dict.contains("/Filter /FlateDecode") && mask_dict.contains("/Filter /FlateDecode"), "{dict}\n{mask_dict}");
+            (crate::pdf::inflate::inflate_zlib(&data, false).unwrap(), crate::pdf::inflate::inflate_zlib(&mask_data, false).unwrap())
+        } else {
+            assert!(!dict.contains("/Filter") && !mask_dict.contains("/Filter"), "{dict}\n{mask_dict}");
+            (data, mask_data)
+        };
+        // 2 by 2 pixels: RGB and gray.
+        assert_eq!((color.len(), alpha.len()), (12, 4), "xetex {xetex}");
+    }
+}
+
+/// A JPEG's dictionary has one /Length, the data's, in both modes.
+#[test]
+fn a_jpeg_has_one_length() {
+    let jpeg = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ntpf15/a.jpg")).unwrap();
+    for xetex in [false, true] {
+        let pdf = one_image(xetex, &jpeg, "./a.jpg");
+        let (dict, data) = stream_object(&pdf, 1);
+        assert_eq!(dict.matches("/Length").count(), 1, "{dict}");
+        assert!(dict.contains(&format!("/Length {}\n", jpeg.len())) && dict.contains("/Filter /DCTDecode"), "{dict}");
+        assert_eq!(data, jpeg);
+    }
+}

@@ -415,6 +415,9 @@ pub(crate) struct ImageOptions {
     pub(crate) apply_gamma: bool,
     pub(crate) gamma: i32,
     pub(crate) image_gamma: i32,
+    /// XeTeX mode: samples the writer decoded are Flate-compressed, as
+    /// the XDV driver writes them.
+    pub(crate) compress: bool,
 }
 
 /// Objects copied from included PDF files: each file's object numbers
@@ -553,10 +556,9 @@ pub(crate) fn write_image(
         ImageKind::Jpeg { bits, components } => {
             head.extend_from_slice(
                 format!(
-                    "/Type /XObject\n/Subtype /Image\n/Width {}\n/Height {}\n/BitsPerComponent {bits}\n/Length {}\n/ColorSpace ",
+                    "/Type /XObject\n/Subtype /Image\n/Width {}\n/Height {}\n/BitsPerComponent {bits}\n/ColorSpace ",
                     image.width,
                     image.height,
-                    image.data.len()
                 )
                 .as_bytes(),
             );
@@ -586,6 +588,16 @@ fn write_png(
     options: ImageOptions,
 ) -> Result<(), PdfError> {
     let bad = |_| PdfError::Image("libpng: internal error".to_owned());
+    // A stream of decoded samples, compressed in XeTeX mode.
+    let decoded = |pdf: &mut Pdf, number: usize, head: &[u8], body: &[u8]| {
+        if options.compress {
+            let mut head = head.to_vec();
+            head.extend_from_slice(b"/Filter /FlateDecode\n");
+            pdf.raw_stream(number, &head, &super::deflate::zlib(body))
+        } else {
+            pdf.raw_stream(number, head, body)
+        }
+    };
     head.extend_from_slice(b"/Type /XObject\n/Subtype /Image\n");
     let has_trns = info.transparency.is_some();
     let mut copy = !has_trns;
@@ -717,13 +729,13 @@ fn write_png(
                 );
             }
             let body = pack(&pixels, depth_out, width, 1);
-            pdf.raw_stream(number, &head, &body)?;
-            pdf.raw_stream(palette, b"", &info.palette)
+            decoded(pdf, number, &head, &body)?;
+            decoded(pdf, palette, b"", &info.palette)
         }
         0 | 2 => {
             colorspace(&mut head, if color_type == 0 { "/DeviceGray\n" } else { "/DeviceRGB\n" });
             let body = pack(&pixels, depth_out, width, color_channels);
-            pdf.raw_stream(number, &head, &body)
+            decoded(pdf, number, &head, &body)
         }
         _ => {
             colorspace(&mut head, if color_type == 4 { "/DeviceGray\n" } else { "/DeviceRGB\n" });
@@ -736,7 +748,7 @@ fn write_png(
                 alpha.push(pixel[color_channels]);
             }
             let body = pack(&color, depth_out, width, color_channels);
-            pdf.raw_stream(number, &head, &body)?;
+            decoded(pdf, number, &head, &body)?;
             // The SMask is 8-bit when the image is 16-bit.
             let alpha_depth = if depth_out == 16 { 8 } else { depth_out };
             if depth_out == 16 {
@@ -748,7 +760,7 @@ fn write_png(
                 "/Type /XObject\n/Subtype /Image\n/Width {width}\n/Height {height}\n/BitsPerComponent {alpha_depth}\n/ColorSpace /DeviceGray\n"
             );
             let body = pack(&alpha, alpha_depth, width, 1);
-            pdf.raw_stream(smask, mask_head.as_bytes(), &body)?;
+            decoded(pdf, smask, mask_head.as_bytes(), &body)?;
             if image.alpha_group != 0 {
                 pdf.write_alpha_group()?;
             }

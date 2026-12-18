@@ -603,7 +603,13 @@ fn decode_settings(payload: &[u8], server: &Server) -> Result<Settings, Failure>
     let gen_to_unicode = r.bool()?;
     let info_omit_date = r.bool()?;
     let clock = JobClock { pdftex_date: r.str()?.to_owned(), xdvipdfmx_date: r.str()?.to_owned(), xetex_comment: r.str()?.to_owned() };
-    let image_options = pdf::image::ImageOptions { hicolor: r.bool()?, apply_gamma: r.bool()?, gamma: r.i32()?, image_gamma: r.i32()? };
+    let image_options = pdf::image::ImageOptions {
+        hicolor: r.bool()?,
+        apply_gamma: r.bool()?,
+        gamma: r.i32()?,
+        image_gamma: r.i32()?,
+        compress: xetex,
+    };
     let pages_attr = r.bytes()?.to_vec();
     let catalog = r.bytes()?.to_vec();
     let info = r.bytes()?.to_vec();
