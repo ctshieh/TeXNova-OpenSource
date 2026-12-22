@@ -104,6 +104,7 @@ pub(crate) struct PageOut {
 /// pdfTeX-mode writer writes it: the job's objects, the pages' annotations,
 /// destinations and images, the outlines and the name tree.
 pub(crate) struct Prelude {
+    pub form_images: Vec<(String, u32)>,
     /// HEADER, then those objects.
     pub data: Vec<u8>,
     /// Each object's offset in `data` by number from 1; none for a number
@@ -333,6 +334,7 @@ impl Interp {
         let mut resources = Dict::new();
         let mut images = Vec::new();
         for op in ops {
+            if self.specials.skipping_form() && !matches!(op, Op::Special { .. }) { continue; }
             match op {
                 &Op::Char { h, v, font, code } => {
                     let Some(dev) = self.locate_tfm(tfm, font) else { continue };
@@ -372,7 +374,10 @@ impl Interp {
                     // pdf:literal: a literal set at the current point is
                     // written between translations to it and back.
                     let (x, y) = match *at {
-                        Some((h, v)) => (f64::from(h) * self.dev.dvi2pts, -f64::from(v) * self.dev.dvi2pts),
+                        Some((h, v)) => {
+                            let (x, y) = self.dev.local_point(h, -v);
+                            (f64::from(x) * self.dev.dvi2pts, f64::from(y) * self.dev.dvi2pts)
+                        }
                         None => (-offsets.0, offsets.1 - size.1),
                     };
                     let mut moved = false;
@@ -397,7 +402,8 @@ impl Interp {
                 &Op::Transform { h, v, m } => {
                     // pdf_out_setmatrix at (x, y): T(x, y) M T(-x, -y).
                     self.dev.graphics_mode();
-                    let (x, y) = (f64::from(h) * self.dev.dvi2pts, -f64::from(v) * self.dev.dvi2pts);
+                    let (h, v) = self.dev.local_point(h, -v);
+                    let (x, y) = (f64::from(h) * self.dev.dvi2pts, f64::from(v) * self.dev.dvi2pts);
                     self.dev.concat(&[m[0], m[1], m[2], m[3], x - m[0] * x - m[2] * y, y - m[1] * x - m[3] * y]);
                 }
                 Op::Save => {
@@ -410,14 +416,23 @@ impl Interp {
                 }
                 Op::Image { object, text } => {
                     self.dev.graphics_mode();
+                    let in_form = self.specials.record_image(*object);
+                    if in_form {
+                        let (x, y) = self.dev.origin_bp();
+                        self.dev.gsave();
+                        self.dev.concat(&[1.0, 0.0, 0.0, 1.0, -x, -y]);
+                    }
                     self.dev.raw(b"\n");
                     self.dev.raw(text);
-                    if !images.contains(object) {
+                    if in_form {
+                        self.dev.grestore();
+                    } else if !images.contains(object) {
                         images.push(*object);
                     }
                 }
             }
         }
+        self.specials.close_forms(&mut self.dev, &mut resources);
         self.dev.eop();
         self.dev.raw(b"\n");
         let mut fonts = Vec::new();
@@ -821,6 +836,10 @@ pub(crate) fn write_document(
             shown[font] = true;
         }
     }
+    // Forms may be defined on pages outside the preview range.
+    for form in interp.specials.forms.values() {
+        for &font in &form.fonts { shown[font] = true; }
+    }
     let mut refs = vec![None; interp.fonts.len()];
     for (index, font) in interp.fonts.iter().enumerate() {
         if shown[index] {
@@ -839,7 +858,32 @@ pub(crate) fn write_document(
     // The specials' named objects, numbered now.
     let user: Vec<u32> = interp.specials.objects.iter().map(|_| pdf.alloc()).collect();
     for (index, value) in interp.specials.objects.iter().enumerate() {
-        let value = resolve_user(value, &user);
+        let mut value = resolve_user(value, &user);
+        if let (Some(form), Obj::Dict(dict)) = (interp.specials.forms.get(&(index as u32)), &mut value) {
+            let mut resources = match dict.get("Resources") {
+                Some(Obj::Dict(dict)) => dict.clone(),
+                _ => Dict::new(),
+            };
+            if !form.fonts.is_empty() {
+                let mut fonts = resolved_resource_dict(resources.get("Font"), &user, &interp.specials.objects);
+                for &font in &form.fonts {
+                    if let Some(reference) = refs[font] {
+                        fonts.set(&interp.fonts[font].resource, Obj::Ref(reference));
+                    }
+                }
+                resources.set("Font", Obj::Dict(fonts));
+            }
+            if !form.images.is_empty() {
+                let mut xobjects = resolved_resource_dict(resources.get("XObject"), &user, &interp.specials.objects);
+                if let Some(prelude) = prelude {
+                    for (name, object) in &prelude.form_images {
+                        if form.images.contains(&(*object as i32)) { xobjects.set(name, Obj::Ref(*object)); }
+                    }
+                }
+                resources.set("XObject", Obj::Dict(xobjects));
+            }
+            dict.set("Resources", Obj::Dict(resources));
+        }
         match &interp.specials.streams[index] {
             Some(data) => {
                 let Obj::Dict(dict) = value else { continue };
@@ -958,5 +1002,18 @@ fn resolve_user(value: &Obj, user: &[u32]) -> Obj {
         Obj::Array(items) => Obj::Array(items.iter().map(|item| resolve_user(item, user)).collect()),
         Obj::Dict(dict) => Obj::Dict(Dict(dict.0.iter().map(|(k, v)| (k.clone(), resolve_user(v, user))).collect())),
         other => other.clone(),
+    }
+}
+
+fn resolved_resource_dict(value: Option<&Obj>, user: &[u32], objects: &[Obj]) -> Dict {
+    match value {
+        Some(Obj::Dict(dict)) => dict.clone(),
+        Some(Obj::Ref(reference)) => user.iter().position(|label| label == reference)
+            .and_then(|id| objects.get(id))
+            .and_then(|value| match resolve_user(value, user) {
+                Obj::Dict(dict) => Some(dict),
+                _ => None,
+            }).unwrap_or_default(),
+        _ => Dict::new(),
     }
 }
