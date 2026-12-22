@@ -2947,18 +2947,23 @@ fn a_deep_outline_tree_is_walked_without_recursion() {
     assert!(!object_text(&pdf, (4 + depth - 1) as usize).contains("/Count"));
 }
 
-/// OBJECT numbers above 2^24 and PAGE indexes of 2^24 or more are
-/// refused before the tables grow to them.
+/// OBJECT numbers above 2^20 and PAGE indexes of 2^20 or more are
+/// refused before the tables grow to them; a RENDER after one gives no
+/// PDF of 2^20 free xref entries.
 #[test]
 fn wild_object_and_page_numbers_are_refused() {
-    for number in [u32::MAX, (1 << 24) + 1] {
+    for number in [u32::MAX, 1 << 24, (1 << 20) + 1] {
         let mut job = Job::new(4);
+        job.settings(Settings::default());
         let mut w = Writer::default();
         w.u32(number).u8(2);
         job.send(wire::OBJECT, w);
-        assert_eq!(last_error(&job), crate::server::code::PROTOCOL, "object {number}");
+        job.render(0, 0, 0);
+        let replies = job.run();
+        assert!(matches!(replies.first(), Some(Err((code, _))) if *code == crate::server::code::PROTOCOL), "object {number}: {:?}", replies.first().map(|reply| reply.as_ref().err()));
+        assert!(replies.iter().all(|reply| reply.as_ref().map_or(true, |pdf| pdf.len() < 1 << 20)), "object {number}");
     }
-    for index in [u32::MAX, 1 << 24] {
+    for index in [u32::MAX, 1 << 24, 1 << 20] {
         let mut job = Job::new(4);
         let mut w = Writer::default();
         w.u32(index);
@@ -2967,9 +2972,9 @@ fn wild_object_and_page_numbers_are_refused() {
     }
     let mut job = Job::new(4);
     let mut w = Writer::default();
-    w.u32(1 << 24).u8(2);
+    w.u32(1 << 20).u8(2);
     job.send(wire::OBJECT, w);
-    assert!(job.run().is_empty(), "object 2^24 is still taken");
+    assert!(job.run().is_empty(), "object 2^20 is still taken");
 }
 
 /// A FONT of 2048pt (2^27 sp) or more is a protocol error: TeX never

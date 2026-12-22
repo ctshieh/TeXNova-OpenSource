@@ -98,9 +98,9 @@ impl From<PdfError> for Failure {
 }
 
 /// The largest OBJECT number, and the bound on PAGE indexes: the tables
-/// grow to the number given, so a wild one is refused before it does.
-/// pdfTeX's own object table stops below 2^23.
-const MAX_NUMBER: usize = 1 << 24;
+/// (and the PDF's xref) grow to the number given, so a wild one is
+/// refused before it does. 2^20 is far above any real document's count.
+const MAX_NUMBER: usize = 1 << 20;
 
 /// The job as the engine described it, kept between renders: messages are
 /// decoded when a render needs them.
