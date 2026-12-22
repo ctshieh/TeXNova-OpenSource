@@ -1,0 +1,42 @@
+package	version	texlive_revision	license	origin	archive	archive_sha256	run_files	doc_files	source_files
+algorithms	0.1	78101	lgpl2.1	TeX Live, https://ctan.org/tex-archive/macros/latex/contrib/algorithms	packages/algorithms-r78101.tar.gz	00454eed412f0f22ac6085086227dc8402d2519d79b876c0eaeca259797edbc6	2	4	2
+avantgar	urw-base35	77161	gpl	TeX Live, https://ctan.org/tex-archive/fonts/urw/base35	packages/avantgar-r77161.tar.gz	b14df95c471f75c8b6b34b25ff214d4e3a4983e84d5332402a064d7f9ef96345	162	0	0
+beamer	xmpmulti	78101	gpl2	TeX Live, https://ctan.org/tex-archive/macros/latex/contrib/beamer	packages/beamer-r78101.tar.gz	858dc6b8091fedaafe7780e41ac20785bb6f58b086160e51d0dfc36c5941a0a1	129	72	0
+bigfoot	2.1	77682	gpl2	TeX Live, https://ctan.org/tex-archive/macros/latex/contrib/bigfoot	packages/bigfoot-r77682.tar.gz	86b4e980134832c04f1701ad579f4455ef174819678a43d28b941ad48d529d32	3	6	7
+bookman	urw-base35	77161	gpl	TeX Live, https://ctan.org/tex-archive/fonts/urw/base35	packages/bookman-r77161.tar.gz	af99b0b3273ed4fb5769465fae609e3a0e307d88b8cfc7f8ac1b876c8ed37f95	190	0	0
+cjk	4.8.5	60865	gpl2	upstream archive, https://ctan.org/tex-archive/language/chinese/CJK	packages/cjk-4.8.5.tar.gz	283775b64fdb999aedf8a0bef165ff6287c67e62d678385a51a820e3420bee6d	-	-	443
+cm-super	0.3.4	15878	gpl	upstream archive, https://ctan.org/tex-archive/fonts/ps-type1/cm-super	packages/cm-super-0.3.4.tar.gz	02813dca112af63d111315b7bf3a6229a293dc698e8d3fb72e635a95b226387f	-	-	853
+comment	3.8	77682	gpl2	TeX Live, https://ctan.org/tex-archive/macros/latex/contrib/comment	packages/comment-r77682.tar.gz	c5a539cbdf0552467d4a19f7b88d4b6e589f52257685fa3ae28c08be87b4b180	1	14	0
+courier	urw-base35	77161	gpl	TeX Live, https://ctan.org/tex-archive/fonts/urw/base35	packages/courier-r77161.tar.gz	dcf61219ca345b8f5dc919181bebad352273413fd4065a60b107c035469667d8	114	0	0
+esvect	1.3	77682	gpl	TeX Live, https://ctan.org/tex-archive/macros/latex/contrib/esvect	packages/esvect-r77682.tar.gz	d3a57287b2e028d70e41b6b03daea4a7dcf0aee82e5d33e41d015cc80c49fe96	24	2	2
+extarrows	1.2.0	78315	lgpl	TeX Live, https://ctan.org/tex-archive/macros/latex/contrib/extarrows	packages/extarrows-r78315.tar.gz	04827784471a0ee31cac032bf10c70fbeaa3b3d515d6941f71adb85d3231f0b9	1	3	0
+fancyref	0.9c	77682	gpl	TeX Live, https://ctan.org/tex-archive/macros/latex/contrib/fancyref	packages/fancyref-r77682.tar.gz	9863cafee5c898f37e673829045e477d109d6d42084c9af14b77a0f88b00fcde	1	4	2
+forloop	3.0	77682	lgpl	TeX Live, https://ctan.org/tex-archive/macros/latex/contrib/forloop	packages/forloop-r77682.tar.gz	90222f7d3ad5b7cd183a2d7b00e7fa02aa7c28c3fcac992a96ddeda6bc29f484	1	2	2
+fpl	1.002	79618	gpl2	TeX Live, https://ctan.org/tex-archive/fonts/fpl	packages/fpl-r79618.tar.gz	082d1d90c8bca8732527362a4a118f939057e8eb927bc9d4127c790861dbb5e9	16	2	13
+helvetic	urw-base35	77161	gpl	TeX Live, https://ctan.org/tex-archive/fonts/urw/base35	packages/helvetic-r77161.tar.gz	f10cc4dd137262150a3add2e1b29f7d8134d1f32cabe6f9b7972702d6b52bfca	263	0	0
+hyph-utf8	-	79618	mit	TeX Live, https://ctan.org/tex-archive/language/hyph-utf8	packages/hyph-utf8-r79618.tar.gz	ce8b6da6ede8d2c8f76578196cd8a04f376d9a3415835d2cf8e78815b8400bd4	11	10	38
+hyphen-armenian	hyph-utf8	78069	lgpl3	TeX Live	packages/hyphen-armenian-r78069.tar.gz	2a1b892b6a62556af9e702ab7c33159dec730d0f547ac1ace11f5e14e0700168	3	0	1
+hyphen-czech	hyph-utf8	78069	gpl2	TeX Live	packages/hyphen-czech-r78069.tar.gz	d182051203ec23066ea04088e76c38e219839e4de2c3a9dde4207b65106e493c	5	0	0
+hyphen-hungarian	hyph-utf8	78069	gpl	TeX Live, https://ctan.org/tex-archive/language/hungarian/hyphenation	packages/hyphen-hungarian-r78069.tar.gz	f3efbec6f6e2a3c003f6aa2e6a7caaa13f18cd388213cd44edb572796cb6979f	4	5	0
+hyphen-indonesian	hyph-utf8	78069	gpl2	TeX Live	packages/hyphen-indonesian-r78069.tar.gz	0e7232178edc4b215250d893244d7cdaebae05faa451edebf8ce9a29c561761c	4	0	0
+hyphen-latvian	hyph-utf8	78069	lgpl2.1	TeX Live	packages/hyphen-latvian-r78069.tar.gz	9dad1ad25a921dcfa0b14468c12bd0f5ae1471cd753d61f99b4ea929614b9d42	4	0	0
+hyphen-macedonian	hyph-utf8	78069	gpl	TeX Live	packages/hyphen-macedonian-r78069.tar.gz	41904c5372383075efe739a2179ee3945edc0c411156a0b981ecdd06bb7a421a	4	0	0
+hyphen-serbian	hyph-utf8	78069	gpl	TeX Live, https://ctan.org/tex-archive/language/hyphenation/srhyphc.tex	packages/hyphen-serbian-r78069.tar.gz	0e26dcf329a88ce6d4289ff48d9b3370b598a39e48802701a7cf2f628e9f9018	13	0	0
+jknapltx	1996/01/01	79739	gpl	TeX Live, https://ctan.org/tex-archive/macros/latex/contrib/jknappen	packages/jknapltx-r79739.tar.gz	f98c5f88bd0f95588ff7a7242de1e3c9ae820d6fc333ae3f302451ac92aedba3	16	4	0
+mathpartir	1.3.2	77682	gpl2	TeX Live, https://ctan.org/tex-archive/macros/latex/contrib/mathpartir	packages/mathpartir-r77682.tar.gz	205c23baf83de16b998e4478b5640118ca61611d7f26374b21ded88178d0f0d5	1	3	2
+mathpazo	1.003	77682	gpl	TeX Live, https://ctan.org/tex-archive/fonts/mathpazo	packages/mathpazo-r77682.tar.gz	306c2789a52de740beacb4bddf2fa2b9531e8fb80318d93df1d1eceeb9c691d0	29	7	60
+mdwtools	1.05.4	15878	gpl	TeX Live, https://ctan.org/tex-archive/macros/latex/contrib/mdwtools	packages/mdwtools-r15878.tar.gz	f5e36b9f454ef05a445f0d2cc86921cd851ba603a093309be62325ad168ac272	12	15	10
+mptopdf	2006.09.02	79616	gpl	TeX Live, https://ctan.org/tex-archive/graphics/metapost/contrib/tools/mptopdf	packages/mptopdf-r79616.tar.gz	e98bed1ee0c6c3eb4ee01fc081cdabfa3154800b9cec85ee774bdb3f7e575fd1	6	5	0
+nath	2003	77682	gpl	TeX Live, https://ctan.org/tex-archive/macros/latex/contrib/nath	packages/nath-r77682.tar.gz	23fb2c1cf0a92b6d3a265a0bb30ccc467d75faf1861555b1ed199f339d0718fd	1	3	0
+ncntrsbk	urw-base35	77161	gpl	TeX Live, https://ctan.org/tex-archive/fonts/urw/base35	packages/ncntrsbk-r77161.tar.gz	055a0d7b310b77964ffd49801ee7608bb375d8633b97334bccf5fce172b8c05f	140	0	0
+palatino	urw-base35	77161	gpl	TeX Live, https://ctan.org/tex-archive/fonts/urw/base35	packages/palatino-r77161.tar.gz	a5507d94a1bbd7f2b3f4425a472f14f4b019ad9cd6ad337a2fc17699bb339cb3	220	0	0
+pbox	1.2	77682	gpl2	TeX Live, https://ctan.org/tex-archive/macros/latex/contrib/pbox	packages/pbox-r77682.tar.gz	ce042c18547a23a27410fcfc482d5331fa6d266b01d761027a53f8aed07af66f	1	7	3
+pgfplots	1.18.2	79618	gpl3+	TeX Live, https://ctan.org/tex-archive/graphics/pgf/contrib/pgfplots	packages/pgfplots-r79618.tar.gz	844485f944d17e37d50c8d8407bec8bd06ed9196879a2611f9fb5c82af81bc6d	109	11	2
+prftree	1.6	77682	gpl	TeX Live, https://ctan.org/tex-archive/macros/latex/contrib/prftree	packages/prftree-r77682.tar.gz	e2fe18d290462a84080aedf3c05df6b5c20180becdd5d1588dd0ec53967f5947	1	3	0
+rcs	2.10	15878	gpl	TeX Live, https://ctan.org/tex-archive/macros/latex/contrib/rcs	packages/rcs-r15878.tar.gz	b6297cbc6e34f69f943313ea4f23ea08e6fa37e6741bbf8a2666367cf7687d25	1	8	22
+symbol	urw-base35	77161	gpl	TeX Live, https://ctan.org/tex-archive/fonts/urw/base35	packages/symbol-r77161.tar.gz	0eb799b61f5c7dc1ac951a5a17cee648e9b953cdf8a683ec188cda11d4e40b4b	11	0	0
+times	urw-base35	77161	gpl	TeX Live, https://ctan.org/tex-archive/fonts/urw/base35	packages/times-r77161.tar.gz	6769d2ef01770d7f0c41d4cffae4597a34b9cfd136863a201277423cc1f38c14	163	0	0
+units	0.9b	79618	gpl	TeX Live, https://ctan.org/tex-archive/macros/latex/contrib/units	packages/units-r79618.tar.gz	2ab17ef77f918e1ad86d3afdf4312225e8b4ae78c92fd10bc10f758800a1337e	2	3	2
+xypic	3.8.9	79461	gpl	TeX Live, https://ctan.org/tex-archive/macros/generic/diagrams/xypic	packages/xypic-r79461.tar.gz	c0d08abb6e71463eb49942af399cb13771aab3a9cc5cf71ee4516a7c18a321cd	200	19	0
+zapfchan	urw-base35	77161	gpl	TeX Live, https://ctan.org/tex-archive/fonts/urw/base35	packages/zapfchan-r77161.tar.gz	3d89574eac43fe07d079d37d90a3564cba8ff4b8ddfb73070a2590ce4a777a11	28	0	0
+zapfding	urw-base35	77161	gpl	TeX Live, https://ctan.org/tex-archive/fonts/urw/base35	packages/zapfding-r77161.tar.gz	b17fda6019ecdd3117fd4db31c48e6b553f3be1d1d78e6a3f94020628ab2b50d	9	0	0
