@@ -112,6 +112,84 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
+    #[test]
+    fn xdv_form_resources_and_content_survive_a_later_page_slice() {
+        use super::doc::Op;
+        use super::obj::Obj;
+        let op = |text: &'static [u8]| Op::Special { h: 655360, v: 655360, text };
+        let mut interp = Interp::new(25400000, 473628672, 1000, A4);
+        interp.page(&[
+            op(b"pdf:bxobj @shade width 10bp height 10bp"),
+            op(b"pdf:put @resources << /Shading << /Sh << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 10 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >> >> >>"),
+            op(b"pdf:code /Sh sh"),
+            op(b"pdf:exobj"),
+            op(b"pdf:bxobj @mask width 10bp height 10bp"),
+            op(b"pdf:uxobj @shade"),
+            op(b"pdf:exobj << /Group << /S /Transparency /CS /DeviceGray >> >>"),
+        ], &[], &[]);
+        interp.page(&[
+            op(b"pdf:put @resources << /ExtGState << /GS << /SMask << /S /Luminosity /G @mask >> >> >> >>"),
+            op(b"pdf:uxobj @shade malformed"),
+            op(b"pdf:literal direct /GS gs 0 0 10 10 re f"),
+        ], &[], &[]);
+        assert_eq!(interp.specials.forms.len(), 2);
+        let mask = interp.specials.objects[1].as_dict().unwrap();
+        assert_eq!(mask.get("Subtype"), Some(&Obj::name("Form")));
+        assert!(mask.get("Group").is_some());
+        assert!(mask.get("Resources").unwrap().as_dict().unwrap().get("XObject").is_some());
+        assert!(String::from_utf8_lossy(interp.specials.streams[0].as_ref().unwrap()).contains("/Sh sh"));
+        assert!(String::from_utf8_lossy(interp.specials.streams[1].as_ref().unwrap()).contains("/NTXDVForm0 Do"));
+        assert!(!String::from_utf8_lossy(&interp.pages[0].content).contains("/Sh sh"));
+        assert!(interp.pages[1].resources.get("ExtGState").is_some());
+        assert!(interp.pages[1].resources.get("XObject").is_none());
+        let pdf = super::doc::write_document(&interp, &super::agl::GlyphList::default(), 1..2, None, None).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+    }
+
+    #[test]
+    fn xdv_excessive_nested_forms_leave_parent_capture_intact() {
+        use super::doc::Op;
+        let mut interp = Interp::new(25400000, 473628672, 1000, A4);
+        let op = |text: &'static [u8]| Op::Special { h: 0, v: 0, text };
+        let mut ops = Vec::new();
+        for _ in 0..66 { ops.push(op(b"pdf:bxobj @form width 10bp height 10bp")); }
+        ops.push(op(b"pdf:code OVERFLOW"));
+        for _ in 0..66 { ops.push(op(b"pdf:exobj")); }
+        ops.push(op(b"pdf:code 0 0 10 10 re f"));
+        interp.page(&ops, &[], &[]);
+        assert_eq!(interp.specials.forms.len(), 64);
+        assert!(interp.specials.streams.iter().all(|stream| !String::from_utf8_lossy(stream.as_ref().unwrap()).contains("OVERFLOW")));
+        assert!(String::from_utf8_lossy(&interp.pages[0].content).contains("0 0 10 10 re f"));
+    }
+
+    #[test]
+    fn xdv_exobj_merges_explicit_and_captured_resources() {
+        use super::doc::Op;
+        use super::obj::Obj;
+        let op = |text: &'static [u8]| Op::Special { h: 0, v: 0, text };
+        let mut interp = Interp::new(25400000, 473628672, 1000, A4);
+        interp.page(&[
+            op(b"pdf:obj @namedExtra << /ExtGState << /Extra << /ca 0.5 >> /Shared << /ca 0.1 >> >> /ColorSpace << /C /DeviceGray >> >>"),
+            op(b"pdf:bxobj @named width 10bp height 10bp"),
+            op(b"pdf:put @resources << /ExtGState << /Captured << /ca 0.7 >> /Shared << /ca 0.9 >> >> >>"),
+            op(b"pdf:exobj << /Resources @namedExtra >>"),
+            op(b"pdf:bxobj @direct width 10bp height 10bp"),
+            op(b"pdf:put @resources << /ColorSpace << /Captured /DeviceRGB >> >>"),
+            op(b"pdf:exobj << /Resources << /ColorSpace << /Extra /DeviceGray >> >> >>"),
+        ], &[], &[]);
+        let named = interp.specials.objects[1].as_dict().unwrap().get("Resources").unwrap().as_dict().unwrap();
+        let states = named.get("ExtGState").unwrap().as_dict().unwrap();
+        assert!(states.get("Captured").is_some() && states.get("Extra").is_some());
+        assert_eq!(states.get("Shared").unwrap().as_dict().unwrap().get("ca"), Some(&Obj::Num(0.9)));
+        assert!(named.get("ColorSpace").is_some());
+        let original = interp.specials.objects[0].as_dict().unwrap().get("ExtGState").unwrap().as_dict().unwrap();
+        assert!(original.get("Captured").is_none());
+        let direct = interp.specials.objects[2].as_dict().unwrap().get("Resources").unwrap().as_dict().unwrap();
+        let colors = direct.get("ColorSpace").unwrap().as_dict().unwrap();
+        assert_eq!(colors.get("Captured"), Some(&Obj::name("DeviceRGB")));
+        assert_eq!(colors.get("Extra"), Some(&Obj::name("DeviceGray")));
+    }
+
     fn kpsewhich(name: &str) -> Option<String> {
         let bin = std::env::var("TEXLIVE_BIN").unwrap_or_else(|_| "/Library/TeX/texbin".into());
         let output = std::process::Command::new(format!("{bin}/kpsewhich")).arg(name).output().ok()?;

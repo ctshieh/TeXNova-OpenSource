@@ -2,7 +2,7 @@
 //! literal, colors, transforms, content, objects, put, stream), and the
 //! page size scan of dvi.c.
 
-use super::dev::Device;
+use super::dev::{Device, FormScope};
 use super::obj::{Dict, Obj};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -13,6 +13,7 @@ pub(crate) enum Color {
 }
 
 const BLACK: Color = Color::Gray(0.0);
+const MAX_FORM_DEPTH: usize = 64;
 
 /// C's "%g" for the values ROUND(v, 0.001) gives.
 fn g_format(value: f64) -> String {
@@ -67,11 +68,29 @@ pub(crate) struct Specials {
     pub objects: Vec<Obj>,
     /// Stream data of named objects that are streams.
     pub streams: Vec<Option<Vec<u8>>>,
+    captures: Vec<Capture>,
+    skipped_forms: usize,
+    pub forms: std::collections::HashMap<u32, FormResources>,
+}
+
+struct Capture {
+    name: String,
+    bbox: [f64; 4],
+    scope: FormScope,
+    resources: Dict,
+    coords: Vec<(f64, f64)>,
+    colors: Vec<(Color, Color)>,
+    images: Vec<i32>,
+}
+
+pub(crate) struct FormResources {
+    pub fonts: Vec<usize>,
+    pub images: Vec<i32>,
 }
 
 impl Default for Specials {
     fn default() -> Self {
-        Self { colors: vec![(BLACK, BLACK)], coords: Vec::new(), names: Vec::new(), objects: Vec::new(), streams: Vec::new() }
+        Self { colors: vec![(BLACK, BLACK)], coords: Vec::new(), names: Vec::new(), objects: Vec::new(), streams: Vec::new(), captures: Vec::new(), skipped_forms: 0, forms: Default::default() }
     }
 }
 
@@ -150,6 +169,28 @@ fn length(p: &[u8], at: &mut usize, mag: f64) -> Option<f64> {
         };
     }
     Some(value * unit)
+}
+
+fn form_box(p: &[u8], at: &mut usize) -> Option<[f64; 4]> {
+    let (mut width, mut height, mut depth) = (0.0, 0.0, 0.0);
+    let mut bbox = None;
+    while *at < p.len() {
+        skip_white(p, at);
+        if *at == p.len() { break; }
+        match c_ident(p, at)?.as_str() {
+            "width" => width = length(p, at, 1.0)?,
+            "height" => height = length(p, at, 1.0)?,
+            "depth" => depth = length(p, at, 1.0)?,
+            "bbox" => {
+                let mut bounds = [0.0; 4];
+                for value in &mut bounds { *value = number(p, at)?; }
+                bbox = Some(bounds);
+            }
+            _ => return None,
+        }
+    }
+    let bounds = bbox.unwrap_or([0.0, -depth, width, height]);
+    (bounds.iter().all(|n| n.is_finite()) && bounds[2] >= bounds[0] && bounds[3] >= bounds[1]).then_some(bounds)
 }
 
 /// What one special does to the paper, as in xdvipdfmx: the
@@ -485,14 +526,62 @@ impl Specials {
         }
     }
 
+    pub fn record_image(&mut self, image: i32) -> bool {
+        let Some(capture) = self.captures.last_mut() else { return false };
+        if !capture.images.contains(&image) { capture.images.push(image); }
+        true
+    }
+
+    pub fn skipping_form(&self) -> bool { self.skipped_forms != 0 }
+
+    pub fn close_forms(&mut self, dev: &mut Device, resources: &mut Dict) {
+        self.skipped_forms = 0;
+        while let Some(capture) = self.captures.pop() {
+            dev.end_form(capture.scope);
+            *resources = capture.resources;
+            self.coords = capture.coords;
+            self.colors = capture.colors;
+        }
+    }
+
+    fn resource_dict(&self, value: &Obj) -> Option<Dict> {
+        match value {
+            Obj::Dict(dict) => Some(dict.clone()),
+            Obj::User(id) => self.objects.get(*id as usize)?.as_dict().cloned(),
+            _ => None,
+        }
+    }
+
+    /// The exobj dictionary may itself provide resources. Keep the captured
+    /// entries, which were used by the content stream, and add missing entries
+    /// from the optional resource dictionary without modifying a shared object.
+    fn merge_form_resources(&self, mut captured: Dict, extra: Option<&Obj>) -> Dict {
+        let Some(extra) = extra.and_then(|value| self.resource_dict(value)) else { return captured };
+        for (key, value) in extra.0 {
+            if let Some(existing) = captured.get_mut(&key) {
+                if let (Some(mut target), Some(additions)) = (self.resource_dict(existing), self.resource_dict(&value)) {
+                    for (name, entry) in additions.0 {
+                        if target.get_mut(&name).is_none() { target.set_bytes(&name, entry); }
+                    }
+                    *existing = Obj::Dict(target);
+                }
+            } else {
+                captured.set_bytes(&key, value);
+            }
+        }
+        captured
+    }
+
     /// dvi_do_special: every special leaves text mode first.
     pub fn exec(&mut self, dev: &mut Device, h: i32, v: i32, text: &[u8], resources: &mut Dict) {
         dev.graphics_mode();
-        let x_user = f64::from(h) * dev.dvi2pts;
-        let y_user = -f64::from(v) * dev.dvi2pts;
+        let (x, y) = dev.local_point(h, -v);
+        let x_user = f64::from(x) * dev.dvi2pts;
+        let y_user = f64::from(y) * dev.dvi2pts;
         let mut at = 0;
         skip_white(text, &mut at);
         let Some(prefix) = c_ident(text, &mut at) else { return };
+        if self.skipping_form() && prefix != "pdf" { return; }
         match prefix.as_str() {
             "color" => {
                 skip_white(text, &mut at);
@@ -525,7 +614,79 @@ impl Specials {
                 let Some(command) = c_ident(text, &mut at) else { return };
                 skip_white(text, &mut at);
                 let rest = &text[at..];
+                if self.skipping_form() {
+                    match command.as_str() {
+                        "bxobj" => self.skipped_forms = self.skipped_forms.saturating_add(1),
+                        "exobj" => self.skipped_forms -= 1,
+                        _ => {}
+                    }
+                    return;
+                }
                 match command.as_str() {
+                    "bxobj" => {
+                        let mut at = 0;
+                        if self.captures.len() >= MAX_FORM_DEPTH {
+                            self.skipped_forms = 1;
+                            return;
+                        }
+                        let Some(name) = opt_ident(rest, &mut at) else { self.skipped_forms = 1; return };
+                        let Some(bbox) = form_box(rest, &mut at) else { self.skipped_forms = 1; return };
+                        self.captures.push(Capture {
+                            name, bbox,
+                            scope: dev.begin_form(h, -v),
+                            resources: std::mem::take(resources),
+                            coords: std::mem::take(&mut self.coords),
+                            colors: std::mem::replace(&mut self.colors, vec![(BLACK, BLACK)]),
+                            images: Vec::new(),
+                        });
+                    }
+                    "exobj" => {
+                        let Some(capture) = self.captures.pop() else { return };
+                        let mut at = 0;
+                        let mut lookup = |n: &str| self.names.iter().find(|(m, _)| m == n).map(|&(_, id)| Obj::User(id));
+                        let mut dict = match object(rest, &mut at, &mut lookup) {
+                            Some(Obj::Dict(extra)) => extra,
+                            _ => Dict::new(),
+                        };
+                        let (content, font_devs) = dev.end_form(capture.scope);
+                        let mut fonts = Vec::new();
+                        for dev_id in font_devs {
+                            let font = dev.fonts[dev_id].font_id;
+                            if !fonts.contains(&font) { fonts.push(font); }
+                        }
+                        dict.set("Type", Obj::name("XObject"));
+                        dict.set("Subtype", Obj::name("Form"));
+                        dict.set("FormType", Obj::Num(1.0));
+                        dict.set("BBox", Obj::Array(capture.bbox.iter().copied().map(Obj::Num).collect()));
+                        let captured = std::mem::replace(resources, capture.resources);
+                        let merged = self.merge_form_resources(captured, dict.get("Resources"));
+                        dict.set("Resources", Obj::Dict(merged));
+                        dict.remove("Length");
+                        dict.remove("Filter");
+                        self.coords = capture.coords;
+                        self.colors = capture.colors;
+                        let id = self.objects.len() as u32;
+                        self.define(&capture.name, Obj::Dict(dict), Some(content));
+                        self.forms.insert(id, FormResources { fonts, images: capture.images });
+                    }
+                    "uxobj" => {
+                        let mut at = 0;
+                        let Some(name) = opt_ident(rest, &mut at) else { return };
+                        let Some(Obj::User(id)) = self.lookup(&name, resources) else { return };
+                        if !self.forms.contains_key(&id) { return; }
+                        let Some(mut m) = dimtrns(&rest[at..]) else { return };
+                        let label = format!("NTXDVForm{id}");
+                        let mut entries = Dict::new();
+                        entries.set(&label, Obj::User(id));
+                        self.put_resource(resources, b"XObject", Obj::Dict(entries));
+                        let (ox, oy) = self.coords.last().copied().unwrap_or((0.0, 0.0));
+                        m[4] += x_user - ox;
+                        m[5] += y_user - oy;
+                        dev.gsave();
+                        dev.concat(&m);
+                        dev.raw(format!(" /{label} Do").as_bytes());
+                        dev.grestore();
+                    }
                     "code" => {
                         if !rest.is_empty() {
                             dev.raw(b" ");

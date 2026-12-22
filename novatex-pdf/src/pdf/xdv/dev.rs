@@ -73,6 +73,15 @@ pub(crate) struct Device {
     /// q/Q depth (the gstate stack holds the initial state at the bottom).
     pub gs_depth: usize,
     pub autorotate: bool,
+    origin: (i32, i32),
+}
+
+pub(crate) struct FormScope {
+    content: Vec<u8>,
+    page_fonts: Vec<usize>,
+    gs_depth: usize,
+    text: TextState,
+    origin: (i32, i32),
 }
 
 fn round_at(value: f64, prec: u32) -> f64 {
@@ -108,7 +117,42 @@ impl Device {
             page_fonts: Vec::new(),
             gs_depth: 1,
             autorotate: true,
+            origin: (0, 0),
         }
+    }
+
+    pub fn local_point(&self, x: i32, y: i32) -> (i32, i32) {
+        (x.saturating_sub(self.origin.0), y.saturating_sub(self.origin.1))
+    }
+
+    pub fn origin_bp(&self) -> (f64, f64) {
+        (f64::from(self.origin.0) * self.dvi2pts, f64::from(self.origin.1) * self.dvi2pts)
+    }
+
+    pub fn begin_form(&mut self, x: i32, y: i32) -> FormScope {
+        self.graphics_mode();
+        let scope = FormScope {
+            content: std::mem::take(&mut self.content),
+            page_fonts: std::mem::take(&mut self.page_fonts),
+            gs_depth: self.gs_depth,
+            text: self.ts.clone(),
+            origin: self.origin,
+        };
+        self.origin = (x, y);
+        self.bop(&[1.0, 0.0, 0.0, 1.0, 0.0, 0.0], &[]);
+        scope
+    }
+
+    pub fn end_form(&mut self, scope: FormScope) -> (Vec<u8>, Vec<usize>) {
+        self.eop();
+        let content = std::mem::replace(&mut self.content, scope.content);
+        let fonts = std::mem::replace(&mut self.page_fonts, scope.page_fonts);
+        self.gs_depth = scope.gs_depth;
+        self.origin = scope.origin;
+        self.ts = scope.text;
+        self.reset_fonts(false);
+        self.ts.force_reset = true;
+        (content, fonts)
     }
 
     fn out(&mut self, bytes: &[u8]) {
@@ -343,6 +387,7 @@ impl Device {
     /// pdf_dev_set_string: `string` is already the code bytes of the
     /// PDF font (CMap-decoded for a composite font).
     pub fn set_string(&mut self, xpos: i32, ypos: i32, string: &[u8], width: i32, font_id: usize) {
+        let (xpos, ypos) = self.local_point(xpos, ypos);
         if font_id as i32 != self.ts.font_id {
             self.set_font(font_id);
         }
@@ -489,6 +534,7 @@ impl Device {
 
     /// pdf_dev_set_rule.
     pub fn set_rule(&mut self, xpos: i32, ypos: i32, width: i32, height: i32) {
+        let (xpos, ypos) = self.local_point(xpos, ypos);
         self.graphics_mode();
         let mut buf = b" q ".to_vec();
         let width_in_bp = f64::from(width.min(height)) * self.dvi2pts;

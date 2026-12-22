@@ -1104,6 +1104,18 @@ pub(crate) fn xetex_records(
     let mut stacks = ColorStacks::new(settings);
     let mut written_pages = Vec::new();
     let mut first_page = None;
+    // A form defined before the visible range can still use a job image.
+    // Import those objects once; each form gets its own XObject dictionary.
+    let mut form_image_ids: Vec<i32> = interp.specials.forms.values().flat_map(|form| form.images.iter().copied()).collect();
+    form_image_ids.sort_unstable();
+    form_image_ids.dedup();
+    let form_resources = Resources { images: form_image_ids.clone(), ..Resources::default() };
+    XObjects { written: &mut records.written, imports: &mut imports }
+        .write(&mut pdf, &form_resources, settings, document, &[], &HashMap::new(), &[], &[], &mut stacks)?;
+    let form_images = form_image_ids.iter().filter_map(|&object| match settings.object(object) {
+        Some(PdfObject::Image { image, index, .. }) => Some((image_name(image, *index), object as u32)),
+        _ => None,
+    }).collect();
     // xdvipdfmx's sizes are in bp; sp_per_bp is dvi2pts' inverse.
     let sp = |bp: f64| (bp * 65536.0 * 72.27 / 72.0).round() as i32;
     for index in range.clone() {
@@ -1143,6 +1155,7 @@ pub(crate) fn xetex_records(
     imports.fonts.finish(&mut pdf)?;
     let catalog = records.catalog_entries(&mut pdf, settings)?;
     Ok(Some(xdv::doc::Prelude {
+        form_images,
         data: pdf.data,
         offsets: pdf.offsets,
         pages: written_pages,
