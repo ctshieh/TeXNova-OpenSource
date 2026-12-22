@@ -120,12 +120,16 @@ pub enum PdfError {
     /// A native font whose program xdvipdfmx's writer cannot embed, with
     /// the reason: a variable font with CFF2 outlines, or one it cannot read.
     NativeFontFile { font: String, reason: &'static str },
+    /// Records that do not fit together, such as an outline tree with a
+    /// cycle or a link to an outline that was never sent.
+    Protocol(String),
 }
 
 impl fmt::Display for PdfError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidPaperSize => f.write_str("invalid PDF page dimensions"),
+            Self::Protocol(message) => f.write_str(message),
             Self::InvalidFontSize => f.write_str("font size rounds to zero in PDF units"),
             Self::MissingFont => {
                 f.write_str("the PDF font resource for a laid-out glyph is missing")
@@ -1461,51 +1465,54 @@ fn write_outlines(pdf: &mut Pdf, settings: &PdfSettings, xetex: bool) -> Result<
             _ => None,
         })
         .collect();
-    let root = pdf.reserve() as i32;
-    // open_subentries: the counts and parents, depth first.
-    fn open_subentries(outlines: &mut HashMap<i32, crate::expand::pdf::Outline>, p: i32) -> i32 {
-        let mut k = 0;
-        let first = outlines[&p].first;
-        if first != 0 {
-            let mut l = first;
-            loop {
-                k += 1;
-                let c = open_subentries(outlines, l);
-                if outlines[&l].count > 0 {
-                    k += c;
-                }
-                outlines.get_mut(&l).unwrap().parent = p;
-                let r = outlines[&l].next;
-                if r == 0 {
-                    outlines.get_mut(&p).unwrap().last = l;
-                }
-                if r == 0 {
-                    break;
-                }
-                l = r;
+    // The tree as given: every link names an outline that was sent, and
+    // no outline is reached twice (no cycle, no shared child).
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![settings.first_outline];
+    let mut order = Vec::new();
+    while let Some(first) = pending.pop() {
+        let mut l = first;
+        while l != 0 {
+            let Some(outline) = outlines.get(&l) else {
+                return Err(PdfError::Protocol(format!("outline {l} was not sent")));
+            };
+            if !seen.insert(l) {
+                return Err(PdfError::Protocol(format!("outline {l} is reached twice")));
             }
+            order.push(l);
+            if outline.first != 0 {
+                pending.push(outline.first);
+            }
+            l = outline.next;
         }
+    }
+    let root = pdf.reserve() as i32;
+    // open_subentries, without recursion: children before their parent,
+    // so each child's count is final when its parent adds it.
+    let open = |outlines: &mut HashMap<i32, crate::expand::pdf::Outline>, p: i32, first: i32| -> (i32, i32) {
+        let (mut k, mut l, mut last) = (0, first, 0);
+        while l != 0 {
+            k += 1;
+            let child = outlines.get_mut(&l).unwrap();
+            if child.count > 0 {
+                k += child.count;
+            }
+            child.parent = p;
+            last = l;
+            l = child.next;
+        }
+        (k, last)
+    };
+    for &p in order.iter().rev() {
+        let first = outlines[&p].first;
+        let (k, last) = open(&mut outlines, p, first);
         let outline = outlines.get_mut(&p).unwrap();
+        if first != 0 {
+            outline.last = last;
+        }
         outline.count = if outline.count > 0 { k } else { -k };
-        k
     }
-    let mut k = 0;
-    let mut l = settings.first_outline;
-    let mut last;
-    loop {
-        k += 1;
-        let a = open_subentries(&mut outlines, l);
-        if outlines[&l].count > 0 {
-            k += a;
-        }
-        outlines.get_mut(&l).unwrap().parent = root;
-        last = l;
-        let next = outlines[&l].next;
-        if next == 0 {
-            break;
-        }
-        l = next;
-    }
+    let (k, last) = open(&mut outlines, root, settings.first_outline);
     pdf.object(
         root as usize,
         &format!(

@@ -31,6 +31,8 @@ pub enum VfError {
     UndefinedFont(u32),
     /// Packets that set characters of their own virtual font too deeply.
     Recursion,
+    /// A size TeX never makes: negative, or 2048pt (2^27 sp) or more.
+    BadSize(i32),
 }
 
 impl fmt::Display for VfError {
@@ -40,6 +42,7 @@ impl fmt::Display for VfError {
             Self::BadCommand(command) => write!(f, "invalid DVI command {command} in a VF packet"),
             Self::UndefinedFont(number) => write!(f, "VF packet selects undefined font {number}"),
             Self::Recursion => f.write_str("virtual font packets nest too deeply"),
+            Self::BadSize(size) => write!(f, "font size {size}sp is out of range"),
         }
     }
 }
@@ -184,9 +187,17 @@ pub struct VirtualResource<'a> {
     pub bases: &'a [Option<&'a Font>],
 }
 
+/// 2048pt in sp: TeX refuses a font at this size or above (§1259).
+pub(crate) const MAX_SIZE: i32 = 1 << 27;
+
 /// store_scaled_f: a fix_word times a size, as TeX scales TFM dimensions
 /// (§571–§572).
+/// TeX's sizes are below 2048pt, so z is halved at most three times and
+/// alpha stays a divisor of 256.
 fn store_scaled(fix_word: i32, size: i32) -> Result<i32, VfError> {
+    if !(0..MAX_SIZE).contains(&size) {
+        return Err(VfError::BadSize(size));
+    }
     let [a, b, c, d] = fix_word.to_be_bytes();
     let mut z = size;
     let mut alpha = 16;
@@ -384,5 +395,20 @@ impl<'b> Reader<'b> {
         let bytes = self.take(count)?;
         let first = i32::from(bytes[0] as i8);
         Ok(bytes[1..].iter().fold(first, |value, byte| value << 8 | i32::from(*byte)))
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    /// TeX never makes a font of 2048pt or more; such a size is refused
+    /// instead of dividing by zero.
+    #[test]
+    fn a_size_of_2048pt_is_refused() {
+        assert!(store_scaled(1 << 20, MAX_SIZE - 1).is_ok());
+        for size in [MAX_SIZE, i32::MAX, -1] {
+            assert!(matches!(store_scaled(1 << 20, size), Err(VfError::BadSize(s)) if s == size), "{size}");
+        }
     }
 }

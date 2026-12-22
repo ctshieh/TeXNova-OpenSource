@@ -63,8 +63,12 @@ pub(crate) fn read<'a>(data: &'a [u8], tfm_lookup: &TfmLookup<'_>, file: &FileLo
         match op {
             0..=127 | 128..=131 => {
                 let code = if op < 128 { u32::from(op) } else { c.unsigned(usize::from(op - 127))? };
-                let (_, index) = font?;
-                let face = &xdv.tfm[index];
+                // A character needs a TFM font the file defined.
+                let (native, index) = font?;
+                if native {
+                    return None;
+                }
+                let face = xdv.tfm.get(index)?;
                 ops.push(Op::Char { h, v, font: index, code: code as u8 });
                 h += sqxfw(face.size, face.fix_widths[(code & 0xff) as usize]);
             }
@@ -78,7 +82,10 @@ pub(crate) fn read<'a>(data: &'a [u8], tfm_lookup: &TfmLookup<'_>, file: &FileLo
             }
             133..=136 => {
                 let code = c.unsigned(usize::from(op - 132))?;
-                let (_, index) = font?;
+                let (native, index) = font?;
+                if native {
+                    return None;
+                }
                 ops.push(Op::Char { h, v, font: index, code: code as u8 });
             }
             138 => {}
@@ -181,7 +188,11 @@ pub(crate) fn read<'a>(data: &'a [u8], tfm_lookup: &TfmLookup<'_>, file: &FileLo
                 for &(gx, gy) in &positions {
                     glyphs.push((gx, gy, c.unsigned(2)? as u16));
                 }
-                let (_, index) = font?;
+                // Glyphs need a native font, as characters need a TFM one.
+                let (native, index) = font?;
+                if !native {
+                    return None;
+                }
                 ops.push(Op::Glyphs { h, v, font: index, glyphs });
                 h += width;
             }
@@ -192,4 +203,47 @@ pub(crate) fn read<'a>(data: &'a [u8], tfm_lookup: &TfmLookup<'_>, file: &FileLo
         }
     }
     Some(xdv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// pre, a font definition, fnt_num_0, then `body` and post.
+    fn xdv(definition: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut out = vec![247, 7];
+        out.extend_from_slice(&25_400_000u32.to_be_bytes());
+        out.extend_from_slice(&473_628_672u32.to_be_bytes());
+        out.extend_from_slice(&1000u32.to_be_bytes());
+        out.push(0);
+        out.extend_from_slice(definition);
+        out.push(171);
+        out.extend_from_slice(body);
+        out.push(248);
+        out
+    }
+
+    /// A character set in a native font, or glyphs in a TFM font: the
+    /// font's index belongs to the other table, so the file is refused
+    /// instead of indexing out of bounds.
+    #[test]
+    fn a_font_of_the_other_kind_is_refused() {
+        let tfm = |_: &str, _: i32| Some((Arc::new([0; 256]), None));
+        let file = |_: &str| Some(Arc::from(&b""[..]));
+        let mut native = vec![252, 0, 0, 0, 0];
+        native.extend_from_slice(&655_360i32.to_be_bytes());
+        native.extend_from_slice(&[0, 0, 1, b'x', 0, 0, 0, 0]);
+        let mut tfm_font = vec![243, 0, 0, 0, 0, 0];
+        tfm_font.extend_from_slice(&655_360i32.to_be_bytes());
+        tfm_font.extend_from_slice(&655_360i32.to_be_bytes());
+        tfm_font.extend_from_slice(&[0, 5]);
+        tfm_font.extend_from_slice(b"cmr10");
+        let glyphs = [253, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        for (definition, body) in [(&native, &[65u8][..]), (&native, &[133, 65]), (&tfm_font, &glyphs)] {
+            assert!(read(&xdv(definition, body), &tfm, &file).is_none());
+        }
+        // Each font with its own kind reads.
+        assert!(read(&xdv(&tfm_font, &[65]), &tfm, &file).is_some());
+        assert!(read(&xdv(&native, &glyphs), &tfm, &file).is_some());
+    }
 }

@@ -55,8 +55,13 @@ pub fn read_message(input: &mut impl Read) -> io::Result<Option<(u8, Vec<u8>)>> 
         filled += n;
     }
     let len = u32::from_le_bytes(head[1..5].try_into().unwrap()) as usize;
-    let mut payload = vec![0u8; len];
-    input.read_exact(&mut payload)?;
+    // Grown as the bytes arrive, not reserved from the header: a header
+    // that claims 4 GiB costs only what is really sent.
+    let mut payload = Vec::with_capacity(len.min(1 << 20));
+    input.take(len as u64).read_to_end(&mut payload)?;
+    if payload.len() < len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(Some((head[0], payload)))
 }
 
@@ -194,5 +199,22 @@ impl Writer {
         self.u32(value.len() as u32);
         self.out.extend_from_slice(value);
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A header that claims 4 GiB and then ends: an error at once, with
+    /// no buffer of the claimed size.
+    #[test]
+    fn a_claimed_length_is_not_reserved() {
+        let mut input: &[u8] = &[0x10, 0xff, 0xff, 0xff, 0xff, 1, 2, 3];
+        assert_eq!(read_message(&mut input).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        let mut input: &[u8] = &[0x10, 3, 0, 0, 0, 1, 2, 3, 0x11, 0, 0, 0, 0];
+        assert_eq!(read_message(&mut input).unwrap(), Some((0x10, vec![1, 2, 3])));
+        assert_eq!(read_message(&mut input).unwrap(), Some((0x11, vec![])));
+        assert_eq!(read_message(&mut input).unwrap(), None);
     }
 }

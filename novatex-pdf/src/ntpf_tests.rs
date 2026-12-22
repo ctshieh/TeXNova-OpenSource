@@ -2876,3 +2876,126 @@ fn a_restore_without_a_save() {
     let content_0 = pdf_0.split("stream\n").nth(1).unwrap().split("\nendstream").next().unwrap().to_owned();
     assert_eq!(depths(&content_0), (-1, -1), "{content_0}");
 }
+
+/// The last reply's ERROR code, 0 for a PDF.
+fn last_error(job: &Job) -> u8 {
+    match job.run().pop().unwrap() {
+        Err((code, _)) => code,
+        Ok(_) => 0,
+    }
+}
+
+/// A page, an action to it, a title, and the outlines given as
+/// (number, [count, prev, next, first, last, parent]) under
+/// SETTINGS' first outline `first`.
+fn outline_job(first: i32, outlines: &[(u32, [i32; 6])]) -> Job {
+    let mut job = Job::new(3);
+    job.settings(Settings { outlines: (None, first), ..Settings::default() });
+    direct(&mut job, 1, |w| {
+        w.u8(1).u8(2).u8(0).u32(3).bytes(b"/Fit").u8(0);
+    });
+    direct(&mut job, 2, |w| {
+        w.u8(0).bytes(b"A");
+    });
+    job.page_object(3, 1);
+    for &(number, [count, prev, next, first, last, parent]) in outlines {
+        let mut w = Writer::default();
+        w.u32(number).u8(6).u32(1).u32(2).u32(count as u32).bytes(b"");
+        for field in [prev, next, first, last, parent] {
+            w.u32(field as u32);
+        }
+        job.send(wire::OBJECT, w);
+    }
+    job.page(0, &Marks::default(), None);
+    job.render(0, 0, 1);
+    job
+}
+
+/// Outline links that do not make a tree: a cycle through first or
+/// next, a link to an outline never sent, a first outline that is none.
+/// Each is a protocol error, not a stack overflow, a hang or a panic.
+#[test]
+fn outlines_that_are_not_a_tree_are_refused() {
+    assert_eq!(last_error(&outline_job(4, &[(4, [1, 0, 5, 0, 0, 0]), (5, [0, 4, 0, 0, 0, 0])])), 0);
+    for (first, outlines) in [
+        (4, vec![(4, [1, 0, 0, 4, 4, 0])]),
+        (4, vec![(4, [0, 0, 5, 0, 0, 0]), (5, [0, 4, 4, 0, 0, 0])]),
+        (4, vec![(4, [1, 0, 0, 5, 5, 0]), (5, [1, 0, 0, 4, 4, 4])]),
+        (4, vec![(4, [1, 0, 0, 50, 50, 0])]),
+        (4, vec![(4, [0, 0, 50, 0, 0, 0])]),
+        (99, vec![(4, [0, 0, 0, 0, 0, 0])]),
+        (2, vec![(4, [0, 0, 0, 0, 0, 0])]),
+    ] {
+        assert_eq!(last_error(&outline_job(first, &outlines)), crate::server::code::PROTOCOL, "{first} {outlines:?}");
+    }
+}
+
+/// A chain of 100,000 outlines, each the first child of the one before,
+/// is written without recursion; the counts are those of an open tree.
+#[test]
+fn a_deep_outline_tree_is_walked_without_recursion() {
+    let depth = 100_000;
+    let outlines: Vec<(u32, [i32; 6])> = (0..depth)
+        .map(|i| {
+            let number = 4 + i;
+            let child = if i + 1 < depth { number + 1 } else { 0 };
+            (number as u32, [1, 0, 0, child, child, if i == 0 { 0 } else { number - 1 }])
+        })
+        .collect();
+    let pdf = String::from_utf8_lossy(&outline_job(4, &outlines).pdf()).into_owned();
+    assert!(object_text(&pdf, 4).contains(&format!("/Count {}\n", depth - 1)), "{}", object_text(&pdf, 4));
+    assert!(!object_text(&pdf, (4 + depth - 1) as usize).contains("/Count"));
+}
+
+/// OBJECT numbers above 2^24 and PAGE indexes of 2^24 or more are
+/// refused before the tables grow to them.
+#[test]
+fn wild_object_and_page_numbers_are_refused() {
+    for number in [u32::MAX, (1 << 24) + 1] {
+        let mut job = Job::new(4);
+        let mut w = Writer::default();
+        w.u32(number).u8(2);
+        job.send(wire::OBJECT, w);
+        assert_eq!(last_error(&job), crate::server::code::PROTOCOL, "object {number}");
+    }
+    for index in [u32::MAX, 1 << 24] {
+        let mut job = Job::new(4);
+        let mut w = Writer::default();
+        w.u32(index);
+        job.send(wire::PAGE, w);
+        assert_eq!(last_error(&job), crate::server::code::PROTOCOL, "page {index}");
+    }
+    let mut job = Job::new(4);
+    let mut w = Writer::default();
+    w.u32(1 << 24).u8(2);
+    job.send(wire::OBJECT, w);
+    assert!(job.run().is_empty(), "object 2^24 is still taken");
+}
+
+/// A FONT of 2048pt (2^27 sp) or more is a protocol error: TeX never
+/// makes one, and the virtual-font scaling would divide by zero.
+#[test]
+#[ignore = "needs TeX Live"]
+fn a_font_of_2048pt_is_refused() {
+    let mut job = expand_job(3);
+    job.render(0, 0, 1);
+    assert_eq!(last_error(&job), 0);
+    let at = job.messages.iter().position(|(kind, _)| *kind == wire::FONT).unwrap();
+    job.messages[at].1[12..16].copy_from_slice(&(1u32 << 27).to_le_bytes());
+    assert_eq!(last_error(&job), crate::server::code::PROTOCOL);
+}
+
+/// An expanded font whose base has no resource name (its FONT read under
+/// a 1.2 HELLO that came later) is a protocol error, not a panic.
+#[test]
+#[ignore = "needs TeX Live"]
+fn an_expanded_font_needs_its_base_name() {
+    let mut job = expand_job(3);
+    let at = job.messages.iter().position(|(kind, _)| *kind == wire::RENDER).unwrap_or(job.messages.len());
+    let mut w = Writer::default();
+    w.out.extend_from_slice(wire::MAGIC);
+    w.u16(1).u16(2);
+    job.messages.insert(at, (wire::HELLO, w.out));
+    job.render(0, 0, 1);
+    assert_eq!(last_error(&job), crate::server::code::PROTOCOL);
+}

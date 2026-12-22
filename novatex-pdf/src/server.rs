@@ -91,10 +91,16 @@ impl From<PdfError> for Failure {
             PdfError::VirtualFont(error) => (code::VIRTUAL_FONT, vec![error.to_string()]),
             PdfError::NativeFont => (code::NATIVE_FONT, vec![]),
             PdfError::NativeFontFile { font, reason } => (code::NATIVE_FONT_FILE, vec![font, reason.to_owned()]),
+            PdfError::Protocol(message) => (code::PROTOCOL, vec![message]),
         };
         Self { code, fields }
     }
 }
+
+/// The largest OBJECT number, and the bound on PAGE indexes: the tables
+/// grow to the number given, so a wild one is refused before it does.
+/// pdfTeX's own object table stops below 2^23.
+const MAX_NUMBER: usize = 1 << 24;
 
 /// The job as the engine described it, kept between renders: messages are
 /// decoded when a render needs them.
@@ -249,6 +255,9 @@ impl Server {
                 if number == 0 {
                     return Err(Failure::protocol("object 0"));
                 }
+                if number > MAX_NUMBER {
+                    return Err(Failure::protocol(format!("object {number} is above {MAX_NUMBER}")));
+                }
                 if self.job.objects.len() < number {
                     self.job.objects.resize(number, None);
                 }
@@ -260,6 +269,9 @@ impl Server {
             }
             wire::PAGE => {
                 let index = r.u32()? as usize;
+                if index >= MAX_NUMBER {
+                    return Err(Failure::protocol(format!("page {index} is not below {MAX_NUMBER}")));
+                }
                 if self.job.pages.len() <= index {
                     self.job.pages.resize(index + 1, None);
                 }
@@ -748,7 +760,8 @@ impl Tables {
             let original = fonts.get(&base).ok_or_else(|| Failure::protocol(format!("FONT_EXPAND {id}: unknown base font {base}")))?;
             let expanded = Box::new(original.expanded(amount));
             fonts.insert(id, expanded);
-            names.insert(id, names[&base]);
+            let name = *names.get(&base).ok_or_else(|| Failure::protocol(format!("FONT_EXPAND {id}: base font {base} has no name")))?;
+            names.insert(id, name);
             expands.insert(id, (base, amount));
         }
         let mut natives = HashMap::new();
@@ -930,6 +943,9 @@ fn decode_font(payload: &[u8], minor: u16) -> Result<(Font, Option<u32>, Option<
     let checksum = r.array::<4>()?;
     let design_size = r.i32()?;
     let size = r.i32()?;
+    if !(0..crate::vf::MAX_SIZE).contains(&size) {
+        return Err(Failure::protocol(format!("FONT size {size}sp is out of range")));
+    }
     let mut glyphs = [None; 256];
     for glyph in glyphs.iter_mut() {
         *glyph = r.opt(|r| Ok(Dimensions { width: r.i32()?, height: r.i32()?, depth: r.i32()? }))?;
