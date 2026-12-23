@@ -1272,3 +1272,69 @@ fn page_entries_as_the_xdv_driver_writes_them() {
     let got = pages_of(&attr_job(6, &[Some(attr.as_bytes()), None]).pdf());
     assert_eq!(want.iter().map(|page| &page.0).collect::<Vec<_>>(), got.iter().map(|page| &page.0).collect::<Vec<_>>());
 }
+
+// The fonts of an ERROR FONT_RESOURCE.
+
+/// Fonts 1 to `count`, each with program 9, which no one can read, and the
+/// TFM name `t⟨id⟩` (font 2 none, but a font file).
+fn unreadable_job(minor: u16, xetex: bool, count: u32) -> Job {
+    let mut job = Job::new(minor);
+    job.settings(Settings::default());
+    let at = job.messages.iter().position(|(kind, _)| *kind == wire::SETTINGS).unwrap();
+    job.messages[at].1[0] = u8::from(xetex);
+    job.blob(9, b"%!PS-AdobeFont-1.0: no program");
+    for id in 1..=count {
+        job.font(id, &plain_font(5 * PT), &[0, id]);
+        let mut trailing = Writer::default();
+        trailing.u8(0);
+        match id {
+            2 => trailing.u8(1).bytes(b"two.pfb"),
+            _ => trailing.u8(0),
+        };
+        let name = format!("t{id}");
+        job.type1(id, 9, None, Some(name.as_str()).filter(|_| id != 2), false, &trailing.out);
+    }
+    page(&mut job, 0, &one_glyph(1));
+    job.render(0, 0, 1);
+    job
+}
+
+#[test]
+fn unreadable_fonts_are_named() {
+    for xetex in [false, true] {
+        let fields = |minor: u16, count: u32| match unreadable_job(minor, xetex, count).run().pop().unwrap() {
+            Err((13, fields)) => fields,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(fields(6, 3), ["InvalidPfb", "1", "t1", "InvalidPfb", "2", "two.pfb", "InvalidPfb", "3", "t3", "InvalidPfb"]);
+        assert_eq!(fields(5, 3), ["InvalidPfb"]);
+        assert_eq!(fields(6, 300).len(), 1 + 3 * 256);
+    }
+}
+
+/// A program whose clear text can be read and whose glyphs cannot: XeTeX
+/// mode names it; pdfTeX mode embeds a program it cannot subset whole.
+#[test]
+#[ignore = "needs TeX Live"]
+fn a_program_with_damaged_glyphs_is_named() {
+    let font = Font::from_tfm(&tex_file("cmr10.tfm").unwrap(), Size::Design).unwrap();
+    let mut program = tex_file("cmr10.pfb").unwrap();
+    let start = program.windows(5).position(|part| part == b"eexec").unwrap() + 20;
+    for byte in &mut program[start..start + 20_000] {
+        *byte = 0x55;
+    }
+    for xetex in [false, true] {
+        let mut job = Job::new(6);
+        job.settings(Settings::default());
+        let at = job.messages.iter().position(|(kind, _)| *kind == wire::SETTINGS).unwrap();
+        job.messages[at].1[0] = u8::from(xetex);
+        job.font(7, &font, &[0, 7]).blob(9, &program).type1(7, 9, None, Some("cmr10"), false, TYPE1_12);
+        page(&mut job, 0, &one_glyph(7));
+        job.render(0, 0, 1);
+        let reply = job.run().pop().unwrap();
+        match reply {
+            Err((13, fields)) => assert!(xetex && fields.len() == 4 && fields[1..3] == ["7", "cmr10"], "{fields:?}"),
+            other => assert!(!xetex && other.is_ok(), "{xetex} {:?}", other.err()),
+        }
+    }
+}

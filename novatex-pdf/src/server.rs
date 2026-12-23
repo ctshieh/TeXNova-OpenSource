@@ -468,7 +468,7 @@ impl Server {
             let marks = immediate.iter().map(|&object| Mark::Form { h: 0, v: 0, object, marks: resolved[&object].0.clone() }).collect();
             pages.push(Page { width: 0, height: 0, marks: Arc::new(marks), pdf: None, boxes: Arc::new(Vec::new()) });
         }
-        let type1 = tables.type1(&mut self.programs)?;
+        let type1 = tables.type1(&mut self.programs, self.minor)?;
         let unicode_storage;
         match mode {
             MODE_FIXED_PAPER => {
@@ -539,11 +539,12 @@ impl Server {
                 };
                 let base_lists = tables.base_lists();
                 let vfs = tables.virtual_resources(&base_lists);
-                if range_glyphs {
-                    Ok(pdf::write_preview_pages_with_virtual_fonts(&pages, range, &document, &type1, &vfs)?)
+                let written = if range_glyphs {
+                    pdf::write_preview_pages_with_virtual_fonts(&pages, range, &document, &type1, &vfs)
                 } else {
-                    Ok(pdf::write_document_pages_with_virtual_fonts(&pages, range, &document, &type1, &vfs)?)
-                }
+                    pdf::write_document_pages_with_virtual_fonts(&pages, range, &document, &type1, &vfs)
+                };
+                written.map_err(|error| if self.minor >= 6 { tables.unembeddable(error) } else { error.into() })
             }
             _ => Err(Failure::protocol(format!("unknown render mode {mode}"))),
         }
@@ -824,6 +825,9 @@ struct BitmapRecord {
     bitmap: Arc<pdf::bitmap::BitmapFont>,
 }
 
+/// NTPF 1.6: the most fonts an ERROR FONT_RESOURCE names.
+const MAX_UNREADABLE: usize = 256;
+
 /// NTPF 1.6: the most bytes of bitmaps the names of a job can have.
 const MAX_BITMAPS: usize = 1 << 30;
 
@@ -1024,12 +1028,55 @@ impl Tables {
         self.fonts.get(&id).map(Box::as_ref).ok_or_else(|| Failure::protocol(format!("unknown font {id}")))
     }
 
-    fn type1(&self, programs: &mut Programs) -> Result<Vec<Type1Font<'_>>, Failure> {
+    /// NTPF 1.6: ERROR FONT_RESOURCE names the fonts that failed: after
+    /// the first one's reason, each one's FONT id, name and reason.
+    fn unreadable(&self, failed: &[(u32, String)]) -> Failure {
+        let mut fields = vec![failed[0].1.clone()];
+        for (id, reason) in failed.iter().take(MAX_UNREADABLE) {
+            fields.extend([id.to_string(), self.resource_name(*id), reason.clone()]);
+        }
+        Failure { code: code::FONT_RESOURCE, fields }
+    }
+
+    /// What the TYPE1 or TYPE1_NAMED of FONT `id` calls it: its TFM, else
+    /// its font file, else nothing.
+    fn resource_name(&self, id: u32) -> String {
+        let named = self.named.iter().find(|record| record.font == id).map(|record| (record.tfm_name.clone(), Some(record.ps_name.clone())));
+        let sent = self.type1.iter().find(|record| record.font == id).map(|record| {
+            (record.tfm_name.clone(), record.file.as_ref().map(|file| String::from_utf8_lossy(file).into_owned()))
+        });
+        sent.or(named).and_then(|(tfm, file)| tfm.or(file)).unwrap_or_default()
+    }
+
+    /// NTPF 1.6: a Type 1 program XeTeX mode's writer could not embed is
+    /// an ERROR FONT_RESOURCE as well, for every FONT of its name.
+    fn unembeddable(&self, error: PdfError) -> Failure {
+        if let PdfError::NativeFontFile { font, reason } = &error {
+            let failed: Vec<(u32, String)> = self
+                .type1
+                .iter()
+                .filter(|record| record.tfm_name.as_ref() == Some(font))
+                .map(|record| (record.font, (*reason).to_owned()))
+                .collect();
+            if !failed.is_empty() {
+                return self.unreadable(&failed);
+            }
+        }
+        error.into()
+    }
+
+    fn type1(&self, programs: &mut Programs, minor: u16) -> Result<Vec<Type1Font<'_>>, Failure> {
+        let mut failed: Vec<(u32, String)> = Vec::new();
         let resource_error = |error: pdf::FontResourceError| Failure { code: code::FONT_RESOURCE, fields: vec![format!("{error:?}")] };
         fn utf8(text: &Option<Arc<[u8]>>) -> Result<Option<&str>, Failure> {
             text.as_deref().map(|text| std::str::from_utf8(text).map_err(|_| Failure::protocol("a font text is not UTF-8"))).transpose()
         }
-        self.type1
+        let ids: Vec<u32> = (self.type1.iter().map(|record| record.font))
+            .chain(self.named.iter().map(|record| record.font))
+            .chain(self.bitmaps.iter().map(|record| record.font))
+            .collect();
+        let mut list = self
+            .type1
             .iter()
             .map(|record| {
                 let font = self.font(record.font)?;
@@ -1047,7 +1094,7 @@ impl Tables {
                     Some(name) => parsed.with_tfm_name(name),
                     None => parsed,
                 };
-                Ok(if record.whole { parsed.embed_whole() } else { parsed })
+                Ok::<_, Failure>(if record.whole { parsed.embed_whole() } else { parsed })
             })
             .chain(self.named.iter().map(|record| {
                 let font = self.font(record.font)?;
@@ -1059,29 +1106,36 @@ impl Tables {
                 })
             }))
             .chain(self.bitmaps.iter().map(|record| Ok(Type1Font::from_bitmaps(self.font(record.font)?, &record.name, record.bitmap.clone()))))
-            .collect::<Result<Vec<_>, Failure>>()
-            .map(|mut list| {
-                // An expanded font shows its base's program.
-                let mut owners = HashMap::new();
-                let named = self.named.iter().map(|record| record.font);
-                let bitmaps = self.bitmaps.iter().map(|record| record.font);
-                for (index, owner) in self.type1.iter().map(|record| record.font).chain(named).chain(bitmaps).enumerate() {
-                    owners.entry(owner).or_insert(index);
+            .zip(&ids)
+            .filter_map(|(font, id)| match font {
+                Err(error) if minor >= 6 && error.code == code::FONT_RESOURCE => {
+                    failed.push((*id, error.fields.concat()));
+                    None
                 }
-                for (&id, &(base, _)) in &self.expands {
-                    if let Some(&index) = owners.get(&base) {
-                        let derived = list[index].derived(self.fonts[&id].as_ref());
-                        list.push(derived);
-                    }
-                }
-                for local in &self.expanded_vfs.locals {
-                    if let Some(&index) = owners.get(&self.dictionary_font(local.of)) {
-                        let derived = list[index].derived(&local.font);
-                        list.push(derived);
-                    }
-                }
-                list
+                font => Some(font),
             })
+            .collect::<Result<Vec<_>, Failure>>()?;
+        if !failed.is_empty() {
+            return Err(self.unreadable(&failed));
+        }
+        // An expanded font shows its base's program.
+        let mut owners = HashMap::new();
+        for (index, owner) in ids.iter().enumerate() {
+            owners.entry(*owner).or_insert(index);
+        }
+        for (&id, &(base, _)) in &self.expands {
+            if let Some(&index) = owners.get(&base) {
+                let derived = list[index].derived(self.fonts[&id].as_ref());
+                list.push(derived);
+            }
+        }
+        for local in &self.expanded_vfs.locals {
+            if let Some(&index) = owners.get(&self.dictionary_font(local.of)) {
+                let derived = list[index].derived(&local.font);
+                list.push(derived);
+            }
+        }
+        Ok(list)
     }
 
     /// The FONT whose dictionary shows font `id`: an expanded font's base.

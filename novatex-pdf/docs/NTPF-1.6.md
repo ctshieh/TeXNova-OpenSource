@@ -99,6 +99,32 @@ Errors: a text that is not such pairs, is longer than 2^20 bytes or nests
 arrays and dictionaries more than 64 deep: ERROR 14. Only the pages a
 RENDER writes are read.
 
+## 4. ERROR FONT_RESOURCE (code 13)
+
+In a job of minor version 6 or later, the ERROR for Type 1 resources (TYPE1,
+TYPE1_NAMED) the backend cannot read names all of them:
+
+    field 0            the first one's reason, as in 1.5
+    fields 1, 2, 3     the first font: FONT id (decimal), name, reason
+    fields 4, 5, 6     the next font, and so on
+
+- The name is the message's TFM name; else its font file (TYPE1) or
+  PostScript name (TYPE1_NAMED); else empty. The id is what counts.
+- Order: TYPE1s, then TYPE1_NAMEDs, each as sent. At most 256 fonts.
+- A reason is a word such as `InvalidPfb`, or a text; more can come.
+- Every resource sent is read, shown or not.
+- The fields may be field 0 alone (a \pdfglyphtounicode text in mode 1).
+- An expanded font or a virtual font is not named: its base or local FONT
+  is. A bitmap font is not in the list: its errors are ERROR 14.
+- XeTeX mode reads a program's glyphs only when it writes the font: a
+  damaged one is then the same ERROR 13 (up to 1.5 ERROR NATIVE_FONT_FILE),
+  with every FONT of that TFM name, one such TFM for each RENDER.
+- pdfTeX mode embeds a program whose glyphs it cannot read whole, as in 1.5.
+
+To go on, the producer sends the job again without these fonts' TYPE1 and
+draws something else for them: a glyph of a FONT without a resource is
+ERROR 2.
+
 ## Every minor version
 
 - A virtual font's character in a form is drawn as on a page (it was
