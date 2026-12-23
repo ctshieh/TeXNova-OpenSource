@@ -393,15 +393,16 @@ fn write_range<'a>(
         };
         return xdv::gen2::write(pages, range, fonts, document);
     }
-    fn has_native(marks: &[Mark<'_>]) -> bool {
+    fn has_native<'a>(marks: &[Mark<'a>], seen_forms: &mut std::collections::HashSet<*const Vec<Mark<'a>>>) -> bool {
         marks.iter().any(|mark| match mark {
             Mark::NativeGlyphs { .. } => true,
-            Mark::Form { marks, .. } => has_native(marks),
+            Mark::Form { marks, .. } => seen_forms.insert(Arc::as_ptr(marks)) && has_native(marks, seen_forms),
             _ => false,
         })
     }
     // TODO: CIDFontType2/0 subsets with Identity-H and ToUnicode, as xdvipdfmx.
-    if !document.no_natives && pages.iter().any(|page| has_native(&page.marks)) {
+    let mut seen_forms = std::collections::HashSet::new();
+    if !document.no_natives && pages.iter().any(|page| has_native(&page.marks, &mut seen_forms)) {
         return Err(PdfError::NativeFont);
     }
     let expanded;
@@ -451,7 +452,7 @@ fn write_pages(
         .iter()
         .map(|resource| {
             let base = names?.fonts.get(&font_address(resource.font))?.base?;
-            fonts.iter().position(|other| font_address(other.font) == base)
+            indices.get(&(base as *const Font)).copied()
         })
         .collect();
     let mut seen_forms = std::collections::HashSet::new();

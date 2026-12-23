@@ -38,6 +38,14 @@ pub(crate) struct Marks {
 }
 
 impl Marks {
+    pub(crate) fn count(&self) -> u32 {
+        self.count
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.out.out
+    }
+
     pub(crate) fn glyph(&mut self, h: i32, v: i32, font: u32, code: u8) -> &mut Self {
         self.count += 1;
         self.out.u8(1).u32(h as u32).u32(v as u32).u32(font).u8(code);

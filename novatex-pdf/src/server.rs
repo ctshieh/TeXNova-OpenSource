@@ -439,17 +439,19 @@ impl Server {
         }
         // NTPF 1.3: forms carry their own marks; a form an earlier form
         // or a page refers to takes them from its OBJECT 4.
-        let mut resolved: BTreeMap<i32, Arc<Vec<Mark<'_>>>> = BTreeMap::new();
+        let mut resolved = OwnMarks::new();
         let mut immediate = Vec::new();
         for (number, now, payload) in form_marks {
             let marks = decode_marks(&mut Reader::new(payload), &tables)?;
-            resolved.insert(number, Arc::new(with_form_marks(&marks, &resolved)));
+            let depth = form_depth(&marks, &resolved)?;
+            resolved.insert(number, (Arc::new(with_form_marks(&marks, &resolved)), depth));
             if now {
                 immediate.push(number);
             }
         }
         if !resolved.is_empty() {
             for page in &mut pages {
+                form_depth(&page.marks, &resolved)?;
                 page.marks = Arc::new(with_form_marks(&page.marks, &resolved));
             }
         }
@@ -457,7 +459,7 @@ impl Server {
         // a page that is not written.
         let form_page = mode == MODE_DOCUMENT && !settings.xetex && !immediate.is_empty();
         if form_page {
-            let marks = immediate.iter().map(|&object| Mark::Form { h: 0, v: 0, object, marks: resolved[&object].clone() }).collect();
+            let marks = immediate.iter().map(|&object| Mark::Form { h: 0, v: 0, object, marks: resolved[&object].0.clone() }).collect();
             pages.push(Page { width: 0, height: 0, marks: Arc::new(marks), pdf: None, boxes: Arc::new(Vec::new()) });
         }
         let type1 = tables.type1(&mut self.programs)?;
@@ -473,6 +475,10 @@ impl Server {
                     }
                     UnicodeTable::Pairs(pairs) => GlyphUnicode::from_pairs(pairs.iter().map(|(a, b)| (a.as_str(), b.as_str()))),
                 };
+                let base_lists = tables.base_lists();
+                // Before NTPF 1.6 this mode knew no virtual fonts.
+                let vfs = if self.minor >= 6 { tables.virtual_resources(&base_lists) } else { Vec::new() };
+                let pages = crate::vf::expand_pages(&pages, &vfs).map_err(PdfError::VirtualFont)?;
                 Ok(pdf::write_named(&pages, &type1, &unicode, settings.paper, tables.font_names())?)
             }
             MODE_DOCUMENT => {
@@ -713,6 +719,94 @@ struct Tables {
     type1: Vec<Type1Record>,
     named: Vec<NamedRecord>,
     vfs: Vec<(u32, crate::vf::VirtualFont, Vec<Option<u32>>)>,
+    /// NTPF 1.6: what the expanded virtual fonts draw with.
+    expanded_vfs: ExpandedVfs,
+}
+
+/// NTPF 1.6: the most local fonts a job's expanded virtual fonts get (the
+/// entries of their VF messages count). A virtual font whose local fonts no
+/// longer fit draws with them unexpanded.
+const MAX_LOCAL_FONTS: usize = 1 << 14;
+
+/// NTPF 1.6. pdfTeX sets an expanded virtual font's packets with its local
+/// fonts expanded by the same amount, nested virtual fonts included. Each
+/// (virtual font, amount) has local fonts of its own.
+#[derive(Default)]
+struct ExpandedVfs {
+    locals: Vec<LocalFont>,
+    /// The index in Tables::vfs and the local fonts, as indices of `locals`;
+    /// None is the VF message's own fonts, unexpanded.
+    fonts: Vec<(usize, Option<Vec<Option<usize>>>)>,
+    /// The expanded fonts drawn with entry n of `fonts`.
+    sent: Vec<(u32, usize)>,
+}
+
+/// A local font: FONT `of`, expanded by `amount`, itself drawn with entry
+/// `packets` of ExpandedVfs::fonts when it is a virtual font.
+struct LocalFont {
+    font: Box<Font>,
+    of: u32,
+    amount: i32,
+    packets: Option<usize>,
+}
+
+impl ExpandedVfs {
+    /// `limit` is MAX_LOCAL_FONTS. The result depends on the job's records
+    /// alone: FONT_EXPANDs are served in the order of their ids.
+    fn new(
+        fonts: &BTreeMap<u32, Box<Font>>,
+        expands: &BTreeMap<u32, (u32, i32)>,
+        vfs: &[(u32, crate::vf::VirtualFont, Vec<Option<u32>>)],
+        limit: usize,
+    ) -> Self {
+        let mut virtuals = HashMap::new();
+        for (index, (font, _, _)) in vfs.iter().enumerate() {
+            virtuals.entry(*font).or_insert(index);
+        }
+        let mut this = Self::default();
+        let mut entries: HashMap<(usize, i32), usize> = HashMap::new();
+        let mut dropped = 0;
+        let mut entries_used = 0;
+        // The entry of a virtual font at an amount; its local fonts are
+        // made when its turn comes, so fonts that name each other end.
+        let mut entry = |fonts: &mut Vec<(usize, Option<Vec<Option<usize>>>)>, vf: usize, amount: i32| {
+            *entries.entry((vf, amount)).or_insert_with(|| {
+                fonts.push((vf, None));
+                fonts.len() - 1
+            })
+        };
+        let mut next = 0;
+        for (&id, &(base, amount)) in expands {
+            let Some(&vf) = virtuals.get(&base) else { continue };
+            let number = entry(&mut this.fonts, vf, amount);
+            this.sent.push((id, number));
+            while next < this.fonts.len() {
+                let vf = this.fonts[next].0;
+                let bases = &vfs[vf].2;
+                // Entries not made yet are all of this FONT_EXPAND's amount.
+                entries_used += bases.len();
+                if entries_used > limit {
+                    entries_used -= bases.len();
+                    dropped += 1;
+                } else {
+                    let mut own = Vec::with_capacity(bases.len());
+                    for local in bases {
+                        own.push(local.map(|of| {
+                            let packets = virtuals.get(&of).map(|&vf| entry(&mut this.fonts, vf, amount));
+                            this.locals.push(LocalFont { font: Box::new(fonts[&of].expanded(amount)), of, amount, packets });
+                            this.locals.len() - 1
+                        }));
+                    }
+                    this.fonts[next].1 = Some(own);
+                }
+                next += 1;
+            }
+        }
+        if dropped > 0 {
+            eprintln!("novatex-pdf: {dropped} expanded virtual fonts are drawn with unexpanded glyphs: the job's expanded local fonts are more than {limit}");
+        }
+        this
+    }
 }
 
 /// NTPF 1.3 TYPE1_NAMED.
@@ -842,7 +936,7 @@ impl Tables {
                     return Err(Failure::protocol(format!("VF resource names unknown font {id}")));
                 }
             }
-            if let Some((&id, _)) = expands.iter().find(|(_, (base, _))| *base == font) {
+            if let Some((&id, _)) = expands.iter().find(|(_, (base, _))| *base == font && server.minor < 6) {
                 return Err(Failure {
                     code: code::VIRTUAL_FONT,
                     fields: vec![format!("FONT_EXPAND {id}: an expanded virtual font (send its glyphs with the base FONT)")],
@@ -850,7 +944,8 @@ impl Tables {
             }
             vfs.push((font, vf, bases));
         }
-        Ok(Self { fonts, font_dicts, names, expands, natives, type1, named, vfs })
+        let expanded_vfs = if server.minor >= 6 { ExpandedVfs::new(&fonts, &expands, &vfs, MAX_LOCAL_FONTS) } else { ExpandedVfs::default() };
+        Ok(Self { fonts, font_dicts, names, expands, natives, type1, named, vfs, expanded_vfs })
     }
 
     fn font(&self, id: u32) -> Result<&Font, Failure> {
@@ -894,15 +989,34 @@ impl Tables {
             .collect::<Result<Vec<_>, Failure>>()
             .map(|mut list| {
                 // An expanded font shows its base's program.
-                let owners: Vec<u32> = self.type1.iter().map(|record| record.font).chain(self.named.iter().map(|record| record.font)).collect();
+                let mut owners = HashMap::new();
+                for (index, owner) in self.type1.iter().map(|record| record.font).chain(self.named.iter().map(|record| record.font)).enumerate() {
+                    owners.entry(owner).or_insert(index);
+                }
                 for (&id, &(base, _)) in &self.expands {
-                    if let Some(index) = owners.iter().position(|owner| *owner == base) {
+                    if let Some(&index) = owners.get(&base) {
                         let derived = list[index].derived(self.fonts[&id].as_ref());
+                        list.push(derived);
+                    }
+                }
+                for local in &self.expanded_vfs.locals {
+                    if let Some(&index) = owners.get(&self.dictionary_font(local.of)) {
+                        let derived = list[index].derived(&local.font);
                         list.push(derived);
                     }
                 }
                 list
             })
+    }
+
+    /// The FONT whose dictionary shows font `id`: an expanded font's base.
+    fn dictionary_font(&self, mut id: u32) -> u32 {
+        // A FONT_EXPAND's base has a smaller id or is no FONT_EXPAND, or
+        // decode refused it.
+        while let Some(&(base, _)) = self.expands.get(&id) {
+            id = base;
+        }
+        id
     }
 
     /// NTPF 1.3: the resource names and expansions, None for a 1.1 job.
@@ -919,18 +1033,35 @@ impl Tables {
             };
             names.fonts.insert(pdf::font_address(font), pdf::FontName { name, expand, base });
         }
+        for local in &self.expanded_vfs.locals {
+            let Some(&name) = self.names.get(&local.of) else { continue };
+            let base = Some(pdf::font_address(&self.fonts[&self.dictionary_font(local.of)]));
+            names.fonts.insert(pdf::font_address(&local.font), pdf::FontName { name, expand: local.amount, base });
+        }
         Some(names)
     }
 
     fn base_lists(&self) -> Vec<Vec<Option<&Font>>> {
-        self.vfs.iter().map(|(_, _, bases)| bases.iter().map(|base| base.map(|id| self.fonts[&id].as_ref())).collect()).collect()
+        let sent = self.vfs.iter().map(|(_, _, bases)| bases.iter().map(|base| base.map(|id| self.fonts[&id].as_ref())).collect());
+        let expanded = self.expanded_vfs.fonts.iter().map(|(_, fonts)| {
+            fonts.iter().flatten().map(|local| local.map(|local| self.expanded_vfs.locals[local].font.as_ref())).collect()
+        });
+        sent.chain(expanded).collect()
     }
 
     fn virtual_resources<'s>(&'s self, base_lists: &'s [Vec<Option<&'s Font>>]) -> Vec<crate::vf::VirtualResource<'s>> {
+        let expanded = &self.expanded_vfs;
+        let sent = expanded.sent.iter().map(|(id, entry)| (self.fonts[id].as_ref(), *entry));
+        let locals = expanded.locals.iter().filter_map(|local| Some((local.font.as_ref(), local.packets?)));
         self.vfs
             .iter()
             .zip(base_lists)
             .map(|((font, vf, _), bases)| crate::vf::VirtualResource { font: self.fonts[font].as_ref(), vf, bases })
+            .chain(sent.chain(locals).map(|(font, entry)| {
+                let (vf, own) = &expanded.fonts[entry];
+                let bases = if own.is_some() { self.vfs.len() + entry } else { *vf };
+                crate::vf::VirtualResource { font, vf: &self.vfs[*vf].1, bases: &base_lists[bases] }
+            }))
             .collect()
     }
 }
@@ -1018,11 +1149,33 @@ fn decode_rect(r: &mut Reader<'_>) -> Result<[i32; 4], Failure> {
     Ok([r.i32()?, r.i32()?, r.i32()?, r.i32()?])
 }
 
-/// An OBJECT and the numbers NTPF 1.1 adds: an image's own objects, a
-/// form's resources dictionary.
+/// Forms inside forms: the writer walks them recursively.
+const MAX_FORM_DEPTH: usize = 128;
+
+/// Each OBJECT 4's own marks (1.3), and how deep forms nest in them.
+type OwnMarks<'t> = BTreeMap<i32, (Arc<Vec<Mark<'t>>>, usize)>;
+
+/// How deep the forms of `marks` nest, their own marks taken from `forms`.
+fn form_depth(marks: &[Mark<'_>], forms: &OwnMarks<'_>) -> Result<usize, Failure> {
+    let mut deepest = 0;
+    for mark in marks {
+        if let Mark::Form { object, marks, .. } = mark {
+            let depth = 1 + match forms.get(object) {
+                Some((_, depth)) => *depth,
+                None => form_depth(marks, forms)?,
+            };
+            if depth > MAX_FORM_DEPTH {
+                return Err(Failure::protocol(format!("form {object}: forms nest more than {MAX_FORM_DEPTH} deep")));
+            }
+            deepest = deepest.max(depth);
+        }
+    }
+    Ok(deepest)
+}
+
 /// NTPF 1.3: marks with each form's own marks in place of the ones a
 /// reference carries.
-fn with_form_marks<'t>(marks: &[Mark<'t>], forms: &BTreeMap<i32, Arc<Vec<Mark<'t>>>>) -> Vec<Mark<'t>> {
+fn with_form_marks<'t>(marks: &[Mark<'t>], forms: &OwnMarks<'t>) -> Vec<Mark<'t>> {
     marks
         .iter()
         .map(|mark| match mark {
@@ -1030,7 +1183,7 @@ fn with_form_marks<'t>(marks: &[Mark<'t>], forms: &BTreeMap<i32, Arc<Vec<Mark<'t
                 h: *h,
                 v: *v,
                 object: *object,
-                marks: forms.get(object).cloned().unwrap_or_else(|| Arc::new(with_form_marks(marks, forms))),
+                marks: forms.get(object).map_or_else(|| Arc::new(with_form_marks(marks, forms)), |(own, _)| own.clone()),
             },
             other => other.clone(),
         })
@@ -1241,6 +1394,10 @@ fn decode_page<'t>(payload: &[u8], tables: &'t Tables, minor: u16) -> Result<(Pa
 }
 
 fn decode_marks<'t>(r: &mut Reader<'_>, tables: &'t Tables) -> Result<Vec<Mark<'t>>, Failure> {
+    decode_marks_at(r, tables, 0)
+}
+
+fn decode_marks_at<'t>(r: &mut Reader<'_>, tables: &'t Tables, depth: usize) -> Result<Vec<Mark<'t>>, Failure> {
     let count = r.count()?;
     let mut marks = Vec::with_capacity(count);
     // Runs of glyphs of one font look it up once.
@@ -1286,7 +1443,10 @@ fn decode_marks<'t>(r: &mut Reader<'_>, tables: &'t Tables) -> Result<Vec<Mark<'
                 let h = r.i32()?;
                 let v = r.i32()?;
                 let object = r.i32()?;
-                Mark::Form { h, v, object, marks: Arc::new(decode_marks(r, tables)?) }
+                if depth == MAX_FORM_DEPTH {
+                    return Err(Failure::protocol(format!("form {object}: forms nest more than {MAX_FORM_DEPTH} deep")));
+                }
+                Mark::Form { h, v, object, marks: Arc::new(decode_marks_at(r, tables, depth + 1)?) }
             }
             7 => {
                 let object = r.opt(Reader::i32)?;
@@ -1470,5 +1630,28 @@ mod tests {
         assert!(root.contains("/Count 2") && !root.contains("/Parent"), "{root}");
         assert!(pdf.contains("/Pages 27 0 R"));
         assert!(!pdf.contains("\n7 0 obj\n"));
+    }
+}
+
+#[cfg(test)]
+mod expanded_vf_tests {
+    use super::*;
+
+    /// Two virtual fonts of three local fonts each, and room for four: the
+    /// second FONT_EXPAND draws with the local fonts as they are.
+    #[test]
+    fn local_fonts_beyond_the_limit_stay_unexpanded() {
+        let font = || Box::new(Font::from_parts([0; 4], 65536, 655_360, [None; 256], Vec::new(), [0; 256], [(0, 0); 256], Vec::new(), [0; 256]));
+        let fonts: BTreeMap<u32, Box<Font>> = (1..=9).map(|id| (id, font())).collect();
+        let vf = crate::vf::VirtualFont::from_vf(&[247, 202, 0, 0, 0, 0, 0, 0, 160, 0, 0, 248]).unwrap();
+        let bases = vec![Some(1), None, Some(2)];
+        let vfs = [(3, vf.clone(), bases.clone()), (4, vf, bases)];
+        let expands = BTreeMap::from([(10, (3, 20)), (11, (3, 20)), (12, (4, 20)), (13, (1, 20))]);
+        let all = ExpandedVfs::new(&fonts, &expands, &vfs, MAX_LOCAL_FONTS);
+        assert_eq!((all.locals.len(), all.sent.as_slice()), (4, &[(10, 0), (11, 0), (12, 1)][..]));
+        assert_eq!(all.fonts[1], (1, Some(vec![Some(2), None, Some(3)])));
+        let few = ExpandedVfs::new(&fonts, &expands, &vfs, 4);
+        assert_eq!((few.locals.len(), few.sent.as_slice()), (2, &[(10, 0), (11, 0), (12, 1)][..]));
+        assert_eq!(few.fonts[1], (1, None));
     }
 }
