@@ -2513,7 +2513,7 @@ fn engine_1_link_with_an_empty_user_action() {
 
 /// PAGE tag 4's whatsits (kinds 1..=5: literal, color stack, set matrix,
 /// save, restore).
-fn whatsit(marks: &mut Marks, h: i32, v: i32, body: impl FnOnce(&mut Writer)) {
+pub(crate) fn whatsit(marks: &mut Marks, h: i32, v: i32, body: impl FnOnce(&mut Writer)) {
     marks.count += 1;
     marks.out.u8(4).u32(h as u32).u32(v as u32);
     body(&mut marks.out);

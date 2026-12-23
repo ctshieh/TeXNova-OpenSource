@@ -113,6 +113,8 @@ struct Job {
     type1: Vec<Vec<u8>>,
     /// NTPF 1.3: fonts named without a program.
     named: Vec<Vec<u8>>,
+    /// NTPF 1.6: fonts drawn from bitmaps.
+    bitmaps: Vec<Vec<u8>>,
     /// NTPF 1.3: each font file's descriptor and name object numbers.
     font_files: HashMap<Vec<u8>, (usize, usize)>,
     vfs: Vec<Vec<u8>>,
@@ -239,6 +241,10 @@ impl Server {
             wire::TYPE1_NAMED => {
                 self.since(3, "TYPE1_NAMED")?;
                 self.job.named.push(payload);
+            }
+            wire::BITMAP_FONT => {
+                self.since(6, "BITMAP_FONT")?;
+                self.job.bitmaps.push(payload);
             }
             wire::VF => self.job.vfs.push(payload),
             wire::NATIVE => {
@@ -637,7 +643,7 @@ fn decode_settings(payload: &[u8], server: &Server) -> Result<Settings, Failure>
     let first_outline = r.i32()?;
     let mut color_stacks = Vec::new();
     for _ in 0..r.count()? {
-        color_stacks.push(ColorStackInit { init: r.bytes()?.to_vec(), literal_mode: r.u8()?, page_start: r.bool()? });
+        color_stacks.push(ColorStackInit { init: r.bytes()?.to_vec(), literal_mode: literal_mode(&mut r)?, page_start: r.bool()? });
     }
     let mut glyph_unicode = BTreeMap::new();
     for _ in 0..r.count()? {
@@ -718,6 +724,7 @@ struct Tables {
     natives: HashMap<u64, Arc<NativeFont>>,
     type1: Vec<Type1Record>,
     named: Vec<NamedRecord>,
+    bitmaps: Vec<BitmapRecord>,
     vfs: Vec<(u32, crate::vf::VirtualFont, Vec<Option<u32>>)>,
     /// NTPF 1.6: what the expanded virtual fonts draw with.
     expanded_vfs: ExpandedVfs,
@@ -807,6 +814,68 @@ impl ExpandedVfs {
         }
         this
     }
+}
+
+/// NTPF 1.6 BITMAP_FONT, its bitmaps shared by the fonts of one name.
+struct BitmapRecord {
+    font: u32,
+    name: String,
+    bitmap: Arc<pdf::bitmap::BitmapFont>,
+}
+
+/// NTPF 1.6: the most bytes of bitmaps the names of a job can have.
+const MAX_BITMAPS: usize = 1 << 30;
+
+fn decode_bitmaps(
+    server: &Server,
+    fonts: &BTreeMap<u32, Box<Font>>,
+    names: &BTreeMap<u32, u32>,
+    dicts: &BTreeMap<u32, usize>,
+    outlines: &std::collections::HashSet<u32>,
+) -> Result<Vec<BitmapRecord>, Failure> {
+    let outline_names: std::collections::HashSet<u32> = outlines.iter().filter_map(|font| names.get(font).copied()).collect();
+    let mut records: Vec<BitmapRecord> = Vec::new();
+    // Each name's first record; the fonts seen.
+    let mut first: HashMap<u32, usize> = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0usize;
+    for payload in &server.job.bitmaps {
+        let mut r = Reader::new(payload);
+        let font = r.u32()?;
+        let dpi = r.u32()?;
+        let blob = server.blob(r.u32()?)?;
+        let wrong = |what: String| Failure::protocol(format!("BITMAP_FONT {font}: {what}"));
+        if !server.job.fonts.contains_key(&font) {
+            return Err(wrong("unknown font".to_owned()));
+        }
+        if outlines.contains(&font) || !seen.insert(font) {
+            return Err(PdfError::DuplicateFont.into());
+        }
+        let name = *names.get(&font).ok_or_else(|| wrong("the font has no name".to_owned()))?;
+        if outline_names.contains(&name) {
+            return Err(wrong(format!("an outline font has its name F{name}")));
+        }
+        let bitmap = pdf::bitmap::BitmapFont::parse(blob, dpi).map_err(wrong)?;
+        let bitmap = match first.get(&name) {
+            Some(&index) => {
+                let other = &records[index];
+                if fonts[&other.font].size != fonts[&font].size || !other.bitmap.same(&bitmap) || dicts.get(&other.font) != dicts.get(&font) {
+                    return Err(wrong(format!("another font of its name F{name} differs")));
+                }
+                other.bitmap.clone()
+            }
+            None => {
+                total = total.saturating_add(bitmap.len());
+                if total > MAX_BITMAPS {
+                    return Err(PdfError::SizeLimit.into());
+                }
+                first.insert(name, records.len());
+                Arc::new(bitmap)
+            }
+        };
+        records.push(BitmapRecord { font, name: format!("bitmap font F{name}"), bitmap });
+    }
+    Ok(records)
 }
 
 /// NTPF 1.3 TYPE1_NAMED.
@@ -921,6 +990,8 @@ impl Tables {
             }
             named.push(NamedRecord { font, ps_name, flags, encoding, tfm_name, no_tounicode });
         }
+        let outlines = type1.iter().map(|record| record.font).chain(named.iter().map(|record| record.font)).collect();
+        let bitmaps = decode_bitmaps(server, &fonts, &names, &font_dicts, &outlines)?;
         let mut vfs = Vec::new();
         for payload in &server.job.vfs {
             let mut r = Reader::new(payload);
@@ -945,7 +1016,7 @@ impl Tables {
             vfs.push((font, vf, bases));
         }
         let expanded_vfs = if server.minor >= 6 { ExpandedVfs::new(&fonts, &expands, &vfs, MAX_LOCAL_FONTS) } else { ExpandedVfs::default() };
-        Ok(Self { fonts, font_dicts, names, expands, natives, type1, named, vfs, expanded_vfs })
+        Ok(Self { fonts, font_dicts, names, expands, natives, type1, named, bitmaps, vfs, expanded_vfs })
     }
 
     fn font(&self, id: u32) -> Result<&Font, Failure> {
@@ -986,11 +1057,14 @@ impl Tables {
                     None => parsed,
                 })
             }))
+            .chain(self.bitmaps.iter().map(|record| Ok(Type1Font::from_bitmaps(self.font(record.font)?, &record.name, record.bitmap.clone()))))
             .collect::<Result<Vec<_>, Failure>>()
             .map(|mut list| {
                 // An expanded font shows its base's program.
                 let mut owners = HashMap::new();
-                for (index, owner) in self.type1.iter().map(|record| record.font).chain(self.named.iter().map(|record| record.font)).enumerate() {
+                let named = self.named.iter().map(|record| record.font);
+                let bitmaps = self.bitmaps.iter().map(|record| record.font);
+                for (index, owner) in self.type1.iter().map(|record| record.font).chain(named).chain(bitmaps).enumerate() {
                     owners.entry(owner).or_insert(index);
                 }
                 for (&id, &(base, _)) in &self.expands {
@@ -1143,6 +1217,14 @@ fn decode_action(r: &mut Reader<'_>) -> Result<PdfAction, Failure> {
         }
         _ => return Err(Failure::protocol("unknown action")),
     })
+}
+
+/// A literal's mode: set origin, direct page or direct always.
+fn literal_mode(r: &mut Reader<'_>) -> Result<u8, Failure> {
+    match r.u8()? {
+        mode @ 0..=crate::layout::DIRECT_ALWAYS => Ok(mode),
+        mode => Err(Failure::protocol(format!("literal mode {mode}"))),
+    }
 }
 
 fn decode_rect(r: &mut Reader<'_>) -> Result<[i32; 4], Failure> {
@@ -1425,10 +1507,13 @@ fn decode_marks_at<'t>(r: &mut Reader<'_>, tables: &'t Tables, depth: usize) -> 
                 let v = r.i32()?;
                 let whatsit = match r.u8()? {
                     0 => PdfWhatsit::Other,
-                    1 => PdfWhatsit::Literal { mode: r.u8()?, text: Arc::from(r.bytes()?) },
+                    1 => PdfWhatsit::Literal { mode: literal_mode(r)?, text: Arc::from(r.bytes()?) },
                     2 => {
                         let stack = r.i32()?;
                         let command = r.u8()?;
+                        if command > crate::layout::COLORSTACK_CURRENT {
+                            return Err(Failure::protocol(format!("color stack command {command}")));
+                        }
                         PdfWhatsit::ColorStack { stack, command, text: Arc::from(r.bytes()?) }
                     }
                     3 => PdfWhatsit::SetMatrix(Arc::from(r.bytes()?)),

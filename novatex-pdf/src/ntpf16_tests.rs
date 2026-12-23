@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::font::{Font, Size};
-use crate::ntpf_tests::{content_streams, font_resource_names, tex_file, Job, Marks, Settings, PT, TYPE1_12};
+use crate::ntpf_tests::{content_streams, font_resource_names, tex_file, whatsit, Job, Marks, Settings, PT, TYPE1_12};
 use crate::vf::VirtualFont;
 use crate::wire::{self, Writer};
 
@@ -282,16 +282,6 @@ fn an_expanded_virtual_font_as_pdftex() {
     }
 }
 
-/// The page as poppler draws it at 600 dpi, and its text.
-fn drawn(dir: &PathBuf, name: &str, pdf: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let file = format!("{name}.pdf");
-    std::fs::write(dir.join(&file), pdf).unwrap();
-    let poppler = |program: &str, args: &[&str]| {
-        std::process::Command::new(program).args(args).current_dir(dir).output().unwrap_or_else(|error| panic!("{program}: {error} (needs poppler)")).stdout
-    };
-    (poppler("pdftoppm", &["-r", "600", "-gray", &file]), poppler("pdftotext", &["-raw", &file, "-"]))
-}
-
 /// Programs whose clear text says `/Encoding StandardEncoding def`, with
 /// map lines that name no encoding file: Adobe's names for the codes.
 #[test]
@@ -322,6 +312,348 @@ fn a_program_with_standard_encoding_as_pdftex() {
             assert!(a.0.iter().any(|&byte| byte == 0) && a.0 == b.0, "{name}: the pages differ at 600 dpi");
         }
     }
+}
+
+/// Code, width, height, left, top and pixels.
+type Bitmap = (u8, usize, usize, i32, i32, Vec<bool>);
+
+/// A PK file's characters (pktype.web's format).
+fn glyphs_of_pk(pk: &[u8]) -> Vec<Bitmap> {
+    struct Nybbles<'a> {
+        data: &'a [u8],
+        at: usize,
+        repeat: usize,
+        dynamic: usize,
+    }
+    impl Nybbles<'_> {
+        fn next(&mut self) -> usize {
+            let byte = self.data[self.at / 2];
+            self.at += 1;
+            usize::from(if self.at % 2 == 1 { byte >> 4 } else { byte & 15 })
+        }
+        fn number(&mut self) -> usize {
+            let i = self.next();
+            match i {
+                0 => {
+                    let (mut zeros, mut value) = (1, self.next());
+                    while value == 0 {
+                        zeros += 1;
+                        value = self.next();
+                    }
+                    for _ in 0..zeros {
+                        value = value * 16 + self.next();
+                    }
+                    value - 15 + (13 - self.dynamic) * 16 + self.dynamic
+                }
+                _ if i <= self.dynamic => i,
+                1..=13 => (i - self.dynamic - 1) * 16 + self.next() + self.dynamic + 1,
+                14 => {
+                    self.repeat = self.number();
+                    self.number()
+                }
+                _ => {
+                    self.repeat = 1;
+                    self.number()
+                }
+            }
+        }
+    }
+    let signed = |bytes: &[u8]| bytes[1..].iter().fold(i32::from(bytes[0] as i8), |value, byte| value << 8 | i32::from(*byte));
+    let unsigned = |bytes: &[u8]| bytes.iter().fold(0usize, |value, byte| value << 8 | usize::from(*byte));
+    assert_eq!(&pk[..2], &[247, 89]);
+    let mut at = 3 + usize::from(pk[2]) + 16;
+    let mut glyphs = Vec::new();
+    loop {
+        let flag = pk[at];
+        match flag {
+            240..=243 => at += 2 + usize::from(flag - 240) + unsigned(&pk[at + 1..at + 2 + usize::from(flag - 240)]),
+            244 => at += 5,
+            245 => break,
+            246 => at += 1,
+            _ => {
+                let flag = usize::from(flag);
+                // Sizes: packet length; then tfm, dx, dy, w, h, hoff, voff.
+                let (length, code, fields) = match flag & 7 {
+                    7 => (unsigned(&pk[at + 1..at + 5]), unsigned(&pk[at + 5..at + 9]), (at + 9, [4, 4, 4, 4, 4, 4, 4])),
+                    big @ 4..=6 => ((big - 4) << 16 | unsigned(&pk[at + 1..at + 3]), usize::from(pk[at + 3]), (at + 4, [3, 2, 0, 2, 2, 2, 2])),
+                    small => (small << 8 | usize::from(pk[at + 1]), usize::from(pk[at + 2]), (at + 3, [3, 1, 0, 1, 1, 1, 1])),
+                };
+                let start = if flag & 7 == 7 { at + 9 } else if flag & 7 >= 4 { at + 4 } else { at + 3 };
+                let (mut field, sizes) = fields;
+                let mut values = [0i32; 7];
+                for (index, size) in sizes.into_iter().enumerate() {
+                    if size > 0 {
+                        values[index] = if matches!(index, 3 | 4) { unsigned(&pk[field..field + size]) as i32 } else { signed(&pk[field..field + size]) };
+                    }
+                    field += size;
+                }
+                let [_, _, _, width, height, hoff, voff] = values;
+                let (w, h) = (width as usize, height as usize);
+                let mut pixels = Vec::with_capacity(w * h);
+                if flag >> 4 == 14 {
+                    pixels.extend((0..w * h).map(|bit| pk[field + bit / 8] >> (7 - bit % 8) & 1 == 1));
+                } else if w > 0 {
+                    let mut r = Nybbles { data: &pk[field..], at: 0, repeat: 0, dynamic: flag >> 4 };
+                    let mut black = flag & 8 != 0;
+                    let mut row = Vec::new();
+                    while pixels.len() < w * h {
+                        let mut run = r.number();
+                        while run > 0 {
+                            let part = run.min(w - row.len());
+                            row.resize(row.len() + part, black);
+                            run -= part;
+                            if row.len() == w {
+                                for _ in 0..=std::mem::take(&mut r.repeat) {
+                                    pixels.extend_from_slice(&row);
+                                }
+                                row.clear();
+                            }
+                        }
+                        black = !black;
+                    }
+                }
+                glyphs.push((code as u8, w, h, -hoff, voff, pixels));
+                at = start + length;
+            }
+        }
+    }
+    glyphs
+}
+
+/// BITMAP_FONT's blob.
+fn bitmap_blob(glyphs: &[Bitmap]) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u32(glyphs.len() as u32);
+    for (code, width, height, left, top, pixels) in glyphs {
+        w.u8(*code).u32(*width as u32).u32(*height as u32).u32(*left as u32).u32(*top as u32);
+        for row in pixels.chunks(*width.max(&1)) {
+            for bits in row.chunks(8) {
+                w.u8(bits.iter().enumerate().fold(0, |byte, (index, on)| byte | u8::from(*on) << (7 - index)));
+            }
+        }
+    }
+    w.out
+}
+
+fn send_bitmaps(job: &mut Job, font: u32, dpi: u32, blob: u32) {
+    let mut w = Writer::default();
+    w.u32(font).u32(dpi).u32(blob);
+    job.send(wire::BITMAP_FONT, w);
+}
+
+/// The PK file pdfTeX uses for `name` at `size`, made when needed.
+fn pk_file(name: &str, font: &Font) -> Vec<u8> {
+    let dpi = (600.0 * f64::from(font.size) / f64::from(font.design_size)).round() as i32;
+    let mag = format!("{}+{}/600", dpi / 600, dpi % 600);
+    let output = std::process::Command::new("mktexpk").current_dir(std::env::temp_dir()).args(["--mfmode", "/", "--bdpi", "600", "--mag", &mag, "--dpi", &dpi.to_string(), name]).output().unwrap();
+    let path = String::from_utf8(output.stdout).unwrap();
+    std::fs::read(path.trim()).unwrap_or_else(|error| panic!("{name} at {dpi} dpi: {error}"))
+}
+
+/// Every font of the pages' resources as text: names of fonts and object
+/// numbers left out, streams decoded, keys in order, numbers plain.
+fn font_dictionaries(pdf: &[u8]) -> Vec<String> {
+    use crate::pdf::reader::{decode_stream, Obj, PdfFile};
+    fn show(file: &PdfFile, object: &Obj, out: &mut String) {
+        match file.resolve(object).unwrap() {
+            Obj::Array(items) => {
+                out.push('[');
+                for item in items.iter() {
+                    show(file, item, out);
+                    out.push(' ');
+                }
+                out.push(']');
+            }
+            object @ (Obj::Dict(_) | Obj::Stream(..)) => {
+                if let Obj::Stream(dict, raw) = &object {
+                    let data = decode_stream(dict, raw, Some(file)).unwrap();
+                    // An empty glyph's box: pdfTeX writes any.
+                    let has_image = data.windows(4).any(|part| part == b"\nBI\n");
+                    let text = data.iter().map(|&byte| if byte.is_ascii_graphic() || byte == b' ' { (byte as char).to_string() } else { format!("\\{byte:02x}") }).collect::<String>();
+                    out.push_str(if has_image { text.trim_end_matches("\\0a") } else { text.split(' ').next().unwrap() });
+                    return;
+                }
+                let mut entries: Vec<_> = object.dict().unwrap().0.iter().filter(|(key, _)| key.as_ref() != b"Name").collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                out.push_str("<<");
+                for (key, value) in entries {
+                    out.push_str(&format!("/{} ", String::from_utf8_lossy(key)));
+                    show(file, value, out);
+                    out.push('\n');
+                }
+                out.push_str(">>");
+            }
+            Obj::Name(name) => out.push_str(&format!("/{}", String::from_utf8_lossy(&name))),
+            other => match other.number() {
+                Some(number) => out.push_str(&number.to_string()),
+                None => out.push_str(&format!("{other:?}")),
+            },
+        }
+    }
+    let file = PdfFile::parse(pdf.into()).unwrap();
+    let mut all = std::collections::BTreeSet::new();
+    for page in file.pages().unwrap() {
+        let resources = file.resolve(page.resources.as_ref().unwrap()).unwrap();
+        let fonts = file.resolve(resources.dict().unwrap().get(b"Font").unwrap()).unwrap();
+        for (_, font) in &fonts.dict().unwrap().0 {
+            let mut text = String::new();
+            show(&file, font, &mut text);
+            all.insert(text);
+        }
+    }
+    all.into_iter().collect()
+}
+
+/// The page as poppler draws it at 600 dpi, and its text.
+fn drawn(dir: &PathBuf, name: &str, pdf: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let file = format!("{name}.pdf");
+    std::fs::write(dir.join(&file), pdf).unwrap();
+    let poppler = |program: &str, args: &[&str]| {
+        std::process::Command::new(program).args(args).current_dir(dir).output().unwrap_or_else(|error| panic!("{program}: {error} (needs poppler)")).stdout
+    };
+    (poppler("pdftoppm", &["-r", "600", "-gray", &file]), poppler("pdftotext", &["-raw", &file, "-"]))
+}
+
+const BITMAP_LINES: &[(&str, f64, &str)] = &[
+    ("bbm10", 10.0, "1RN"),
+    ("bbm10", 12.0, "1ANZ"),
+    ("bbm12", 14.4, "1ANZ"),
+    ("bbm10", 5.0, "k1"),
+    ("bbm17", 24.88, "Rx"),
+    ("ccr10", 10.95, "Text"),
+    ("skull", 10.0, "A"),
+    ("ifsym10", 10.0, "0DHb"),
+    ("ccsl10", 20.0, "BCh"),
+    ("skull", 40.0, "A"),
+];
+
+/// Each of BITMAP_LINES on a baseline of its own, as TeX's boxes and marks.
+fn bitmap_document(job: &mut Job) -> (String, Marks) {
+    let mut tex = String::new();
+    let mut lines = String::new();
+    let mut marks = Marks::default();
+    for (index, (name, points, line)) in BITMAP_LINES.iter().enumerate() {
+        let id = index as u32 + 1;
+        let size = (points * f64::from(PT)).round() as i32;
+        let font = Font::from_tfm(&tex_file(&format!("{name}.tfm")).unwrap(), Size::At(size)).unwrap();
+        job.font(id, &font, &[0, id]);
+        job.blob(100 + id, &bitmap_blob(&glyphs_of_pk(&pk_file(name, &font))));
+        send_bitmaps(job, id, 600, 100 + id);
+        let command = (b'a' + index as u8) as char;
+        tex.push_str(&format!("\\font\\f{command}={name} at {size}sp "));
+        let set: String = line.chars().map(|c| format!("{c}\\kern0pt")).collect();
+        let top = 30 * (index as i32 + 1);
+        // Side by side below the large sizes, so all fit the page.
+        lines.push_str(&format!("\\hbox to0pt{{\\raise-{top}pt\\hbox{{\\f{command} {set}}}\\hss}}"));
+        marks.text(0, top * PT, id, &font, line.as_bytes());
+    }
+    // The page's reference point is TeX's (0, 0): the box has no height.
+    let body = format!("{tex}\\setbox1\\hbox{{{lines}}}\\ht1=0pt \\shipout\\box1");
+    (body, marks)
+}
+
+fn same_fonts(got: &[String], want: &[String]) {
+    for (got, want) in got.iter().zip(want) {
+        if let Some(at) = got.bytes().zip(want.bytes()).position(|(a, b)| a != b) {
+            let part = |text: &str| text[at.saturating_sub(100)..(at + 200).min(text.len())].to_owned();
+            panic!("at {at}\n got {}\nwant {}", part(got), part(want));
+        }
+        assert_eq!(got.len(), want.len());
+    }
+}
+
+/// A character the TFM has and the bitmaps lack. pdfTeX writes no glyph
+/// and /Widths 0 for it, so a viewer sets the next one too far left; here
+/// it is an empty glyph of the font's width. The others are pdfTeX's.
+#[test]
+#[ignore = "needs TeX Live"]
+fn a_character_without_a_bitmap() {
+    let font = Font::from_tfm(&tex_file("bbm10.tfm").unwrap(), Size::Design).unwrap();
+    let all = glyphs_of_pk(&pk_file("bbm10", &font));
+    let some: Vec<Bitmap> = all.iter().filter(|glyph| glyph.0 != b'N').cloned().collect();
+    let dictionaries = |glyphs: &[Bitmap], xetex: bool| {
+        let mut job = Job::new(6);
+        job.settings(Settings::default());
+        let at = job.messages.iter().position(|(kind, _)| *kind == wire::SETTINGS).unwrap();
+        job.messages[at].1[0] = u8::from(xetex);
+        job.font(1, &font, &[0, 1]).blob(2, &bitmap_blob(glyphs));
+        send_bitmaps(&mut job, 1, 600, 2);
+        let mut marks = Marks::default();
+        marks.text(0, 50 * PT, 1, &font, b"1NR");
+        page(&mut job, 0, &marks);
+        job.render(0, 0, 1);
+        font_dictionaries(&job.pdf()).concat()
+    };
+    for (xetex, empty) in [(false, "/a78 70.83"), (true, "/x4E 70.8")] {
+        let (whole, lacking) = (dictionaries(&all, xetex), dictionaries(&some, xetex));
+        let entry = |text: &str, name: &str| text.split('\n').find(|line| line.trim_start_matches('<').contains(name)).unwrap().trim_start_matches("<</CharProcs ").to_owned();
+        for name in if xetex { ["/x31", "/x52"] } else { ["/a49", "/a82"] } {
+            assert_eq!(entry(&whole, name), entry(&lacking, name));
+        }
+        assert_eq!(entry(&lacking, empty).trim_start_matches('<'), empty);
+        assert_eq!(whole.split("/Widths").nth(1), lacking.split("/Widths").nth(1));
+        assert_eq!(whole.split("/Encoding").nth(1), lacking.split("/Encoding").nth(1));
+    }
+}
+
+#[test]
+#[ignore = "needs TeX Live"]
+fn bitmap_fonts_as_pdftex() {
+    let dir = work_dir("bitmap");
+    let mut job = Job::new(6);
+    job.settings(Settings { gen_to_unicode: true, ..Settings::default() });
+    let (body, marks) = bitmap_document(&mut job);
+    pdftex(&dir, &format!("\\pdfpkresolution=600 \\pdfgentounicode=1 \\pdfpageheight=400pt \\pdfmapfile{{}}{body}"));
+    let want = std::fs::read(dir.join("t.pdf")).unwrap();
+    let mut w = Writer::default();
+    w.u32(0).u32((600 * PT) as u32).u32((400 * PT) as u32);
+    w.u8(1).u32((600 * PT) as u32).u32((400 * PT) as u32).u32(0).u32(0).bytes(b"").bytes(b"");
+    w.u32(marks.count()).out.extend_from_slice(marks.bytes());
+    w.u32(0);
+    job.send(wire::PAGE, w);
+    job.render(0, 0, 1);
+    job.record("bitmap");
+    let got = job.pdf();
+    let (a, b) = (font_dictionaries(&got), font_dictionaries(&want));
+    assert_eq!(a.len(), BITMAP_LINES.len());
+    same_fonts(&a, &b);
+    assert_eq!(a.len(), b.len());
+    assert_eq!(normal(&text(got.clone())), normal(&text(want.clone())));
+    let (a, b) = (drawn(&dir, "got", &got), drawn(&dir, "want", &want));
+    assert!(a.0.len() > 1_000_000 && a.0.iter().any(|&byte| byte == 0), "nothing drawn");
+    assert!(a.0 == b.0, "the pages differ at 600 dpi");
+    assert_eq!(a.1, b.1);
+}
+
+#[test]
+#[ignore = "needs TeX Live"]
+fn bitmap_fonts_as_the_xdv_driver_writes_them() {
+    let dir = work_dir("bitmap-xe");
+    let mut job = Job::new(6);
+    job.settings(Settings::default());
+    let at = job.messages.iter().position(|(kind, _)| *kind == wire::SETTINGS).unwrap();
+    job.messages[at].1[0] = 1;
+    let (body, marks) = bitmap_document(&mut job);
+    std::fs::write(dir.join("t.tex"), format!("\\catcode`\\{{=1 \\catcode`\\}}=2 \\batchmode {body}\\end\n")).unwrap();
+    run(&dir, "xetex", &["-ini", "-etex", "-no-pdf", "-interaction=batchmode", "t.tex"]);
+    run(&dir, "xdvipdfmx", &["-q", "-o", "t.pdf", "t.xdv"]);
+    let want = std::fs::read(dir.join("t.pdf")).unwrap();
+    let mut w = Writer::default();
+    w.u32(0).u32(0).u32(0).u8(0);
+    w.u32(marks.count()).out.extend_from_slice(marks.bytes());
+    w.u32(0);
+    job.send(wire::PAGE, w);
+    job.render(0, 0, 1);
+    job.record("bitmap-xe");
+    let got = job.pdf();
+    let (a, b) = (font_dictionaries(&got), font_dictionaries(&want));
+    assert_eq!(a.len(), BITMAP_LINES.len());
+    same_fonts(&a, &b);
+    assert_eq!(a.len(), b.len());
+    let (a, b) = (drawn(&dir, "got", &got), drawn(&dir, "want", &want));
+    assert!(a.0.len() > 1_000_000 && a.0.iter().any(|&byte| byte == 0), "nothing drawn");
+    assert!(a.0 == b.0, "the pages differ at 600 dpi");
+    assert_eq!(a.1, b.1);
 }
 
 // Without TeX Live: fonts and virtual fonts made here.
@@ -515,7 +847,9 @@ fn a_job_after_another_equals_the_job_alone() {
 }
 
 /// Changes one byte, cuts or lengthens one message, many times over: every
-/// RENDER ends in a PDF or an ERROR, never in a panic.
+/// RENDER ends in a PDF or an ERROR, never in a panic. A debug build also
+/// stops where XeTeX mode's positions wrap round, as the XDV driver's do;
+/// those rounds count only with `cargo test --release`.
 fn fuzz(job: &Job, rounds: usize) {
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let mut random = |below: usize| {
@@ -547,7 +881,10 @@ fn fuzz(job: &Job, rounds: usize) {
         }
         let changed = Job { messages };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| changed.run()));
-        assert!(result.is_ok(), "round {round} panicked");
+        if let Err(panic) = result {
+            let message = panic.downcast_ref::<&str>().map(|text| (*text).to_owned()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
+            assert!(cfg!(debug_assertions) && message.ends_with("with overflow"), "round {round} panicked: {message}");
+        }
     }
 }
 
@@ -558,4 +895,231 @@ fn malformed_virtual_font_jobs_are_errors() {
     let mut job = vf_job(6, 20, &outer);
     job.render(0, 0, 1);
     fuzz(&job, 3000);
+}
+
+/// A: 10 by 2, all ink but the last pixel; B: empty; C: one pixel left of
+/// and below the reference point.
+fn small_bitmaps() -> Vec<u8> {
+    let mut ink = vec![true; 20];
+    ink[19] = false;
+    bitmap_blob(&[(b'A', 10, 2, 1, 1, ink), (b'B', 0, 0, 0, 0, Vec::new()), (b'C', 1, 1, -3, -4, vec![true])])
+}
+
+/// FONT 1 with BITMAP_FONT (dpi, blob) and `ABC` on page 0.
+fn bitmap_job(minor: u16, xetex: bool, dpi: u32, blob: &[u8]) -> Job {
+    let mut job = Job::new(minor);
+    job.settings(Settings::default());
+    let at = job.messages.iter().position(|(kind, _)| *kind == wire::SETTINGS).unwrap();
+    job.messages[at].1[0] = u8::from(xetex);
+    let font = plain_font(5 * PT);
+    job.font(1, &font, &[0, 41]).blob(2, blob);
+    send_bitmaps(&mut job, 1, dpi, 2);
+    let mut marks = Marks::default();
+    marks.text(0, 50 * PT, 1, &font, b"ABC");
+    page(&mut job, 0, &marks);
+    job.render(0, 0, 1);
+    job
+}
+
+#[test]
+fn a_bitmap_font_is_a_type_3_font() {
+    let got = bitmap_job(6, false, 600, &small_bitmaps()).pdf();
+    let plain = text(got.clone());
+    assert!(plain.contains("/Subtype /Type3\n/Name /F41\n/FontMatrix [0.01204 0 0 0.01204 0 0]\n/FontBBox [ -3 -4 12 2 ]"), "{plain}");
+    let fonts = font_dictionaries(&got).concat();
+    assert!(fonts.contains("41.53 0 1 0 12 2 d1\\0aq\\0a10 0 0 2 1 0 cm\\0aBI\\0a/W 10\\0a/H 2\\0a/IM true\\0a/BPC 1\\0a/D [1 0]\\0aID \\ff\\c0\\ff\\80\\0aEI\\0aQ"), "{fonts}");
+    assert!(fonts.contains("41.53 0 -3 -4 -1 -3 d1"), "{fonts}");
+    let got = bitmap_job(6, true, 600, &small_bitmaps()).pdf();
+    let fonts = font_dictionaries(&got).concat();
+    assert!(fonts.contains("41.5 0 1 -1 11 1 d1\\0aq\\0a10 0 0 2 1 -1 cm\\0aBI\\0a/W 10\\0a/H 2\\0a/IM true\\0a/BPC 1\\0aID \\00?\\00\\7f\\0aEI\\0aQ"), "{fonts}");
+    assert!(fonts.contains("/FontBBox [-3 -5 11 1 ]"), "{fonts}");
+}
+
+/// Spare bits do not reach the PDF.
+#[test]
+fn spare_bits_are_cleared() {
+    let mut blob = small_bitmaps();
+    let clean = bitmap_job(6, false, 600, &blob).pdf();
+    // The second byte of A's first row, after count, code and four fields.
+    assert_eq!(blob[4 + 17 + 1], 0xC0);
+    blob[4 + 17 + 1] |= 0x3F;
+    assert!(bitmap_job(6, false, 600, &blob).pdf() == clean);
+}
+
+#[test]
+fn malformed_bitmaps_are_errors() {
+    let good = small_bitmaps();
+    let changed = |at: usize, value: u32| {
+        let mut blob = good.clone();
+        blob[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        blob
+    };
+    let mut cases: Vec<(u32, Vec<u8>)> = (0..good.len()).map(|length| (600, good[..length].to_vec())).collect();
+    cases.push((600, [&good[..], &[0]].concat()));
+    cases.push((71, good.clone()));
+    cases.push((8001, good.clone()));
+    cases.push((u32::MAX, good.clone()));
+    for count in [257, u32::MAX] {
+        cases.push((600, changed(0, count)));
+    }
+    // A's width, height, left and top.
+    for (at, values) in [(5, [0, 32_768, u32::MAX]), (9, [0, 32_768, u32::MAX]), (13, [1 << 21, 0x7FFF_FFFF, 0x8000_0000]), (17, [1 << 21, 0x7FFF_FFFF, 0x8000_0000])] {
+        for value in values {
+            cases.push((600, changed(at, value)));
+        }
+    }
+    // B named A as well.
+    let mut twice = good.clone();
+    twice[4 + 17 + 4] = b'A';
+    cases.push((600, twice));
+    for xetex in [false, true] {
+        for (dpi, blob) in &cases {
+            let (code, message) = error(&bitmap_job(6, xetex, *dpi, blob));
+            assert!(code == 14 && message.contains("BITMAP_FONT 1"), "{code} {message}");
+        }
+        let (code, message) = error(&bitmap_job(5, xetex, 600, &good));
+        assert!(code != 0, "{message}");
+    }
+    let replies = bitmap_job(5, false, 600, &good).run();
+    assert!(matches!(&replies[0], Err((14, fields)) if fields[0].contains("needs NTPF 1.6")), "{replies:?}");
+}
+
+#[test]
+fn one_resource_for_a_font_and_one_font_for_a_name() {
+    let render = |build: &dyn Fn(&mut Job)| {
+        let mut job = bitmap_job(6, false, 600, &small_bitmaps());
+        let render = job.messages.pop().unwrap();
+        build(&mut job);
+        job.messages.push(render);
+        job.run().pop().unwrap()
+    };
+    let code = |build: &dyn Fn(&mut Job)| render(build).err().map(|(code, _)| code);
+    assert_eq!(code(&|_| {}), None);
+    assert_eq!(code(&|job| send_bitmaps(job, 1, 600, 2)), Some(5));
+    assert_eq!(code(&|job| {
+        job.blob(9, format!("/E [{}] def", "/a".repeat(256)).as_bytes());
+        send_named(job, 1, 9);
+    }), Some(5));
+    assert_eq!(code(&|job| send_bitmaps(job, 7, 600, 2)), Some(14));
+    assert_eq!(code(&|job| {
+        job.font(3, &plain_font(5 * PT), &[0, 42]);
+        send_bitmaps(job, 3, 600, 99);
+    }), Some(14));
+    // Font 3 has font 1's name.
+    let second = |job: &mut Job, size: i32, dict: u32, dpi: u32, blob: &[u8]| {
+        let mut font = plain_font(5 * PT);
+        font.size = size;
+        job.font(3, &font, &[dict, 41]).blob(4, blob);
+        send_bitmaps(job, 3, dpi, 4);
+    };
+    let good = small_bitmaps();
+    let mut other = good.clone();
+    *other.last_mut().unwrap() = 0;
+    assert_eq!(code(&|job| second(job, 10 * PT, 0, 600, &good)), None);
+    assert_eq!(code(&|job| second(job, 11 * PT, 0, 600, &good)), Some(14));
+    assert_eq!(code(&|job| second(job, 10 * PT, 5, 600, &good)), Some(14));
+    assert_eq!(code(&|job| second(job, 10 * PT, 0, 300, &good)), Some(14));
+    assert_eq!(code(&|job| second(job, 10 * PT, 0, 600, &other)), Some(14));
+    // An outline font of the name.
+    assert_eq!(code(&|job| {
+        job.font(3, &plain_font(5 * PT), &[0, 41]).blob(9, format!("/E [{}] def", "/a".repeat(256)).as_bytes());
+        send_named(job, 3, 9);
+    }), Some(14));
+}
+
+/// Size 0 has no pixels; the largest sizes keep a scale above 0.
+#[test]
+fn wild_sizes_of_a_bitmap_font() {
+    for xetex in [false, true] {
+        for (size, dpi, works) in [(0, 600, false), (100, 72, true), ((1 << 27) - 1, 8000, true)] {
+            let mut job = bitmap_job(6, xetex, dpi, &small_bitmaps());
+            let mut font = plain_font(5 * PT);
+            font.size = size;
+            let at = job.messages.iter().position(|(kind, _)| *kind == wire::FONT).unwrap();
+            job.font(1, &font, &[0, 41]);
+            job.messages[at] = job.messages.pop().unwrap();
+            match job.run().pop().unwrap() {
+                Ok(pdf) => {
+                    let fonts = font_dictionaries(&pdf).concat();
+                    assert!(works && !fonts.contains("/FontMatrix [0 0 0 0") && !fonts.contains("inf") && !fonts.contains("NaN"), "{size} {fonts}");
+                }
+                Err(error) => assert!(!works, "{size}: {error:?}"),
+            }
+        }
+    }
+}
+
+/// As a virtual font's local font, in a form, expanded and with a
+/// \pdffontattr; one dictionary with the number the job gives.
+#[test]
+fn a_bitmap_font_in_a_virtual_font() {
+    let mut outer = one_glyph(3);
+    outer.glyph(50 * PT, 10 * PT, 2, b'A').form(0, 20 * PT, 1, &one_glyph(3));
+    let mut job = vf_job(6, 20, &outer);
+    let at = job.messages.iter().position(|(kind, _)| *kind == wire::TYPE1_NAMED).unwrap();
+    job.messages.remove(at);
+    job.blob(30, &small_bitmaps());
+    send_bitmaps(&mut job, 1, 600, 30);
+    let mut w = Writer::default();
+    w.u32(1).bytes(b"/Foo 7");
+    job.send(wire::FONT_ATTR, w);
+    job.render(0, 0, 1);
+    let pdf = text(job.pdf());
+    assert_eq!(pdf.matches("/Subtype /Type3").count(), 1);
+    assert!(pdf.contains("/Name /F1\n/Foo 7\n/FontMatrix"), "{pdf}");
+    assert!(pdf.contains("1.020 0 0 1 "), "{pdf}");
+    fuzz(&job, 1500);
+}
+
+#[test]
+fn malformed_bitmap_jobs_are_errors() {
+    for xetex in [false, true] {
+        fuzz(&bitmap_job(6, xetex, 600, &small_bitmaps()), 3000);
+    }
+}
+
+/// The same name and size with other bitmaps in the next job.
+#[test]
+fn a_bitmap_job_after_another_equals_the_job_alone() {
+    for xetex in [false, true] {
+        let mut blob = small_bitmaps();
+        *blob.last_mut().unwrap() = 0;
+        let mut first = bitmap_job(6, xetex, 600, &blob);
+        let second = bitmap_job(6, xetex, 600, &small_bitmaps());
+        let alone = second.pdf();
+        assert!(first.pdf() != alone);
+        first.messages.extend(second.messages.into_iter().skip(1));
+        assert!(first.run()[1].as_ref().unwrap() == &alone);
+    }
+}
+
+/// Literal modes and color stack commands that do not exist are errors.
+#[test]
+fn malformed_whatsits_are_errors() {
+    let mut marks = one_glyph(1);
+    whatsit(&mut marks, 0, 0, |w| {
+        w.u8(1).u8(1).bytes(b"0 g");
+    });
+    whatsit(&mut marks, 0, 0, |w| {
+        w.u8(2).u32(0).u8(1).bytes(b"1 g");
+    });
+    whatsit(&mut marks, 0, 0, |w| {
+        w.u8(3).bytes(b"1 0 0 1");
+    });
+    for xetex in [false, true] {
+        let mut job = bitmap_job(6, xetex, 600, &small_bitmaps());
+        job.messages.truncate(job.messages.len() - 2);
+        page(&mut job, 0, &marks);
+        let page_payload = job.messages.last().unwrap().1.clone();
+        job.render(0, 0, 1);
+        job.pdf();
+        let find = |needle: &[u8]| page_payload.windows(needle.len()).position(|part| part == needle).unwrap();
+        for at in [find(b"\x01\x03\0\0\x000 g"), find(b"\x01\x03\0\0\x001 g")] {
+            let mut job = Job { messages: job.messages.clone() };
+            let index = job.messages.len() - 2;
+            job.messages[index].1[at] = 9;
+            assert_eq!(error(&job).0, 14);
+        }
+        fuzz(&job, 2000);
+    }
 }

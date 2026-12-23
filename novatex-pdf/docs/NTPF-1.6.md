@@ -35,8 +35,49 @@ Limits:
 - The packets of a job execute at most 64 commands for each mark, and
   2^20 more; packets nest at most 10 deep. Beyond: ERROR 10.
 
+## 2. BITMAP_FONT, kind 0x1E
+
+The bitmaps of a FONT that has no outline program, in place of its TYPE1.
+Both render modes.
+
+`font u32, dpi u32, glyphs blob`
+
+- `dpi`, 72 to 8000, is the base resolution (`\pdfpkresolution`): a pixel
+  is 72.27/dpi pt at the size of this FONT. It is not the number in the PK
+  file's name: bbm10 at 12pt reads `bbm10.720pk` and sends 600.
+- The blob is `list<glyph>`, a glyph `code u8, width u32, height u32,
+  left i32, top i32` and `height` rows of ceil(width / 8) bytes. It holds
+  the whole font; the backend writes the characters shown.
+  - 1 is ink, the first pixel is the high bit. The backend clears the
+    spare bits of a row.
+  - `left` is the leftmost pixel's column from the reference point, right
+    positive: minus the PK file's horizontal offset. `top` is the uppermost
+    pixel's row, up positive: the PK file's vertical offset.
+  - An empty character has width 0 and height 0.
+  - The order is the PK file's: pdfTeX writes the glyphs in it.
+  - At most 256 glyphs, each code once; width and height at most 32767;
+    `left` and `top` from -2^20 to 2^20; the blob ends with the last row.
+- Widths are the FONT's, none of the PK file's are needed.
+- A character shown that the blob lacks is an empty glyph of the FONT's
+  width, not an error. (pdfTeX writes /Widths 0 for it, though it moves on
+  by the TFM width.)
+- pdfTeX makes a PDF font for each size, so two sizes of a TFM have
+  different dictionaries and names. BITMAP_FONTs of one name must agree in
+  size, dpi, bitmaps and dictionary; no outline font has their name.
+- The FONT may be a virtual font's local font, the base of a FONT_EXPAND
+  and have a FONT_ATTR (mode 0).
+
+Errors: a breach of the above, an unknown font or blob: ERROR 14. A second
+TYPE1, TYPE1_NAMED or BITMAP_FONT of a font: ERROR 5. More than 2^30 bytes
+of bitmaps, counted once for each name: ERROR 6.
+
+The font written is pdfTeX's Type 3 font in mode 0 (`/a49`, FontMatrix with
+5 decimals) and the XDV driver's in mode 1 (`/x31`); it has no /ToUnicode.
+
 ## Every minor version
 
 - A virtual font's character in a form is drawn as on a page (it was
   ERROR 2).
 - Forms nest at most 128 deep, inline and by OBJECT 4. Beyond: ERROR 14.
+- A literal's mode above 2 and a color stack command above 3 are ERROR 14
+  (in mode 0 they ended the process).

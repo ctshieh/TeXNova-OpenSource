@@ -33,6 +33,8 @@ pub const FONT_ATTR: u8 = 0x1A;
 pub const FONT_EXPAND: u8 = 0x1B;
 pub const FONT_FILE_OBJECTS: u8 = 0x1C;
 pub const TYPE1_NAMED: u8 = 0x1D;
+// NTPF 1.6.
+pub const BITMAP_FONT: u8 = 0x1E;
 pub const RENDER: u8 = 0x20;
 pub const QUIT: u8 = 0x7F;
 

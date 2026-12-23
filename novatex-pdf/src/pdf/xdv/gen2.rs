@@ -73,7 +73,8 @@ pub(crate) fn interpret(pages: &[Page<'_>], fonts: &[Type1Font<'_>], settings: O
             name: ident,
             size: font.size(),
             fix_widths: Arc::new(widths),
-            map: Some(MapRecord {
+            bitmap: resource.bitmap.clone(),
+            map: resource.bitmap.is_none().then(|| MapRecord {
                 pfb: Arc::from(resource.pfb),
                 encoding,
                 enc_name: resource.encoding_name.unwrap_or("Encoding").to_owned(),

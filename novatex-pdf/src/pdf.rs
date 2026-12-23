@@ -3,8 +3,9 @@
 pub(crate) mod epdf_font;
 pub(crate) mod image;
 pub(crate) mod inflate;
+pub(crate) mod bitmap;
 mod deflate;
-mod reader;
+pub(crate) mod reader;
 pub(crate) mod subset;
 mod type1;
 pub(crate) mod xdv;
@@ -579,6 +580,10 @@ fn write_pages(
                     .get(&address)
                     .copied()
                     .filter(|&descriptor| imports.fonts.add_glyphs(descriptor, shared.shown.iter().copied()));
+                if let Some(bitmap) = &resource.bitmap {
+                    let name = names.and_then(|names| names.fonts.get(&address)).map(|named| named.name);
+                    return bitmap_font_objects(&mut pdf, resource.font, bitmap, &slots, name, attr, number).map(Some);
+                }
                 font_objects(&mut pdf, resource, &slots, unicode, attr, &mut descriptors, maker, shared, &mut tags, number, file, &mut deferred, document.ptex_cmap).map(Some)
             } else {
                 Ok(None)
@@ -1713,6 +1718,113 @@ fn font_objects<'a>(
         None => pdf.object(font, &text)?,
     }
     Ok(font)
+}
+
+/// `value` as pdfTeX prints it: at most `digits` decimals, no trailing
+/// zeros.
+fn short(value: f64, digits: usize) -> String {
+    let text = format!("{value:.digits$}");
+    let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
+    if text == "-0" { "0".to_owned() } else { text.to_owned() }
+}
+
+/// writet3.c: a Type 3 font of the bitmaps used, each a one-bit image mask
+/// in pixels. No /ToUnicode, as pdfTeX writes none.
+fn bitmap_font_objects(
+    pdf: &mut Pdf,
+    font: &Font,
+    bitmap: &bitmap::BitmapFont,
+    slots: &[bool; 256],
+    name: Option<u32>,
+    attr: Option<&[u8]>,
+    number: Option<usize>,
+) -> Result<usize, PdfError> {
+    let first = slots.iter().position(|&used| used).unwrap();
+    let last = slots.iter().rposition(|&used| used).unwrap();
+    let (_, size) = font_size(font);
+    if size == 0 {
+        return Err(PdfError::InvalidFontSize);
+    }
+    let exact = bitmap.pixel(font.size);
+    // pdfTeX prints 5 decimals and divides the widths by what it printed;
+    // more of them only where that would leave less than one digit.
+    let scale = short(exact, if exact < 0.000_1 { 12 } else { 5 });
+    let pixel: f64 = scale.parse().unwrap();
+    let width = |code: u8| {
+        let width = font.glyph(code).map_or(0, |metrics| metrics.width);
+        short(f64::from(width) / size as f64 / pixel, 2)
+    };
+    let mut bbox: Option<[i32; 4]> = None;
+    let mut procs = String::new();
+    let mut numbers = std::collections::BTreeMap::new();
+    for (code, glyph) in bitmap.used(slots) {
+        let width = width(code);
+        let mut content = Vec::new();
+        match glyph {
+            Some(glyph) => {
+                let (x, y) = (glyph.left, glyph.top - glyph.height + 1);
+                let [x2, y2] = [x + glyph.width + 1, y + glyph.height];
+                bbox = Some(bbox.map_or([x, y, x2, y2], |[a, b, c, d]| [a.min(x), b.min(y), c.max(x2), d.max(y2)]));
+                let (w, h) = (glyph.width, glyph.height);
+                write!(content, "{width} 0 {x} {y} {x2} {y2} d1\nq\n{w} 0 0 {h} {x} {y} cm\nBI\n/W {w}\n/H {h}\n/IM true\n/BPC 1\n/D [1 0]\nID ").unwrap();
+                content.extend_from_slice(&bitmap.rows(&glyph, false));
+                content.extend_from_slice(b"\nEI\nQ\n");
+            }
+            None => write!(content, "{width} 0 0 0 0 0 d1\n").unwrap(),
+        }
+        let number = pdf.reserve();
+        let packed = deflate::zlib(&content);
+        if packed.len() + 21 < content.len() {
+            pdf.stream(number, "/Filter /FlateDecode ", &[&packed])?;
+        } else {
+            pdf.stream(number, "", &[&content])?;
+        }
+        numbers.insert(code, number);
+    }
+    let mut widths = Vec::new();
+    let mut differences = String::new();
+    let mut gap = true;
+    for code in first..=last {
+        match numbers.get(&(code as u8)) {
+            Some(number) => {
+                widths.push(width(code as u8));
+                write!(procs, "/a{code} {number} 0 R\n").unwrap();
+                if gap {
+                    write!(differences, "{}{code}", if code == first { "" } else { " " }).unwrap();
+                }
+                write!(differences, "/a{code}").unwrap();
+                gap = false;
+            }
+            None => {
+                widths.push("0".to_owned());
+                if !gap {
+                    write!(differences, " {code}/.notdef").unwrap();
+                }
+                gap = true;
+            }
+        }
+    }
+    let [widths_object, encoding, char_procs] = [pdf.reserve(), pdf.reserve(), pdf.reserve()];
+    pdf.object(widths_object, &format!("[{} ]", widths.join(" ")))?;
+    pdf.object(encoding, &format!("<<\n/Type /Encoding\n/Differences [{differences}]\n>>"))?;
+    pdf.object(char_procs, &format!("<<\n{procs}>>"))?;
+    let [x1, y1, x2, y2] = bbox.unwrap_or_default();
+    let mut text = b"<<\n/Type /Font\n/Subtype /Type3\n".to_vec();
+    if let Some(name) = name {
+        writeln!(text, "/Name /F{name}").unwrap();
+    }
+    if let Some(attr) = attr.filter(|attr| !attr.is_empty()) {
+        text.extend_from_slice(attr);
+        text.push(b'\n');
+    }
+    write!(
+        text,
+        "/FontMatrix [{scale} 0 0 {scale} 0 0]\n/FontBBox [ {x1} {y1} {x2} {y2} ]\n/Resources << /ProcSet [ /PDF /ImageB ] >>\n/FirstChar {first}\n/LastChar {last}\n/Widths {widths_object} 0 R\n/Encoding {encoding} 0 R\n/CharProcs {char_procs} 0 R\n>>"
+    )
+    .unwrap();
+    let object = number.unwrap_or_else(|| pdf.reserve());
+    pdf.object_bytes(object, &text)?;
+    Ok(object)
 }
 
 /// The glyphs every font sharing one Type 1 program shows: by name, and

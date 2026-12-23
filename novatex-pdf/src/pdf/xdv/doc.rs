@@ -19,6 +19,8 @@ pub(crate) struct TfmFace {
     pub fix_widths: Arc<[i32; 256]>,
     /// The Type 1 program and map options; None draws nothing.
     pub map: Option<MapRecord>,
+    /// NTPF 1.6: its bitmaps, in place of a map record.
+    pub bitmap: Option<Arc<crate::pdf::bitmap::BitmapFont>>,
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +71,8 @@ pub(crate) enum Op<'a> {
 #[derive(Clone, Debug)]
 pub(crate) enum FontKind {
     Type1 { pfb: Arc<[u8]>, encoding: Option<Arc<Vec<Option<String>>>>, enc_name: String, used: Box<[bool; 256]> },
+    /// pkfont.c's Type 3 font, one for each size (in scaled points).
+    Bitmap { bitmap: Arc<crate::pdf::bitmap::BitmapFont>, size: i32, fix_widths: Arc<[i32; 256]>, used: Box<[bool; 256]> },
     Cid { data: Arc<[u8]>, index: u32, truetype: bool, vertical: bool, used: UsedGlyphs, gid_to_cid: Option<Arc<Vec<u16>>> },
 }
 
@@ -184,7 +188,9 @@ impl Interp {
             return Some(dev);
         }
         let face = &tfm[index];
-        let map = face.map.as_ref()?;
+        if face.map.is_none() && face.bitmap.is_none() {
+            return None;
+        }
         let key = (face.name.clone(), face.size);
         let dev = match self.tfm_dev.get(&key) {
             Some(&dev) => dev,
@@ -197,11 +203,22 @@ impl Interp {
                         self.fonts.push(PdfFont {
                             ident: face.name.clone(),
                             resource: format!("F{id}"),
-                            kind: FontKind::Type1 {
-                                pfb: map.pfb.clone(),
-                                encoding: map.encoding.clone(),
-                                enc_name: map.enc_name.clone(),
-                                used: Box::new([false; 256]),
+                            kind: match (&face.bitmap, &face.map) {
+                                (Some(bitmap), _) => FontKind::Bitmap {
+                                    bitmap: bitmap.clone(),
+                                    size: face.size,
+                                    fix_widths: face.fix_widths.clone(),
+                                    used: Box::new([false; 256]),
+                                },
+                                (None, map) => {
+                                    let map = map.as_ref()?;
+                                    FontKind::Type1 {
+                                        pfb: map.pfb.clone(),
+                                        encoding: map.encoding.clone(),
+                                        enc_name: map.enc_name.clone(),
+                                        used: Box::new([false; 256]),
+                                    }
+                                }
                             },
                         });
                         self.fonts.len() - 1
@@ -213,8 +230,8 @@ impl Interp {
                     sptsize: face.size,
                     composite: false,
                     wmode: false,
-                    extend: map.extend,
-                    slant: map.slant,
+                    extend: face.map.as_ref().map_or(1.0, |map| map.extend),
+                    slant: face.map.as_ref().map_or(0.0, |map| map.slant),
                     bold: 0.0,
                     used_on_this_page: false,
                 });
@@ -338,7 +355,7 @@ impl Interp {
                     let Some(dev) = self.locate_tfm(tfm, font) else { continue };
                     let width = sqxfw(tfm[font].size, tfm[font].fix_widths[usize::from(code)]);
                     let font_id = self.dev.fonts[dev].font_id;
-                    if let FontKind::Type1 { used, .. } = &mut self.fonts[font_id].kind {
+                    if let FontKind::Type1 { used, .. } | FontKind::Bitmap { used, .. } = &mut self.fonts[font_id].kind {
                         used[usize::from(code)] = true;
                     }
                     self.dev.set_string(h, -v, &[code], width, dev);
@@ -357,7 +374,7 @@ impl Interp {
                                 used.insert(cid);
                                 cid
                             }
-                            FontKind::Type1 { .. } => gid,
+                            FontKind::Type1 { .. } | FontKind::Bitmap { .. } => gid,
                         };
                         self.dev.set_string(h + x, -v - y, &code.to_be_bytes(), advance, dev);
                     }
@@ -500,6 +517,8 @@ fn font_key(font: &PdfFont) -> Vec<u8> {
             }
             key.extend(used.iter().map(|&on| u8::from(on)));
         }
+        // Never cached (write_cached_font).
+        FontKind::Bitmap { .. } => {}
     }
     key
 }
@@ -515,10 +534,15 @@ fn unembeddable(font: &PdfFont) -> &'static str {
             }
         }
         FontKind::Type1 { .. } => "its Type 1 program could not be read",
+        FontKind::Bitmap { .. } => "its size is 0",
     }
 }
 
 fn write_cached_font(pdf: &mut Writer, font: &PdfFont, agl: &super::agl::GlyphList) -> Option<u32> {
+    // Quick to write, and its name says nothing about its bitmaps.
+    if matches!(font.kind, FontKind::Bitmap { .. }) {
+        return write_font(pdf, font, agl);
+    }
     let cache = FONT_CACHE.get_or_init(Default::default);
     let key = font_key(font);
     let found = cache.lock().ok().and_then(|cache| cache.0.get(&key).cloned());
@@ -645,6 +669,7 @@ fn write_font(pdf: &mut dyn super::obj::Sink, font: &PdfFont, agl: &super::agl::
             pdf.object(type0, &Obj::Dict(dict));
             Some(type0)
         }
+        FontKind::Bitmap { bitmap, size, fix_widths, used } => write_bitmap_font(pdf, bitmap, *size, fix_widths, used),
         FontKind::Type1 { pfb, encoding, enc_name, used } => {
             let mut used_bytes = Vec::new();
             for (code, &on) in used.iter().enumerate() {
@@ -744,6 +769,79 @@ fn write_font(pdf: &mut dyn super::obj::Sink, font: &PdfFont, agl: &super::agl::
     }
 }
 
+/// pkfont.c: a Type 3 font of the bitmaps used, each a one-bit image mask
+/// in pixels, 0 for ink.
+fn write_bitmap_font(
+    pdf: &mut dyn super::obj::Sink,
+    bitmap: &crate::pdf::bitmap::BitmapFont,
+    size: i32,
+    fix_widths: &[i32; 256],
+    used: &[bool; 256],
+) -> Option<u32> {
+    if size <= 0 {
+        return None;
+    }
+    let first = used.iter().position(|&on| on)?;
+    let last = used.iter().rposition(|&on| on)?;
+    let pixel = bitmap.pixel(size);
+    let width = |code: usize| super::sfnt::round_to(f64::from(fix_widths[code]) / 1_048_576.0 / pixel, 0.1);
+    let mut bbox: Option<[i32; 4]> = None;
+    let mut procs = Dict::new();
+    for (code, glyph) in bitmap.used(used) {
+        let mut content = Vec::new();
+        super::obj::dtoa(width(usize::from(code)), 1, &mut content);
+        match glyph {
+            Some(glyph) => {
+                let (w, h) = (glyph.width, glyph.height);
+                let (x, y) = (glyph.left, glyph.top - h);
+                let [x2, y2] = [x + w, y + h];
+                bbox = Some(bbox.map_or([x, y, x2, y2], |[a, b, c, d]| [a.min(x), b.min(y), c.max(x2), d.max(y2)]));
+                content.extend_from_slice(format!(" 0 {x} {y} {x2} {y2} d1\nq\n{w} 0 0 {h} {x} {y} cm\nBI\n/W {w}\n/H {h}\n/IM true\n/BPC 1\nID ").as_bytes());
+                content.extend_from_slice(&bitmap.rows(&glyph, true));
+                content.extend_from_slice(b"\nEI\nQ");
+            }
+            None => content.extend_from_slice(b" 0 0 0 0 0 d1\n"),
+        }
+        let stream = pdf.alloc();
+        pdf.stream(stream, Dict::new(), &content, true);
+        procs.set(&format!("x{code:02X}"), Obj::Ref(stream));
+    }
+    let mut differences = Vec::new();
+    for code in first..=last {
+        if used[code] {
+            if code == first || !used[code - 1] {
+                differences.push(Obj::Num(code as f64));
+            }
+            differences.push(Obj::Name(format!("x{code:02X}").into_bytes()));
+        }
+    }
+    let char_procs = pdf.alloc();
+    pdf.object(char_procs, &Obj::Dict(procs));
+    let mut encoding = Dict::new();
+    encoding.set("Type", Obj::name("Encoding"));
+    encoding.set("Differences", Obj::Array(differences));
+    let encoding_ref = pdf.alloc();
+    pdf.object(encoding_ref, &Obj::Dict(encoding));
+    let widths = pdf.alloc();
+    pdf.object(widths, &Obj::Array((first..=last).map(|code| Obj::Num(if used[code] { width(code) } else { 0.0 })).collect()));
+    let mut resources = Dict::new();
+    resources.set("ProcSet", Obj::Array(vec![Obj::name("PDF"), Obj::name("ImageB")]));
+    let mut dict = Dict::new();
+    dict.set("Type", Obj::name("Font"));
+    dict.set("Subtype", Obj::name("Type3"));
+    dict.set("CharProcs", Obj::Ref(char_procs));
+    dict.set("Resources", Obj::Dict(resources));
+    dict.set("Encoding", Obj::Ref(encoding_ref));
+    dict.set("FontBBox", Obj::Array(bbox.unwrap_or_default().iter().map(|&value| Obj::Num(f64::from(value))).collect()));
+    dict.set("Widths", Obj::Ref(widths));
+    dict.set("FontMatrix", Obj::Array([pixel, 0.0, 0.0, pixel, 0.0, 0.0].iter().map(|&value| Obj::Num(value)).collect()));
+    dict.set("FirstChar", Obj::Num(first as f64));
+    dict.set("LastChar", Obj::Num(last as f64));
+    let reference = pdf.alloc();
+    pdf.object(reference, &Obj::Dict(dict));
+    Some(reference)
+}
+
 /// pdfencoding.c's WinAnsiEncoding.
 fn win_ansi() -> &'static [&'static str; 256] {
     static TABLE: std::sync::OnceLock<[&'static str; 256]> = std::sync::OnceLock::new();
@@ -830,7 +928,7 @@ pub(crate) fn write_document(
                 // size and variations: the error names the file.
                 let file = match font.kind {
                     FontKind::Cid { .. } => font.ident.rsplitn(6, '/').last().unwrap_or(&font.ident),
-                    FontKind::Type1 { .. } => &font.ident,
+                    FontKind::Type1 { .. } | FontKind::Bitmap { .. } => &font.ident,
                 };
                 return Err((file.to_owned(), unembeddable(font)));
             }

@@ -148,7 +148,7 @@ pub(crate) fn read<'a>(data: &'a [u8], tfm_lookup: &TfmLookup<'_>, file: &FileLo
                         eprintln!("xdv: no TFM {name}");
                         return None;
                     };
-                    xdv.tfm.push(TfmFace { name, size, fix_widths, map });
+                    xdv.tfm.push(TfmFace { name, size, fix_widths, map, bitmap: None });
                     numbers.push((number, false, xdv.tfm.len() - 1));
                 }
             }

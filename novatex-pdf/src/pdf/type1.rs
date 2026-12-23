@@ -48,6 +48,8 @@ pub struct Type1Font<'a> {
     pub(crate) map_encoding: bool,
     /// That file's vector name (`/Name [`), for xdvipdfmx's ToUnicode.
     pub(crate) encoding_name: Option<&'a str>,
+    /// NTPF 1.6: drawn from bitmaps; the fields of a program are empty.
+    pub(crate) bitmap: Option<std::sync::Arc<super::bitmap::BitmapFont>>,
 }
 
 /// What a Type 1 program (with its encoding file) gives every font drawn
@@ -111,6 +113,7 @@ impl<'a> Type1Font<'a> {
             pfb: self.pfb,
             map_encoding: self.map_encoding,
             encoding_name: self.encoding_name,
+            bitmap: self.bitmap.clone(),
         }
     }
 
@@ -244,6 +247,7 @@ impl<'a> Type1Font<'a> {
             pfb,
             map_encoding: false,
             encoding_name: None,
+            bitmap: None,
         })
     }
 }
@@ -317,6 +321,7 @@ impl<'a> Type1Font<'a> {
             pfb,
             map_encoding: encoding.is_some(),
             encoding_name: parsed.encoding_name.zip(encoding).map(|((start, end), text)| &text[start as usize..end as usize]),
+            bitmap: None,
         })
     }
 
@@ -401,6 +406,35 @@ impl<'a> Type1Font<'a> {
 }
 
 impl<'a> Type1Font<'a> {
+    /// NTPF 1.6 BITMAP_FONT. `name` tells the dictionaries apart: one for
+    /// all fonts of a name, which draw the same.
+    pub(crate) fn from_bitmaps(font: &'a Font, name: &'a str, bitmap: std::sync::Arc<super::bitmap::BitmapFont>) -> Self {
+        Self {
+            font,
+            name,
+            bbox: [0.0; 4],
+            ascent: 0.0,
+            descent: 0.0,
+            cap_height: 0.0,
+            x_height: None,
+            italic_angle: 0.0,
+            stem_v: 0.0,
+            flags: 4,
+            embedded: true,
+            no_tounicode: true,
+            names: [None; 256],
+            segments: Vec::new(),
+            lengths: [0; 3],
+            subset: false,
+            shared: std::sync::Arc::default(),
+            tfm: None,
+            pfb: &[],
+            map_encoding: false,
+            encoding_name: None,
+            bitmap: Some(bitmap),
+        }
+    }
+
     /// NTPF 1.3: a Type 1 font the PDF names without embedding a program
     /// (a map line without a font file, as for the standard 14 fonts).
     /// The descriptor's metrics come from the TFM: Ascent, CapHeight and
@@ -457,6 +491,7 @@ impl<'a> Type1Font<'a> {
             pfb: &[],
             map_encoding: encoding.is_some(),
             encoding_name: None,
+            bitmap: None,
         })
     }
 }
