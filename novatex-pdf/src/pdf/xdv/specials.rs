@@ -245,8 +245,19 @@ fn scan_one(text: &[u8], size: &mut (f64, f64), offsets: &mut (f64, f64), defaul
     }
 }
 
+/// The deepest array or dictionary in a special's object; a deeper one is
+/// no object.
+const MAX_DEPTH: usize = 128;
+
 /// A PDF object in a special (parse_pdf_object_extended with @names).
 fn object(p: &[u8], at: &mut usize, names: &mut dyn FnMut(&str) -> Option<Obj>) -> Option<Obj> {
+    object_at(p, at, names, 0)
+}
+
+fn object_at(p: &[u8], at: &mut usize, names: &mut dyn FnMut(&str) -> Option<Obj>, depth: usize) -> Option<Obj> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
     skip_white(p, at);
     let byte = *p.get(*at)?;
     match byte {
@@ -259,8 +270,8 @@ fn object(p: &[u8], at: &mut usize, names: &mut dyn FnMut(&str) -> Option<Obj>) 
                     *at += 2;
                     return Some(Obj::Dict(dict));
                 }
-                let Obj::Name(key) = object(p, at, names)? else { return None };
-                let value = object(p, at, names)?;
+                let Obj::Name(key) = object_at(p, at, names, depth + 1)? else { return None };
+                let value = object_at(p, at, names, depth + 1)?;
                 dict.set_bytes(&key, value);
             }
         }
@@ -289,7 +300,7 @@ fn object(p: &[u8], at: &mut usize, names: &mut dyn FnMut(&str) -> Option<Obj>) 
                     *at += 1;
                     return Some(Obj::Array(items));
                 }
-                items.push(object(p, at, names)?);
+                items.push(object_at(p, at, names, depth + 1)?);
             }
         }
         b'(' => {

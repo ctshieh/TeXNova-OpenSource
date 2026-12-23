@@ -253,6 +253,39 @@ fn parse_number(word: &[u8]) -> Option<Obj> {
     Some(Obj::Real(value, word.into()))
 }
 
+/// Arrays and dictionaries in each other and objects read for another
+/// (a stream's /Length, an object stream) go at most this deep together:
+/// a file can nest them without end, or name an object in itself.
+const MAX_DEPTH: u32 = 256;
+
+thread_local! {
+    static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// One level of MAX_DEPTH, until it is dropped.
+struct Level;
+
+impl Level {
+    fn enter() -> Result<Self> {
+        DEPTH.with(|depth| {
+            if depth.get() >= MAX_DEPTH {
+                return Err(ReadError("objects nested too deep"));
+            }
+            depth.set(depth.get() + 1);
+            Ok(Self)
+        })
+    }
+}
+
+impl Drop for Level {
+    fn drop(&mut self) {
+        DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
+/// The most nodes of a page tree; one can name its kids again and again.
+const MAX_NODES: usize = 1 << 20;
+
 /// A parser over a buffer; `objects` resolves stream lengths given by
 /// reference.
 struct Parser<'a, 'f> {
@@ -267,6 +300,7 @@ impl Parser<'_, '_> {
     }
 
     fn object_from(&mut self, token: Token) -> Result<Obj> {
+        let _level = Level::enter()?;
         match token {
             Token::Obj(Obj::Int(number)) => {
                 // number generation R
@@ -459,6 +493,9 @@ impl PdfFile {
     /// section) win.
     fn read_section(&mut self, offset: usize) -> Result<Dict> {
         let data = self.data.clone();
+        if offset >= data.len() {
+            return Err(ReadError("bad xref offset"));
+        }
         let mut lexer = Lexer { data: &data, pos: offset };
         lexer.skip_white();
         if data[lexer.pos..].starts_with(b"xref") {
@@ -605,6 +642,7 @@ impl PdfFile {
         if let Some(cached) = self.cache.lock().unwrap().get(&number) {
             return Ok(cached.clone());
         }
+        let _level = Level::enter()?;
         let object = match self.entries.get(&number) {
             None | Some(Entry::Offset(0)) => Obj::Null,
             Some(&Entry::Offset(offset)) => {
@@ -672,11 +710,15 @@ impl PdfFile {
         let tree = catalog.get(b"Pages").ok_or(ReadError("no page tree"))?.clone();
         let mut pages = Vec::new();
         let inherited = Inherited { resources: None, media_box: None, crop_box: None, rotate: 0 };
-        self.collect_pages(&tree, &inherited, &mut pages, 0)?;
+        self.collect_pages(&tree, &inherited, &mut pages, 0, &mut 0)?;
         Ok(pages)
     }
 
-    fn collect_pages(&self, node: &Obj, inherited: &Inherited, pages: &mut Vec<PdfPage>, depth: u32) -> Result<()> {
+    fn collect_pages(&self, node: &Obj, inherited: &Inherited, pages: &mut Vec<PdfPage>, depth: u32, nodes: &mut usize) -> Result<()> {
+        *nodes += 1;
+        if *nodes > MAX_NODES {
+            return Err(ReadError("page tree too large"));
+        }
         if depth > 64 {
             return Err(ReadError("page tree too deep"));
         }
@@ -719,7 +761,7 @@ impl PdfFile {
         if is_tree {
             if let Some(Obj::Array(kids)) = self.resolved(dict, b"Kids") {
                 for kid in kids.iter() {
-                    self.collect_pages(kid, &here, pages, depth + 1)?;
+                    self.collect_pages(kid, &here, pages, depth + 1, nodes)?;
                 }
             }
             return Ok(());
@@ -1011,4 +1053,43 @@ pub(crate) fn write_string(text: &[u8], out: &mut Vec<u8>) {
         }
     }
     out.push(b')');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file of these objects, the first its catalog; no xref, so that it
+    /// is reconstructed.
+    fn file(objects: &[&str]) -> PdfFile {
+        let mut text = String::from("%PDF-1.5\n");
+        for (index, object) in objects.iter().enumerate() {
+            text.push_str(&format!("{} 0 obj\n{object}\nendobj\n", index + 1));
+        }
+        text.push_str("trailer << /Root 1 0 R >>\nstartxref\n0\n%%EOF\n");
+        PdfFile::parse(text.into_bytes().into()).unwrap()
+    }
+
+    /// Files that nest or name themselves without end give an error or an
+    /// object, not a stack overflow or a loop.
+    #[test]
+    fn wild_files_end() {
+        let deep = format!("{}{}", "[".repeat(1_000_000), "]".repeat(1_000_000));
+        let dicts = "<< /A ".repeat(1_000_000);
+        let read = file(&["<< /Pages 5 0 R >>", &deep, &dicts, "<< /Length 4 0 R >> stream\nabc\nendstream", "<< /Kids [5 0 R 5 0 R 5 0 R] >>"]);
+        assert_eq!(read.object(2), Err(ReadError("objects nested too deep")));
+        assert!(read.object(3).is_err());
+        assert!(matches!(read.object(4), Ok(Obj::Stream(..))));
+        assert!(read.pages().is_err());
+        // The levels are given back.
+        let good = format!("{}7{}", "[".repeat(200), "]".repeat(200));
+        let mut own = file(&["<< /Pages 5 0 R >>", &good, "<< /Type /ObjStm /N 1 /First 4 /Length 9 >> stream\n4 0 [1 2]\nendstream"]);
+        for _ in 0..300 {
+            assert!(own.object(2).is_ok());
+            own.cache.lock().unwrap().clear();
+        }
+        // An object stream that is in itself.
+        own.entries.insert(3, Entry::Compressed { stream: 3, index: 0 });
+        assert!(own.object(3).is_err());
+    }
 }

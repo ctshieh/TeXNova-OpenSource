@@ -1338,3 +1338,21 @@ fn a_program_with_damaged_glyphs_is_named() {
         }
     }
 }
+
+/// Objects in specials that nest without end are no objects.
+#[test]
+fn specials_nest_only_so_deep() {
+    for open in ["[", "<< /A "] {
+        for start in ["pdf:put @thispage << /A ", "pdf:obj @a ", "pdf:docinfo << /A ", "pdf:ann width 1pt height 1pt << /A ", "pdf:put @resources << /A "] {
+            let mut job = Job::new(6);
+            job.settings(Settings::default());
+            let at = job.messages.iter().position(|(kind, _)| *kind == wire::SETTINGS).unwrap();
+            job.messages[at].1[0] = 1;
+            let mut marks = Marks::default();
+            marks.special(format!("{start}{}", open.repeat(500_000)).as_bytes()).rule(0, PT, PT, PT);
+            page(&mut job, 0, &marks);
+            job.render(0, 0, 1);
+            job.pdf();
+        }
+    }
+}
