@@ -282,6 +282,48 @@ fn an_expanded_virtual_font_as_pdftex() {
     }
 }
 
+/// The page as poppler draws it at 600 dpi, and its text.
+fn drawn(dir: &PathBuf, name: &str, pdf: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let file = format!("{name}.pdf");
+    std::fs::write(dir.join(&file), pdf).unwrap();
+    let poppler = |program: &str, args: &[&str]| {
+        std::process::Command::new(program).args(args).current_dir(dir).output().unwrap_or_else(|error| panic!("{program}: {error} (needs poppler)")).stdout
+    };
+    (poppler("pdftoppm", &["-r", "600", "-gray", &file]), poppler("pdftotext", &["-raw", &file, "-"]))
+}
+
+/// Programs whose clear text says `/Encoding StandardEncoding def`, with
+/// map lines that name no encoding file: Adobe's names for the codes.
+#[test]
+#[ignore = "needs TeX Live"]
+fn a_program_with_standard_encoding_as_pdftex() {
+    let dir = work_dir("standard");
+    for (name, line) in [("dingbat", "OBCh"), ("arrow", "AC")] {
+        let letters: String = line.chars().map(|c| format!("{c}\\kern0pt")).collect();
+        let want = pdftex(&dir, &format!("\\font\\f={name} at 20pt \\setbox1\\hbox{{\\f {letters}}}\\shipout\\box1"));
+        for minor in [3, 6] {
+            let mut job = Job::new(minor);
+            job.settings(Settings::default());
+            let mut fonts = Fonts::new(dir.clone());
+            let id = fonts.add(&mut job, name, 20 * PT);
+            let mut marks = Marks::default();
+            let metrics = &fonts.metrics[&id];
+            let height = line.bytes().map(|code| metrics.glyph(code).unwrap().height).max().unwrap();
+            marks.text(0, height, id, metrics, line.as_bytes());
+            page(&mut job, 0, &marks);
+            job.render(0, 0, 1);
+            job.record(&format!("standard-{name}-{minor}"));
+            let got = text(job.pdf());
+            assert_eq!(normal(&got), normal(&want), "{name}");
+            for code in line.chars() {
+                assert!(got.contains("/CharSet (") && got.split("/CharSet (").nth(1).unwrap().split(')').next().unwrap().contains(&format!("/{code}")), "{name}: {code} is not in the subset");
+            }
+            let (a, b) = (drawn(&dir, "got", &job.pdf()), drawn(&dir, "want", &std::fs::read(dir.join("t.pdf")).unwrap()));
+            assert!(a.0.iter().any(|&byte| byte == 0) && a.0 == b.0, "{name}: the pages differ at 600 dpi");
+        }
+    }
+}
+
 // Without TeX Live: fonts and virtual fonts made here.
 
 /// A font of 256 characters 5pt wide at 10pt.

@@ -65,6 +65,15 @@ pub struct Type1Program {
     pub(crate) last_subset: std::sync::Mutex<Option<(Vec<String>, std::sync::Arc<super::subset::Subset>)>>,
 }
 
+/// Where a glyph name is: at a range of the clear text or of the encoding
+/// file, or StandardEncoding's for the code.
+#[derive(Clone, Copy)]
+enum NamePlace {
+    Clear(u32, u32),
+    Encoding(u32, u32),
+    Standard,
+}
+
 /// from_font_file's reading of the program, as byte ranges of the clear
 /// text (or, for a glyph name from the encoding file, of that file).
 struct ParsedProgram {
@@ -72,7 +81,7 @@ struct ParsedProgram {
     bbox: [f64; 4],
     italic_angle: f64,
     stem_v: f64,
-    names: [Option<(bool, u32, u32)>; 256],
+    names: [Option<NamePlace>; 256],
     encoding_name: Option<(u32, u32)>,
 }
 
@@ -270,10 +279,11 @@ impl<'a> Type1Font<'a> {
         let parsed = held.parsed.as_ref().unwrap();
         let in_clear = |(start, end): (u32, u32)| &clear[start as usize..end as usize];
         let mut names = [None; 256];
-        for (slot, place) in names.iter_mut().zip(&parsed.names) {
-            *slot = place.map(|(from_encoding, start, end)| match (from_encoding, encoding) {
-                (true, Some(text)) => &text[start as usize..end as usize],
-                _ => in_clear((start, end)),
+        for (code, (slot, place)) in names.iter_mut().zip(&parsed.names).enumerate() {
+            *slot = place.and_then(|place| match place {
+                NamePlace::Clear(start, end) => Some(in_clear((start, end))),
+                NamePlace::Encoding(start, end) => encoding.map(|text| &text[start as usize..end as usize]),
+                NamePlace::Standard => super::subset::standard_encoding(code as u8),
             });
         }
         let name = in_clear(parsed.name);
@@ -329,8 +339,11 @@ impl<'a> Type1Font<'a> {
             .ok_or(FontResourceError::InvalidPfb)?;
         let italic_angle = after("/ItalicAngle").and_then(|rest| number(rest.first()?)).unwrap_or(0.0).round();
         let mut names: [Option<&str>; 256] = [None; 256];
+        let standard = encoding.is_none() && words.windows(3).any(|window| matches!(window, ["/Encoding", "StandardEncoding", "def"]));
         match encoding {
             Some(text) => encoding_vector(text, &mut names)?,
+            // The font's own encoding by its name: `places` has the names.
+            None if standard => {}
             None => {
                 // dup <code> /<name> put, where a name also ends the
                 // number before it ("dup 0/uni7D00 put", FontForge).
@@ -367,13 +380,16 @@ impl<'a> Type1Font<'a> {
             *place = name.map(|name| match encoding {
                 Some(text) if within(name, text) => {
                     let (start, end) = offset(name, text);
-                    (true, start, end)
+                    NamePlace::Encoding(start, end)
                 }
                 _ => {
                     let (start, end) = offset(name, clear);
-                    (false, start, end)
+                    NamePlace::Clear(start, end)
                 }
             });
+        }
+        if standard {
+            places = std::array::from_fn(|code| super::subset::standard_encoding(code as u8).map(|_| NamePlace::Standard));
         }
         let encoding_name = encoding.and_then(|text| {
             let before = &text[..text.find('[')?];

@@ -490,7 +490,7 @@ pub(crate) fn md5(input: &[u8]) -> [u8; 16] {
 }
 
 /// Adobe StandardEncoding, which `seac` names its parts by.
-fn standard_encoding(code: u8) -> Option<&'static str> {
+pub(super) fn standard_encoding(code: u8) -> Option<&'static str> {
     const LOW: [&str; 95] = [
         "space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand", "quoteright", "parenleft", "parenright",
         "asterisk", "plus", "comma", "hyphen", "period", "slash", "zero", "one", "two", "three", "four", "five", "six", "seven",
