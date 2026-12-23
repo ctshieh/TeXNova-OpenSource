@@ -38,11 +38,21 @@ pub(crate) fn write(
     fonts: &[Type1Font<'_>],
     document: &crate::pdf::Document,
 ) -> Result<Vec<u8>, PdfError> {
-    let interp = interpret(pages, fonts, Some(&document.settings))?;
+    // Before NTPF 1.6 the record only restated the color stacks.
+    let page_start = !document.xetex_page_attr;
+    let mut page_attrs = Vec::new();
+    if document.xetex_page_attr {
+        for (index, page) in range.clone().zip(&pages[range.clone()]) {
+            let source = page.pdf.as_ref().map_or(&[][..], |pdf| &pdf.page_attr);
+            let attr = super::pageattr::PageAttr::parse(source, document.settings.objects.len());
+            page_attrs.push(attr.map_err(|what| PdfError::Protocol(format!("page {index}: pageattr: {what}")))?);
+        }
+    }
+    let interp = interpret(pages, fonts, Some(&document.settings), page_start)?;
     // The job's objects, links, destinations, outlines and images, as the
     // pdfTeX-mode writer writes them.
     let prelude = crate::pdf::xetex_records(pages, &interp, range.clone(), document)?;
-    super::doc::write_document(&interp, &glyph_list(), range, Some(&document.settings.clock), prelude.as_ref())
+    super::doc::write_document(&interp, &glyph_list(), range, Some(&document.settings.clock), prelude.as_ref(), &page_attrs)
         .map_err(|(font, reason)| PdfError::NativeFontFile { font, reason })
 }
 
@@ -50,7 +60,7 @@ pub(crate) fn write(
 /// after a character are where its set_char leaves them by the TFM's
 /// fix_word width (sqxfw), which can be a scaled point from TeX's own,
 /// until the pop that ends its box.
-pub(crate) fn interpret(pages: &[Page<'_>], fonts: &[Type1Font<'_>], settings: Option<&crate::expand::PdfSettings>) -> Result<Interp, PdfError> {
+pub(crate) fn interpret(pages: &[Page<'_>], fonts: &[Type1Font<'_>], settings: Option<&crate::expand::PdfSettings>, page_start: bool) -> Result<Interp, PdfError> {
     let mut tfm: Vec<TfmFace> = Vec::new();
     let mut tfm_index: HashMap<usize, usize> = HashMap::new();
     for resource in fonts {
@@ -89,7 +99,7 @@ pub(crate) fn interpret(pages: &[Page<'_>], fonts: &[Type1Font<'_>], settings: O
     // pdfTeX's color stacks, carried from page to page.
     let mut stacks = settings.map(crate::pdf::ColorStacks::new);
     for page in pages {
-        let ops = collect(page, &tfm, &tfm_index, &mut native, &mut native_index, settings, stacks.as_mut())?;
+        let ops = collect(page, &tfm, &tfm_index, &mut native, &mut native_index, settings, stacks.as_mut(), page_start)?;
         interp.page(&ops, &tfm, &native);
     }
     Ok(interp)
@@ -107,6 +117,7 @@ fn collect<'m>(
     native_index: &mut HashMap<usize, usize>,
     settings: Option<&crate::expand::PdfSettings>,
     mut stacks: Option<&mut crate::pdf::ColorStacks>,
+    page_start: bool,
 ) -> Result<Vec<Op<'m>>, PdfError> {
     use crate::native_font::d2fix;
     // hlist_out and vlist_out push and pop every box inside the page.
@@ -117,7 +128,7 @@ fn collect<'m>(
     let mut drift = 0i32;
     let mut ops = Vec::with_capacity(page.marks().len());
     // pdf_out_colorstack_startpage, at the page's origin (a PDF page's).
-    if let Some(stacks) = stacks.as_deref().filter(|_| page.pdf.is_some()) {
+    if let Some(stacks) = stacks.as_deref().filter(|_| page_start && page.pdf.is_some()) {
         for (text, mode) in stacks.page_start() {
             ops.push(Op::Literal { at: None, mode, text });
         }

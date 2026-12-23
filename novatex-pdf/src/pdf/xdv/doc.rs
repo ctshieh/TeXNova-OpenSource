@@ -904,6 +904,7 @@ pub(crate) fn write_document(
     range: std::ops::Range<usize>,
     clock: Option<&crate::clock::JobClock>,
     prelude: Option<&Prelude>,
+    page_attrs: &[super::pageattr::PageAttr],
 ) -> Result<Vec<u8>, (String, &'static str)> {
     let mut pdf = match prelude {
         Some(prelude) => Writer::with_prefix(prelude.data.clone(), &prelude.offsets),
@@ -985,7 +986,8 @@ pub(crate) fn write_document(
         let mut dict = Dict::new();
         dict.set("Type", Obj::name("Page"));
         dict.set("Parent", Obj::Ref(pages_ref));
-        if page.media_box != media {
+        let attr = page_attrs.get(index);
+        if page.media_box != media && !attr.is_some_and(|attr| attr.media_box) {
             dict.set("MediaBox", media_box(&page.media_box));
         }
         dict.set("Resources", Obj::Ref(resources_ref));
@@ -994,7 +996,7 @@ pub(crate) fn write_document(
             dict.set("Annots", Obj::Array(written.annots.iter().map(|&annot| Obj::Ref(annot)).collect()));
         }
         let page_ref = written.map_or_else(|| pdf.alloc(), |written| written.object);
-        pdf.object(page_ref, &Obj::Dict(dict));
+        write_with(&mut pdf, page_ref, &Obj::Dict(dict), attr.map_or(&[], |attr| &attr.text));
         kids.push(Obj::Ref(page_ref));
     }
     let mut pages = Dict::new();

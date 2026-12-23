@@ -68,6 +68,12 @@ impl Marks {
         self
     }
 
+    pub(crate) fn special(&mut self, text: &[u8]) -> &mut Self {
+        self.count += 1;
+        self.out.u8(3).u32(0).u32(0).bytes(text);
+        self
+    }
+
     pub(crate) fn literal(&mut self, h: i32, v: i32, text: &[u8]) -> &mut Self {
         self.count += 1;
         self.out.u8(4).u32(h as u32).u32(v as u32).u8(1).u8(0).bytes(text);

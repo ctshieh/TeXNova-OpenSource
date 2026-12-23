@@ -1123,3 +1123,132 @@ fn malformed_whatsits_are_errors() {
         fuzz(&job, 2000);
     }
 }
+
+// PAGE's `pageattr` in XeTeX mode.
+
+/// An optional record of page `index` with this `pageattr`; its other
+/// fields hold what no page has.
+fn page_record(w: &mut Writer, index: u32, attr: Option<&[u8]>) {
+    match attr {
+        Some(attr) => w.u8(1).u32(index << 30).u32(7).u32(u32::MAX).u32(1).bytes(attr).bytes(b"no resources ("),
+        None => w.u8(0),
+    };
+}
+
+/// A XeTeX job of A5 pages of a red rule, the color set by page 0's color
+/// stack and carried on; `pages` are the records' texts.
+fn attr_job(minor: u16, pages: &[Option<&[u8]>]) -> Job {
+    let mut job = Job::new(minor);
+    job.settings(Settings::default());
+    let at = job.messages.iter().position(|(kind, _)| *kind == wire::SETTINGS).unwrap();
+    job.messages[at].1[0] = 1;
+    let mut w = Writer::default();
+    w.u32(1).u8(1).u8(1).bytes(b"<< /A 1 >>").u8(0).bytes(b"");
+    job.send(wire::OBJECT, w);
+    for (index, attr) in pages.iter().enumerate() {
+        let mut marks = Marks::default();
+        marks.special(b"pdf:pagesize width 420bp height 595bp");
+        if index == 0 {
+            whatsit(&mut marks, 0, 0, |w| {
+                w.u8(2).u32(0).u8(0).bytes(b"1 0 0 rg");
+            });
+        }
+        marks.rule(0, 50 * PT, 20 * PT, 10 * PT);
+        let mut w = Writer::default();
+        w.u32(index as u32).u32(0).u32(0);
+        page_record(&mut w, index as u32, *attr);
+        w.u32(marks.count()).out.extend_from_slice(marks.bytes());
+        w.u32(0);
+        job.send(wire::PAGE, w);
+    }
+    job.render(0, 0, pages.len() as u32);
+    job
+}
+
+/// Each page's object, without its references to others, and content.
+fn pages_of(pdf: &[u8]) -> Vec<(String, String)> {
+    use crate::pdf::reader::{decode_stream, write_object, Obj, PdfFile};
+    let file = PdfFile::parse(pdf.to_vec().into()).unwrap();
+    let pages = file.pages().unwrap();
+    pages
+        .iter()
+        .map(|page| {
+            let mut entries: Vec<String> = Vec::new();
+            for (key, value) in &page.dict.0 {
+                if [&b"Parent"[..], b"Resources", b"Contents"].contains(&&**key) {
+                    continue;
+                }
+                let mut text = Vec::new();
+                write_object(value, &mut text, &mut |number, _| number as usize);
+                entries.push(format!("/{} {}", String::from_utf8_lossy(key), String::from_utf8_lossy(&text)));
+            }
+            entries.sort();
+            let contents = match page.dict.get(b"Contents").unwrap() {
+                Obj::Array(items) => items.to_vec(),
+                one => vec![one.clone()],
+            };
+            let mut content = Vec::new();
+            for part in contents {
+                let Obj::Stream(dict, raw) = file.resolve(&part).unwrap() else { panic!("no stream") };
+                content.extend(decode_stream(&dict, &raw, Some(&file)).unwrap());
+            }
+            (entries.join(" "), String::from_utf8_lossy(&content).into_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn page_entries_go_into_the_page_object() {
+    let plain = pages_of(&attr_job(6, &[None, None]).pdf());
+    assert_eq!(plain[0].0, "/Type /Page");
+    let group = b"/Group << /S /Transparency /CS /DeviceRGB /I true >> /Own 1 0 R /Not 900000 0 R";
+    let got = pages_of(&attr_job(6, &[Some(b"/Rotate 90 /Type /X /Annots [] /Rotate 270"), Some(group)]).pdf());
+    assert_eq!(got[0].0, "/Rotate 270 /Type /Page");
+    assert!(got[1].0.contains("/S /Transparency") && got[1].0.contains("/Own 1 0 R") && got[1].0.contains("/Not null"), "{}", got[1].0);
+    // One /MediaBox, the job's.
+    let pdf = attr_job(6, &[None, Some(b"/MediaBox [0 0 100 200]")]).pdf();
+    let page = &pages_of(&pdf)[1].0;
+    assert!(page.matches("/MediaBox").count() == 1 && page.contains("100 200"), "{page}");
+}
+
+/// The record changes no page's content: not its colors, not its paper.
+#[test]
+fn page_entries_change_no_color() {
+    let contents = |minor: u16, attrs: &[Option<&[u8]>]| pages_of(&attr_job(minor, attrs).pdf()).into_iter().map(|page| page.1).collect::<Vec<_>>();
+    let plain = contents(6, &[None, None, None]);
+    assert!(plain[0].contains("1 0 0 rg") && !plain[1].contains("1 0 0 rg"), "{plain:?}");
+    let rotate: Option<&[u8]> = Some(b"/Rotate 90");
+    assert_eq!(contents(6, &[rotate, rotate, rotate]), plain);
+    assert_eq!(contents(6, &[None, rotate, Some(b"")]), plain);
+    // An empty text gives the bytes of a page without the record.
+    assert!(attr_job(6, &[None, Some(b" ")]).pdf() == attr_job(6, &[None, None]).pdf());
+    // Up to 1.5 the record restates the color and is not read.
+    assert_eq!(contents(5, &[None, None, None]), plain);
+    let old = attr_job(5, &[None, Some(b"/Rotate ((")]).pdf();
+    assert!(pages_of(&old)[1].1.contains("1 0 0 rg") && pages_of(&old)[1].0 == "/Type /Page");
+}
+
+#[test]
+fn malformed_page_entries_are_errors() {
+    for attr in [&b"/Rotate"[..], b">> endobj", b"/A (", b"90", b"/A [ /B"] {
+        let (code, message) = error(&attr_job(6, &[None, Some(attr)]));
+        assert!(code == 14 && message.contains("page 1: pageattr"), "{code} {message}");
+    }
+    fuzz(&attr_job(6, &[Some(b"/Rotate 90 /Group << /S /Transparency /I [true (a) <41>] >>"), Some(b"/A 1 0 R % x")]), 3000);
+}
+
+/// `pdf:put @thispage` as the XDV driver writes it.
+#[test]
+#[ignore = "needs TeX Live"]
+fn page_entries_as_the_xdv_driver_writes_them() {
+    let dir = work_dir("pageattr");
+    let attr = "/Rotate 90 /Tabs /S /Group << /S /Transparency /CS /DeviceRGB /I true >>";
+    let page = |special: &str| format!("\\shipout\\hbox{{\\special{{pdf:pagesize width 420bp height 595bp}}{special}\\vrule width20pt height10pt}}");
+    let put = format!("\\special{{pdf:put @thispage << {attr} >>}}");
+    std::fs::write(dir.join("t.tex"), format!("\\catcode`\\{{=1 \\catcode`\\}}=2 \\batchmode {}{}\\end\n", page(&put), page(""))).unwrap();
+    run(&dir, "xetex", &["-ini", "-etex", "-no-pdf", "-interaction=batchmode", "t.tex"]);
+    run(&dir, "xdvipdfmx", &["-q", "-o", "t.pdf", "t.xdv"]);
+    let want = pages_of(&std::fs::read(dir.join("t.pdf")).unwrap());
+    let got = pages_of(&attr_job(6, &[Some(attr.as_bytes()), None]).pdf());
+    assert_eq!(want.iter().map(|page| &page.0).collect::<Vec<_>>(), got.iter().map(|page| &page.0).collect::<Vec<_>>());
+}

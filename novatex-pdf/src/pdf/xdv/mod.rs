@@ -12,6 +12,7 @@ pub(crate) mod dev;
 pub(crate) mod doc;
 pub(crate) mod gen2;
 pub(crate) mod obj;
+pub(crate) mod pageattr;
 pub(crate) mod read;
 pub(crate) mod sfnt;
 pub(crate) mod specials;
@@ -180,7 +181,7 @@ mod tests {
             .collect();
         let lists: Vec<&str> = lists.iter().map(String::as_str).collect();
         let agl = super::agl::GlyphList::new(&lists);
-        super::doc::write_document(&interp, &agl, 0..interp.pages.len(), None, None).unwrap()
+        super::doc::write_document(&interp, &agl, 0..interp.pages.len(), None, None, &[]).unwrap()
     }
 
     /// Every page's paper, for the paper-size fixtures run through

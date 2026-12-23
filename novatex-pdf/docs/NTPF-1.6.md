@@ -74,6 +74,29 @@ of bitmaps, counted once for each name: ERROR 6.
 The font written is pdfTeX's Type 3 font in mode 0 (`/a49`, FontMatrix with
 5 decimals) and the XDV driver's in mode 1 (`/x31`); it has no /ToUnicode.
 
+## 3. PAGE's `pageattr` in XeTeX mode
+
+PAGE's optional record (page width, page height, h origin, v origin,
+`pageattr bytes`, `pageresources bytes`) in an engine 1 job:
+
+- The entries of `pageattr` go into the page object. The other five fields
+  are ignored, whatever they hold: the paper is still that of the page's
+  specials.
+- `pageattr` is PDF source, `/Key value` pairs. `/Type`, `/Parent`,
+  `/Contents`, `/Resources` and `/Annots` are left out. `/MediaBox` takes
+  the place of the backend's. Of a key given twice the last value counts;
+  `#xx` in names is read first.
+- `n 0 R` is the job's object n; a number the job has no object for, and a
+  generation other than 0, become `null`.
+- It changes nothing else: a page's content is the same with and without
+  the record. (Up to 1.5 the record is not read, but the color stacks are
+  restated at the start of its page.)
+- `pdf:put @thispage` as a mark is ignored, as before.
+
+Errors: a text that is not such pairs, is longer than 2^20 bytes or nests
+arrays and dictionaries more than 64 deep: ERROR 14. Only the pages a
+RENDER writes are read.
+
 ## Every minor version
 
 - A virtual font's character in a form is drawn as on a page (it was

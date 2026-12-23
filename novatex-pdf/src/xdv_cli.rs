@@ -68,5 +68,5 @@ pub fn xdv_file_to_pdf(xdv: &[u8]) -> Result<Vec<u8>, String> {
         .collect();
     let lists: Vec<&str> = lists.iter().map(String::as_str).collect();
     let agl = crate::pdf::xdv::agl::GlyphList::new(&lists);
-    crate::pdf::xdv::doc::write_document(&interp, &agl, 0..interp.pages.len(), None, None).map_err(|(font, reason)| format!("{font}: {reason}"))
+    crate::pdf::xdv::doc::write_document(&interp, &agl, 0..interp.pages.len(), None, None, &[]).map_err(|(font, reason)| format!("{font}: {reason}"))
 }
