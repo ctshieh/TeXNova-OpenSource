@@ -55,7 +55,9 @@ Both render modes.
     pixel's row, up positive: the PK file's vertical offset.
   - An empty character has width 0 and height 0.
   - The order is the PK file's: pdfTeX writes the glyphs in it.
-  - At most 256 glyphs, each code once; width and height at most 32767;
+  - Of a code given twice the last glyph counts, as in both drivers
+    (mathx10's PK file has such a code).
+  - At most 256 glyphs; width and height at most 32767;
     `left` and `top` from -2^20 to 2^20; the blob ends with the last row.
 - Widths are the FONT's, none of the PK file's are needed.
 - A character shown that the blob lacks is an empty glyph of the FONT's

@@ -69,13 +69,12 @@ impl BitmapFont {
         if count > 256 {
             return Err(format!("{count} glyphs"));
         }
-        let mut glyphs = Vec::with_capacity(count as usize);
-        let mut seen = [false; 256];
+        let mut glyphs: Vec<BitmapGlyph> = Vec::with_capacity(count as usize);
+        // mathx10's PK file has a character twice; both drivers draw the
+        // last one.
+        let mut seen = [None; 256];
         for _ in 0..count {
             let [code] = r.take::<1>()?;
-            if std::mem::replace(&mut seen[usize::from(code)], true) {
-                return Err(format!("character {code} twice"));
-            }
             let (width, height) = (r.u32()?, r.u32()?);
             let (left, top) = (r.u32()? as i32, r.u32()? as i32);
             if width > MAX_SIDE || height > MAX_SIDE || (width == 0) != (height == 0) {
@@ -91,8 +90,10 @@ impl BitmapFont {
                 return Err("the bitmaps end early".to_owned());
             }
             r.at = end;
+            seen[usize::from(code)] = Some(glyph.at);
             glyphs.push(glyph);
         }
+        glyphs.retain(|glyph| seen[usize::from(glyph.code)] == Some(glyph.at));
         if r.at != data.len() {
             return Err("bytes after the last bitmap".to_owned());
         }

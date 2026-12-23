@@ -171,6 +171,11 @@ fn operators(stream: &str) -> Vec<String> {
                 while bytes[i] != b')' {
                     if bytes[i] == b'\\' {
                         i += 1;
+                        if let Some(code) = stream.get(i..i + 3).and_then(|code| u8::from_str_radix(code, 8).ok()) {
+                            hex.push_str(&format!("{code:02X}"));
+                            i += 3;
+                            continue;
+                        }
                     }
                     hex.push_str(&format!("{:02X}", bytes[i]));
                     i += 1;
@@ -525,6 +530,9 @@ const BITMAP_LINES: &[(&str, f64, &str)] = &[
     ("ifsym10", 10.0, "0DHb"),
     ("ccsl10", 20.0, "BCh"),
     ("skull", 40.0, "A"),
+    ("matha10", 10.0, "ABa"),
+    ("mathb10", 12.0, "ABa"),
+    ("mathx10", 10.0, "AB a"),
 ];
 
 /// Each of BITMAP_LINES on a baseline of its own, as TeX's boxes and marks.
@@ -541,7 +549,7 @@ fn bitmap_document(job: &mut Job) -> (String, Marks) {
         send_bitmaps(job, id, 600, 100 + id);
         let command = (b'a' + index as u8) as char;
         tex.push_str(&format!("\\font\\f{command}={name} at {size}sp "));
-        let set: String = line.chars().map(|c| format!("{c}\\kern0pt")).collect();
+        let set: String = line.chars().map(|c| format!("\\char{}\\kern0pt", c as u32)).collect();
         let top = 30 * (index as i32 + 1);
         // Side by side below the large sizes, so all fit the page.
         lines.push_str(&format!("\\hbox to0pt{{\\raise-{top}pt\\hbox{{\\f{command} {set}}}\\hss}}"));
@@ -636,7 +644,8 @@ fn bitmap_fonts_as_the_xdv_driver_writes_them() {
     let (body, marks) = bitmap_document(&mut job);
     std::fs::write(dir.join("t.tex"), format!("\\catcode`\\{{=1 \\catcode`\\}}=2 \\batchmode {body}\\end\n")).unwrap();
     run(&dir, "xetex", &["-ini", "-etex", "-no-pdf", "-interaction=batchmode", "t.tex"]);
-    run(&dir, "xdvipdfmx", &["-q", "-o", "t.pdf", "t.xdv"]);
+    // Without the map files and programs: mathabx has Type 1 programs too.
+    run(&dir, "sh", &["-c", "TEXFONTMAPS=. T1FONTS=. xdvipdfmx -q -o t.pdf t.xdv"]);
     let want = std::fs::read(dir.join("t.pdf")).unwrap();
     let mut w = Writer::default();
     w.u32(0).u32(0).u32(0).u8(0);
@@ -935,6 +944,21 @@ fn a_bitmap_font_is_a_type_3_font() {
     assert!(fonts.contains("/FontBBox [-3 -5 11 1 ]"), "{fonts}");
 }
 
+/// Of a code given twice the last glyph counts.
+#[test]
+fn a_character_sent_twice() {
+    let c = (b'C', 1, 1, -3, -4, vec![true]);
+    let first = (b'A', 1, 1, 0, 0, vec![true]);
+    let last = (b'A', 3, 1, 1, 1, vec![true; 3]);
+    for xetex in [false, true] {
+        let pdf = |glyphs: &[Bitmap]| bitmap_job(6, xetex, 600, &bitmap_blob(glyphs)).pdf();
+        assert!(pdf(&[first.clone(), c.clone(), last.clone()]) == pdf(&[c.clone(), last.clone()]));
+        // An empty one too: the character has no bitmap.
+        let empty = (b'A', 0, 0, 0, 0, Vec::new());
+        assert!(pdf(&[first.clone(), c.clone(), empty]) == pdf(&[c.clone()]));
+    }
+}
+
 /// Spare bits do not reach the PDF.
 #[test]
 fn spare_bits_are_cleared() {
@@ -968,10 +992,6 @@ fn malformed_bitmaps_are_errors() {
             cases.push((600, changed(at, value)));
         }
     }
-    // B named A as well.
-    let mut twice = good.clone();
-    twice[4 + 17 + 4] = b'A';
-    cases.push((600, twice));
     for xetex in [false, true] {
         for (dpi, blob) in &cases {
             let (code, message) = error(&bitmap_job(6, xetex, *dpi, blob));
