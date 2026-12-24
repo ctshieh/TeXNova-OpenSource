@@ -283,6 +283,28 @@ impl Drop for Level {
     }
 }
 
+/// The most bytes one cross-reference or object stream unpacks to, and all
+/// of a file's together: a file of 100 MB has a few of them, of less than
+/// a megabyte each.
+const MAX_STRUCTURE: usize = 1 << 28;
+const MAX_STRUCTURES: usize = 1 << 32;
+/// The bytes of unpacked object streams kept for their other objects.
+const KEPT_STREAMS: usize = 1 << 27;
+
+/// The most entries of a cross-reference table (ISO 32000-1, Annex C, has
+/// 2^23 objects).
+const MAX_ENTRIES: usize = 1 << 24;
+
+const TOO_LONG: ReadError = ReadError("a compressed stream unpacks to more than 2 GiB and 100 times its size");
+const STRUCTURE_TOO_LONG: ReadError = ReadError("the file's object or cross-reference streams unpack to too much data");
+
+/// An unpacked object stream: where each of its objects starts.
+#[derive(Debug)]
+struct ObjectStream {
+    data: Vec<u8>,
+    starts: Vec<usize>,
+}
+
 /// The most nodes of a page tree; one can name its kids again and again.
 const MAX_NODES: usize = 1 << 20;
 
@@ -366,7 +388,7 @@ impl Parser<'_, '_> {
                     let end = match declared {
                         Some(length)
                             if length >= 0
-                                && start + length as usize <= data.len()
+                                && length as usize <= data.len().saturating_sub(start)
                                 && find(&data[start + length as usize..], b"endstream")
                                     .is_some_and(|at| at < 64) =>
                         {
@@ -421,6 +443,12 @@ pub(crate) struct PdfFile {
     entries: HashMap<u32, Entry>,
     trailer: Dict,
     cache: std::sync::Mutex<HashMap<u32, Obj>>,
+    /// The object streams unpacked last, and their size.
+    streams: std::sync::Mutex<(HashMap<u32, Arc<ObjectStream>>, usize)>,
+    /// What the file's structure has unpacked to so far.
+    unpacked: std::sync::atomic::AtomicUsize,
+    /// A limit was met: what was read since may lack objects.
+    over: std::sync::OnceLock<ReadError>,
 }
 
 /// A page with its inherited attributes resolved.
@@ -452,11 +480,66 @@ impl PdfFile {
             entries: HashMap::new(),
             trailer: Dict::default(),
             cache: Default::default(),
+            streams: Default::default(),
+            unpacked: Default::default(),
+            over: Default::default(),
         };
         if file.read_xref().is_err() || file.trailer.get(b"Root").is_none() {
+            // Without what a cross-reference stream over the limits says.
+            file.over = Default::default();
             file.reconstruct()?;
         }
+        file.within_limits()?;
         Ok(file)
+    }
+
+    /// An error when a compressed stream of the file was not read for its
+    /// size, perhaps behind something that then counted as missing.
+    pub(crate) fn within_limits(&self) -> Result<()> {
+        self.over.get().map_or(Ok(()), |error| Err(error.clone()))
+    }
+
+    /// Unpacks a cross-reference or object stream.
+    fn structure(&self, dict: &Dict, raw: &[u8], file: Option<&PdfFile>) -> Result<Vec<u8>> {
+        use std::sync::atomic::Ordering;
+        let most = MAX_STRUCTURE.min(MAX_STRUCTURES - self.unpacked.load(Ordering::Relaxed).min(MAX_STRUCTURES));
+        let data = decode_within(dict, raw, file, most).map_err(|error| if error == TOO_LONG { STRUCTURE_TOO_LONG } else { error });
+        if data == Err(STRUCTURE_TOO_LONG) {
+            let _ = self.over.set(STRUCTURE_TOO_LONG);
+        }
+        let data = data?;
+        self.unpacked.fetch_add(data.len(), Ordering::Relaxed);
+        Ok(data)
+    }
+
+    fn object_stream(&self, number: u32) -> Result<Arc<ObjectStream>> {
+        if let Some(stream) = self.streams.lock().unwrap().0.get(&number) {
+            return Ok(stream.clone());
+        }
+        let Obj::Stream(dict, raw) = self.object(number)? else {
+            return Err(ReadError("object stream expected"));
+        };
+        let data = self.structure(&dict, &raw, Some(self))?;
+        let integer = |key: &[u8]| match dict.get(key) {
+            Some(Obj::Int(value)) => usize::try_from(*value).unwrap_or(usize::MAX),
+            _ => 0,
+        };
+        let (count, first) = (integer(b"N"), integer(b"First"));
+        let mut lexer = Lexer { data: &data, pos: 0 };
+        let mut starts = Vec::new();
+        while starts.len() < count {
+            let Ok(Token::Obj(Obj::Int(_))) = lexer.token() else { break };
+            let Ok(Token::Obj(Obj::Int(relative))) = lexer.token() else { break };
+            starts.push(first.saturating_add(usize::try_from(relative).unwrap_or(usize::MAX)));
+        }
+        let stream = Arc::new(ObjectStream { data, starts });
+        let mut kept = self.streams.lock().unwrap();
+        if kept.1 + stream.data.len() > KEPT_STREAMS {
+            *kept = Default::default();
+        }
+        kept.1 += stream.data.len();
+        kept.0.insert(number, stream.clone());
+        Ok(stream)
     }
 
     fn read_xref(&mut self) -> Result<()> {
@@ -508,7 +591,7 @@ impl PdfFile {
                         let Token::Obj(Obj::Int(count)) = lexer.token()? else {
                             return Err(ReadError("bad xref subsection"));
                         };
-                        for number in start..start + count {
+                        for number in start..start.saturating_add(count) {
                             let Token::Obj(Obj::Int(position)) = lexer.token()? else {
                                 return Err(ReadError("bad xref entry"));
                             };
@@ -540,12 +623,12 @@ impl PdfFile {
             let Obj::Stream(dict, raw) = parser.object()? else {
                 return Err(ReadError("bad xref stream"));
             };
-            let decoded = decode_stream(&dict, &raw, None)?;
+            let decoded = self.structure(&dict, &raw, None)?;
             let widths: Vec<usize> = match dict.get(b"W") {
                 Some(Obj::Array(items)) => items.iter().map(|item| item.number().unwrap_or(0.0) as usize).collect(),
                 _ => return Err(ReadError("xref stream without /W")),
             };
-            if widths.len() != 3 {
+            if widths.len() != 3 || widths.iter().any(|&width| width > 8) {
                 return Err(ReadError("bad /W"));
             }
             let size = match dict.get(b"Size") {
@@ -560,8 +643,11 @@ impl PdfFile {
             let mut rows = decoded.chunks_exact(row.max(1));
             for pair in index.chunks(2) {
                 let [start, count] = pair else { break };
-                for number in *start..start + count {
+                for number in *start..start.saturating_add(*count) {
                     let Some(entry) = rows.next() else { break };
+                    if self.entries.len() >= MAX_ENTRIES {
+                        return Err(ReadError("too many objects"));
+                    }
                     let field = |from: usize, width: usize, default: u64| {
                         if width == 0 {
                             default
@@ -656,29 +742,9 @@ impl PdfFile {
                 parser.object()?
             }
             Some(&Entry::Compressed { stream, index }) => {
-                let Obj::Stream(dict, raw) = self.object(stream)? else {
-                    return Err(ReadError("object stream expected"));
-                };
-                let decoded = decode_stream(&dict, &raw, Some(self))?;
-                let count = match dict.get(b"N") {
-                    Some(Obj::Int(n)) => *n as usize,
-                    _ => 0,
-                };
-                let first = match dict.get(b"First") {
-                    Some(Obj::Int(n)) => *n as usize,
-                    _ => 0,
-                };
-                let mut lexer = Lexer { data: &decoded, pos: 0 };
-                let mut offset = None;
-                for position in 0..count {
-                    let Token::Obj(Obj::Int(_)) = lexer.token()? else { break };
-                    let Token::Obj(Obj::Int(relative)) = lexer.token()? else { break };
-                    if position == index as usize {
-                        offset = Some(relative as usize);
-                    }
-                }
-                let offset = offset.ok_or(ReadError("object not in its stream"))?;
-                let mut parser = Parser { lexer: Lexer { data: &decoded, pos: first + offset }, file: Some(self) };
+                let stream = self.object_stream(stream)?;
+                let start = *stream.starts.get(index as usize).ok_or(ReadError("object not in its stream"))?;
+                let mut parser = Parser { lexer: Lexer { data: &stream.data, pos: start.min(stream.data.len()) }, file: Some(self) };
                 parser.object()?
             }
         };
@@ -852,6 +918,15 @@ struct Inherited {
 /// A stream's data with its filters applied. Supports FlateDecode (with
 /// PNG and TIFF predictors), ASCIIHexDecode and ASCII85Decode.
 pub(crate) fn decode_stream(dict: &Dict, raw: &[u8], file: Option<&PdfFile>) -> Result<Vec<u8>> {
+    let data = decode_within(dict, raw, file, inflate::limit(raw.len()));
+    if let (Some(file), Err(TOO_LONG)) = (file, &data) {
+        let _ = file.over.set(TOO_LONG);
+    }
+    data
+}
+
+/// Decodes a stream; no step may give more than `most` bytes.
+fn decode_within(dict: &Dict, raw: &[u8], file: Option<&PdfFile>, most: usize) -> Result<Vec<u8>> {
     let resolve = |object: &Obj| match file {
         Some(file) => file.resolve(object).unwrap_or(Obj::Null),
         None => object.clone(),
@@ -873,7 +948,10 @@ pub(crate) fn decode_stream(dict: &Dict, raw: &[u8], file: Option<&PdfFile>) -> 
         };
         data = match name.as_ref() {
             b"FlateDecode" | b"Fl" => {
-                let inflated = inflate::inflate_zlib(&data, true).map_err(|_| ReadError("bad flate data"))?;
+                let inflated = inflate::inflate_zlib(&data, true, most).map_err(|error| match error {
+                    inflate::InflateError::TooLong => TOO_LONG,
+                    inflate::InflateError::Damaged => ReadError("bad flate data"),
+                })?;
                 match parameters.get(index) {
                     Some(Obj::Dict(parameters)) => predict(inflated, parameters)?,
                     _ => inflated,
@@ -891,6 +969,9 @@ pub(crate) fn decode_stream(dict: &Dict, raw: &[u8], file: Option<&PdfFile>) -> 
             b"ASCII85Decode" | b"A85" => ascii85(&data),
             _ => return Err(ReadError("unsupported filter")),
         };
+        if data.len() > most {
+            return Err(TOO_LONG);
+        }
     }
     Ok(data)
 }
@@ -936,8 +1017,10 @@ fn predict(data: Vec<u8>, parameters: &Dict) -> Result<Vec<u8>> {
     let colors = integer(b"Colors", 1).max(1) as usize;
     let bits = integer(b"BitsPerComponent", 8).max(1) as usize;
     let columns = integer(b"Columns", 1).max(1) as usize;
+    // A row longer than the data and 1 MiB is no row of it.
+    let row = colors.checked_mul(bits).and_then(|pixel| pixel.checked_mul(columns)).map(|row| row.div_ceil(8));
+    let row = row.filter(|&row| row <= data.len().max(1 << 20)).ok_or(ReadError("bad predictor"))?;
     let pixel = (colors * bits).div_ceil(8);
-    let row = (colors * bits * columns).div_ceil(8);
     if predictor == 2 {
         // TIFF predictor 2, for 8-bit components.
         let mut out = data;
@@ -950,26 +1033,27 @@ fn predict(data: Vec<u8>, parameters: &Dict) -> Result<Vec<u8>> {
         }
         return Ok(out);
     }
-    Ok(png_unfilter(&data, row, pixel))
+    Ok(png_unfilter(data, row, pixel))
 }
 
-/// PNG row filters (each row starts with its filter type).
-pub(crate) fn png_unfilter(data: &[u8], row: usize, pixel: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    let mut previous = vec![0u8; row];
-    for chunk in data.chunks(row + 1) {
-        let Some((&kind, line)) = chunk.split_first() else { break };
-        let mut current = line.to_vec();
-        current.resize(row, 0);
-        for index in 0..row {
-            let left = if index >= pixel { current[index - pixel] } else { 0 };
-            let up = previous[index];
-            let up_left = if index >= pixel { previous[index - pixel] } else { 0 };
+/// PNG row filters (each row starts with its filter type); a last row
+/// that ends early goes on with zeros. Done in the data's own memory.
+pub(crate) fn png_unfilter(mut data: Vec<u8>, row: usize, pixel: usize) -> Vec<u8> {
+    let rows = data.len().div_ceil(row + 1);
+    data.resize(rows * (row + 1), 0);
+    for index in 0..rows {
+        let (from, to) = (index * (row + 1), index * row);
+        let kind = data[from];
+        data.copy_within(from + 1..from + 1 + row, to);
+        for at in to..to + row {
+            let left = if at - to >= pixel { data[at - pixel] } else { 0 };
+            let up = if index > 0 { data[at - row] } else { 0 };
             let add = match kind {
                 1 => left,
                 2 => up,
                 3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
                 4 => {
+                    let up_left = if index > 0 && at - to >= pixel { data[at - row - pixel] } else { 0 };
                     let p = i16::from(left) + i16::from(up) - i16::from(up_left);
                     let (pa, pb, pc) = ((p - i16::from(left)).abs(), (p - i16::from(up)).abs(), (p - i16::from(up_left)).abs());
                     if pa <= pb && pa <= pc {
@@ -982,12 +1066,11 @@ pub(crate) fn png_unfilter(data: &[u8], row: usize, pixel: usize) -> Vec<u8> {
                 }
                 _ => 0,
             };
-            current[index] = current[index].wrapping_add(add);
+            data[at] = data[at].wrapping_add(add);
         }
-        out.extend_from_slice(&current);
-        previous = current;
     }
-    out
+    data.truncate(rows * row);
+    data
 }
 
 /// Writes a direct object as PDF syntax; references go through `refer`.

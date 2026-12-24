@@ -153,6 +153,9 @@ impl fmt::Display for PdfError {
 
 impl std::error::Error for PdfError {}
 
+/// The largest offset of a classic cross-reference table.
+const MAX_PDF: u64 = 9_999_999_999;
+
 /// The document-level state the PDF writer reads at the end of the job:
 /// \pdfobj objects, \pdfcatalog, \pdfinfo, \pdfnames, \pdftrailer,
 /// \pdfpagesattr, color stacks and \pdfglyphtounicode.
@@ -1396,7 +1399,11 @@ impl XObjects<'_> {
                     if let Some(numbers) = document.numbering.as_ref().and_then(|numbering| numbering.image_objects.get(&object)) {
                         pdf.preset.extend(numbers);
                     }
-                    image::write_image(pdf, self.imports, object as usize, image, attr, document.image_options)?;
+                    image::write_image(pdf, self.imports, object as usize, image, attr, document.image_options).map_err(|error| match error {
+                        // A limit: the producer can show which picture.
+                        PdfError::Image(text) if text.contains("unpack") => PdfError::Image(format!("{text} (image object {object})")),
+                        error => error,
+                    })?;
                     let spare: Vec<usize> = pdf.preset.drain(..).collect();
                     pdf.spare.extend(spare);
                 }
@@ -2563,8 +2570,16 @@ impl Pdf {
         }
     }
 
+    /// Refuses `more` bytes before memory is taken for a PDF too large.
+    fn room(&self, more: usize) -> Result<(), PdfError> {
+        if self.data.len() as u64 + more as u64 > MAX_PDF {
+            return Err(PdfError::SizeLimit);
+        }
+        Ok(())
+    }
+
     fn start(&mut self, id: usize) -> Result<(), PdfError> {
-        let offset = self.offsets.get_mut(id - 1).ok_or(PdfError::SizeLimit)?;
+        let offset = id.checked_sub(1).and_then(|index| self.offsets.get_mut(index)).ok_or(PdfError::SizeLimit)?;
         if offset.replace(self.data.len()).is_some() {
             return Err(PdfError::SizeLimit);
         }
@@ -2579,6 +2594,7 @@ impl Pdf {
     }
 
     fn object_bytes(&mut self, id: usize, content: &[u8]) -> Result<(), PdfError> {
+        self.room(content.len())?;
         self.start(id)?;
         self.data.extend_from_slice(content);
         self.data.extend_from_slice(b"\nendobj\n");
@@ -2586,8 +2602,9 @@ impl Pdf {
     }
 
     fn stream(&mut self, id: usize, attributes: &str, parts: &[&[u8]]) -> Result<(), PdfError> {
-        self.start(id)?;
         let len: usize = parts.iter().map(|part| part.len()).sum();
+        self.room(len)?;
+        self.start(id)?;
         writeln!(self.data, "<< {attributes}/Length {len} >>\nstream").unwrap();
         for part in parts {
             self.data.extend_from_slice(part);
@@ -2599,6 +2616,7 @@ impl Pdf {
     /// A stream object whose dictionary entries `head` (each ended by a
     /// newline) come before its /Length.
     pub(crate) fn raw_stream(&mut self, id: usize, head: &[u8], body: &[u8]) -> Result<(), PdfError> {
+        self.room(head.len() + body.len())?;
         self.start(id)?;
         self.data.extend_from_slice(b"<<\n");
         self.data.extend_from_slice(head);
@@ -2610,7 +2628,7 @@ impl Pdf {
 
     fn finish(mut self, root: usize, info: Option<usize>, trailer: &str) -> Result<Vec<u8>, PdfError> {
         let xref = self.data.len();
-        if xref as u64 > 9_999_999_999 {
+        if xref as u64 > MAX_PDF {
             return Err(PdfError::SizeLimit);
         }
         let size = self.offsets.len() + 1;

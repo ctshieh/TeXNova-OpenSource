@@ -4,7 +4,26 @@
 //! their filters or written uncompressed.
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub(crate) struct InflateError;
+pub(crate) enum InflateError {
+    Damaged,
+    /// The data goes on after the most bytes the caller takes.
+    TooLong,
+}
+
+use InflateError::Damaged;
+
+/// The most a compressed stream of `packed` bytes in an included file may
+/// unpack to: 2 GiB, or 100 times its size up to 4 GiB, which is the most
+/// a PDF can have. A4 at 1200 dpi in RGB is 0.4 GB, A0 at 600 dpi 1.7 GB;
+/// Flate's own ratio goes to 1032, for a blank page.
+pub(crate) fn limit(packed: usize) -> usize {
+    const FREE: u64 = 1 << 31;
+    const MOST: u64 = (1 << 32) - 1;
+    (packed as u64).saturating_mul(100).clamp(FREE, MOST) as usize
+}
+
+/// The most Flate makes of one byte: 258 bytes from 2 bits.
+pub(crate) const RATIO: usize = 1032;
 
 struct Bits<'a> {
     data: &'a [u8],
@@ -16,7 +35,7 @@ struct Bits<'a> {
 impl Bits<'_> {
     fn need(&mut self, n: u32) -> Result<(), InflateError> {
         while self.bits < n {
-            let byte = *self.data.get(self.pos).ok_or(InflateError)?;
+            let byte = *self.data.get(self.pos).ok_or(Damaged)?;
             self.pos += 1;
             self.bit |= u32::from(byte) << self.bits;
             self.bits += 8;
@@ -76,14 +95,14 @@ impl Huffman {
             code |= bits.take(1)? as i32;
             let count = i32::from(self.counts[length]);
             if code - count < first {
-                return self.symbols.get((index + code - first) as usize).copied().ok_or(InflateError);
+                return self.symbols.get((index + code - first) as usize).copied().ok_or(Damaged);
             }
             index += count;
             first += count;
             first <<= 1;
             code <<= 1;
         }
-        Err(InflateError)
+        Err(Damaged)
     }
 }
 
@@ -100,32 +119,38 @@ const DIST_EXTRA: [u8; 30] =
 /// Raw DEFLATE data. Data after the final block is ignored; a truncated
 /// stream is an error unless `lenient`, when what was decoded is kept
 /// (xpdf's FlateStream reads damaged streams the same way).
-pub(crate) fn inflate_raw(data: &[u8], lenient: bool) -> Result<Vec<u8>, InflateError> {
-    let mut out = Vec::with_capacity(data.len() * 4);
+/// More than `most` bytes are an error in both cases, found before memory
+/// is taken for them.
+pub(crate) fn inflate_raw(data: &[u8], lenient: bool, most: usize) -> Result<Vec<u8>, InflateError> {
+    let mut out = Vec::with_capacity(data.len().saturating_mul(4).min(most));
     let mut bits = Bits { data, pos: 0, bit: 0, bits: 0 };
-    let result = inflate_blocks(&mut bits, &mut out);
+    let result = inflate_blocks(&mut bits, &mut out, most);
     match result {
         Ok(()) => Ok(out),
-        Err(_) if lenient => Ok(out),
+        Err(Damaged) if lenient => Ok(out),
         Err(error) => Err(error),
     }
 }
 
-fn inflate_blocks(bits: &mut Bits<'_>, out: &mut Vec<u8>) -> Result<(), InflateError> {
+fn inflate_blocks(bits: &mut Bits<'_>, out: &mut Vec<u8>, most: usize) -> Result<(), InflateError> {
     loop {
         let last = bits.take(1)?;
         match bits.take(2)? {
             0 => {
                 bits.align();
                 let at = bits.pos;
-                let header = bits.data.get(at..at + 4).ok_or(InflateError)?;
+                let header = bits.data.get(at..at + 4).ok_or(Damaged)?;
                 let length = usize::from(u16::from_le_bytes([header[0], header[1]]));
                 let check = u16::from_le_bytes([header[2], header[3]]);
                 if length as u16 != !check {
-                    return Err(InflateError);
+                    return Err(Damaged);
                 }
-                let stored = bits.data.get(at + 4..at + 4 + length).ok_or(InflateError)?;
-                out.extend_from_slice(stored);
+                let stored = bits.data.get(at + 4..at + 4 + length).ok_or(Damaged)?;
+                let fits = stored.len().min(most - out.len());
+                out.extend_from_slice(&stored[..fits]);
+                if fits < stored.len() {
+                    return Err(InflateError::TooLong);
+                }
                 bits.pos = at + 4 + length;
             }
             1 => {
@@ -136,7 +161,7 @@ fn inflate_blocks(bits: &mut Bits<'_>, out: &mut Vec<u8>) -> Result<(), InflateE
                 lengths[280..].fill(8);
                 let literal = Huffman::new(&lengths)?;
                 let distance = Huffman::new(&[5u8; 30])?;
-                codes(bits, out, &literal, &distance)?;
+                codes(bits, out, &literal, &distance, most)?;
             }
             2 => {
                 let literals = bits.take(5)? as usize + 257;
@@ -158,7 +183,7 @@ fn inflate_blocks(bits: &mut Bits<'_>, out: &mut Vec<u8>) -> Result<(), InflateE
                             index += 1;
                         }
                         16 => {
-                            let previous = *all.get(index.checked_sub(1).ok_or(InflateError)?).ok_or(InflateError)?;
+                            let previous = *all.get(index.checked_sub(1).ok_or(Damaged)?).ok_or(Damaged)?;
                             let repeat = 3 + bits.take(2)? as usize;
                             fill(&mut all, &mut index, previous, repeat)?;
                         }
@@ -174,9 +199,9 @@ fn inflate_blocks(bits: &mut Bits<'_>, out: &mut Vec<u8>) -> Result<(), InflateE
                 }
                 let literal = Huffman::new(&all[..literals])?;
                 let distance = Huffman::new(&all[literals..])?;
-                codes(bits, out, &literal, &distance)?;
+                codes(bits, out, &literal, &distance, most)?;
             }
-            _ => return Err(InflateError),
+            _ => return Err(Damaged),
         }
         if last == 1 {
             return Ok(());
@@ -186,53 +211,77 @@ fn inflate_blocks(bits: &mut Bits<'_>, out: &mut Vec<u8>) -> Result<(), InflateE
 
 fn fill(all: &mut [u8], index: &mut usize, value: u8, repeat: usize) -> Result<(), InflateError> {
     if *index + repeat > all.len() {
-        return Err(InflateError);
+        return Err(Damaged);
     }
     all[*index..*index + repeat].fill(value);
     *index += repeat;
     Ok(())
 }
 
-fn codes(bits: &mut Bits<'_>, out: &mut Vec<u8>, literal: &Huffman, distance: &Huffman) -> Result<(), InflateError> {
+fn codes(bits: &mut Bits<'_>, out: &mut Vec<u8>, literal: &Huffman, distance: &Huffman, most: usize) -> Result<(), InflateError> {
     loop {
         let symbol = literal.decode(bits)?;
         match symbol {
-            0..=255 => out.push(symbol as u8),
+            0..=255 => {
+                if out.len() == most {
+                    return Err(InflateError::TooLong);
+                }
+                out.push(symbol as u8);
+            }
             256 => return Ok(()),
             _ => {
                 let index = usize::from(symbol - 257);
                 if index >= 29 {
-                    return Err(InflateError);
+                    return Err(Damaged);
                 }
                 let length = usize::from(LENGTH_BASE[index]) + bits.take(u32::from(LENGTH_EXTRA[index]))? as usize;
                 let code = usize::from(distance.decode(bits)?);
                 if code >= 30 {
-                    return Err(InflateError);
+                    return Err(Damaged);
                 }
                 let back = usize::from(DIST_BASE[code]) + bits.take(u32::from(DIST_EXTRA[code]))? as usize;
                 if back > out.len() {
-                    return Err(InflateError);
+                    return Err(Damaged);
                 }
                 let start = out.len() - back;
-                for offset in 0..length {
+                let fits = length.min(most - out.len());
+                for offset in 0..fits {
                     let byte = out[start + offset];
                     out.push(byte);
+                }
+                if fits < length {
+                    return Err(InflateError::TooLong);
                 }
             }
         }
     }
 }
 
-/// A zlib stream: the two-byte header, then DEFLATE data. The Adler-32
-/// trailer is not checked.
-pub(crate) fn inflate_zlib(data: &[u8], lenient: bool) -> Result<Vec<u8>, InflateError> {
+/// The two-byte header of a zlib stream.
+fn header(data: &[u8]) -> Result<(), InflateError> {
     if data.len() < 2 || (u16::from(data[0]) << 8 | u16::from(data[1])) % 31 != 0 || data[0] & 0x0f != 8 {
-        return Err(InflateError);
+        return Err(Damaged);
     }
     if data[1] & 0x20 != 0 {
-        return Err(InflateError);
+        return Err(Damaged);
     }
-    inflate_raw(&data[2..], lenient)
+    Ok(())
+}
+
+/// A zlib stream: the two-byte header, then DEFLATE data. The Adler-32
+/// trailer is not checked.
+pub(crate) fn inflate_zlib(data: &[u8], lenient: bool, most: usize) -> Result<Vec<u8>, InflateError> {
+    header(data)?;
+    inflate_raw(&data[2..], lenient, most)
+}
+
+/// inflate_zlib, lenient, of the first `most` bytes: a PNG's data may go
+/// on after its last row.
+pub(crate) fn inflate_prefix(data: &[u8], most: usize) -> Result<Vec<u8>, InflateError> {
+    header(data)?;
+    let mut out = Vec::with_capacity(data.len().saturating_mul(4).min(most));
+    let _ = inflate_blocks(&mut Bits { data: &data[2..], pos: 0, bit: 0, bits: 0 }, &mut out, most);
+    Ok(out)
 }
 
 /// Stored blocks around `data`, as a zlib stream (compression level 0).
@@ -266,14 +315,30 @@ mod tests {
     #[test]
     fn stored_round_trip() {
         let data: Vec<u8> = (0..200_000u32).map(|n| (n * 7 % 251) as u8).collect();
-        assert_eq!(inflate_zlib(&zlib_stored(&data), false).unwrap(), data);
-        assert_eq!(inflate_zlib(&zlib_stored(&[]), false).unwrap(), Vec::<u8>::new());
+        assert_eq!(inflate_zlib(&zlib_stored(&data), false, 1 << 20).unwrap(), data);
+        assert_eq!(inflate_zlib(&zlib_stored(&[]), false, 1 << 20).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn no_more_than_the_caller_takes() {
+        let stored = zlib_stored(&[7; 100_000]);
+        let zeros = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0; 10_000_000], 9);
+        assert!(zeros.len() * RATIO > 10_000_000);
+        for lenient in [false, true] {
+            assert_eq!(inflate_zlib(&stored, lenient, 99_999), Err(InflateError::TooLong));
+            assert_eq!(inflate_zlib(&stored, lenient, 100_000).unwrap().len(), 100_000);
+            assert_eq!(inflate_zlib(&zeros, lenient, 9_999_999), Err(InflateError::TooLong));
+            assert_eq!(inflate_zlib(&zeros, lenient, 10_000_000).unwrap().len(), 10_000_000);
+            assert_eq!(inflate_prefix(&zeros, 9_999_999).unwrap().len(), 9_999_999);
+            assert_eq!(inflate_prefix(&stored, 70_000).unwrap().len(), 70_000);
+        }
+        assert_eq!((limit(0), limit(30_000_000), limit(1 << 30)), (1 << 31, 3_000_000_000, (1 << 32) - 1));
     }
 
     #[test]
     fn fixed_block() {
         // zlib.compress(b"hello hello hello hello").
         let fixed = [120, 156, 203, 72, 205, 201, 201, 87, 200, 64, 39, 1, 104, 3, 8, 177];
-        assert_eq!(inflate_zlib(&fixed, false).unwrap(), b"hello hello hello hello");
+        assert_eq!(inflate_zlib(&fixed, false, 1 << 20).unwrap(), b"hello hello hello hello");
     }
 }

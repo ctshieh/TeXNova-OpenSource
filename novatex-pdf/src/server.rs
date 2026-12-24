@@ -295,6 +295,12 @@ impl Server {
                 // NTPF 1.2: a preview's fonts carry the range's glyphs only.
                 let range_glyphs = if r.is_empty() { false } else { r.bool()? };
                 let pdf = self.render(mode, start..end, range_glyphs)?;
+                // DONE holds a flag, a length and the PDF; XeTeX mode's
+                // cross-reference stream has 32-bit offsets.
+                let xetex = self.job.settings.as_ref().is_some_and(|settings| settings.first() == Some(&ENGINE_XETEX));
+                if (sink.is_none() || xetex) && pdf.len() as u64 > u64::from(u32::MAX) - 5 {
+                    return Err(PdfError::SizeLimit.into());
+                }
                 let mut w = Writer::default();
                 match sink {
                     None => {

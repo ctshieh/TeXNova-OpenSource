@@ -742,7 +742,7 @@ fn one_glyph(font: u32) -> Marks {
     marks
 }
 
-fn error(job: &Job) -> (u8, String) {
+pub(crate) fn error(job: &Job) -> (u8, String) {
     match job.run().pop().expect("no reply") {
         Err((code, fields)) => (code, fields.concat()),
         Ok(_) => panic!("a PDF"),
@@ -859,7 +859,7 @@ fn a_job_after_another_equals_the_job_alone() {
 /// RENDER ends in a PDF or an ERROR, never in a panic. A debug build also
 /// stops where XeTeX mode's positions wrap round, as the XDV driver's do;
 /// those rounds count only with `cargo test --release`.
-fn fuzz(job: &Job, rounds: usize) {
+pub(crate) fn fuzz(job: &Job, rounds: usize) {
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let mut random = |below: usize| {
         state ^= state << 13;

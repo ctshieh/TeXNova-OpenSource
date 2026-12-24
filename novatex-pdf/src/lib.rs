@@ -22,3 +22,5 @@ pub mod xdv_cli;
 mod ntpf_tests;
 #[cfg(test)]
 mod ntpf16_tests;
+#[cfg(test)]
+mod image_tests;

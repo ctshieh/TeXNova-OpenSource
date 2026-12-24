@@ -145,7 +145,7 @@ mod tests {
         }
         for data in [&b""[..], b"a", b"abcabcabcabcabc", &text] {
             let packed = zlib(data);
-            assert_eq!(super::super::inflate::inflate_zlib(&packed, false).unwrap(), data);
+            assert_eq!(super::super::inflate::inflate_zlib(&packed, false, 1 << 30).unwrap(), data);
         }
         assert!(zlib(&text).len() < text.len() / 2);
     }

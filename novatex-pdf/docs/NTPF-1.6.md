@@ -136,3 +136,14 @@ ERROR 2.
   deeper one is ignored. An included PDF's objects go at most 256 deep,
   with those read for them, and its page tree has at most 2^20 nodes; else
   it is an error of that image. (All could end the process before.)
+- What compressed streams of pictures and included PDFs unpack to is
+  limited, and checked while unpacking; beyond a limit: ERROR 9 (IMAGE),
+  whose text has the image's object number when it is found in RENDER.
+  - A stream, a page's /Contents array, a PNG's rows: 2 GiB, or 100 times
+    the compressed size up to 4 GiB. (A0 at 600 dpi in RGB is 1.7 GB.)
+  - An object or cross-reference stream: 256 MiB; a file's together 4 GiB.
+  - A PNG with more pixels than its data can give at Flate's best ratio,
+    1032, a side of 0 or over 1,000,000, or a color type, bit depth or
+    interlace method PNG does not have is an ERROR 9 too.
+- A PDF over 4 GiB in a DONE message, or in XeTeX mode, is ERROR 6; written
+  to a file in pdfTeX mode it may have 10^10 - 1 bytes.

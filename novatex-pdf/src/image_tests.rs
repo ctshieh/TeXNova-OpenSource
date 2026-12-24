@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! What compressed streams of pictures and included PDFs may unpack to.
+
+use crate::ntpf16_tests::{error, fuzz};
+use crate::ntpf_tests::{image_job, md5_hex, one_image, stream_object, Job};
+use crate::wire;
+
+fn zlib(data: &[u8]) -> Vec<u8> {
+    miniz_oxide::deflate::compress_to_vec_zlib(data, 6)
+}
+
+/// A PNG of these chunks (their CRCs are not read).
+fn png(size: (u32, u32), depth: u8, color: u8, interlace: u8, more: &[(&[u8; 4], &[u8])], idat: &[u8]) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8; 4], body: &[u8]| {
+        out.extend((body.len() as u32).to_be_bytes());
+        out.extend(kind);
+        out.extend(body);
+        out.extend([0; 4]);
+    };
+    let mut head = [size.0.to_be_bytes(), size.1.to_be_bytes()].concat();
+    head.extend([depth, color, 0, 0, interlace]);
+    chunk(b"IHDR", &head);
+    for (kind, body) in more {
+        chunk(kind, body);
+    }
+    chunk(b"IDAT", idat);
+    chunk(b"IEND", b"");
+    out
+}
+
+/// A PDF of these objects, the first its catalog, without an xref.
+fn pdf(objects: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = b"%PDF-1.5\n".to_vec();
+    for (index, object) in objects.iter().enumerate() {
+        out.extend(format!("{} 0 obj\n", index + 1).bytes());
+        out.extend(object);
+        out.extend(b"\nendobj\n");
+    }
+    out.extend(b"trailer << /Root 1 0 R >>\nstartxref\n0\n%%EOF\n");
+    out
+}
+
+fn stream(entries: &str, data: &[u8]) -> Vec<u8> {
+    [format!("<< {entries} /Length {} >>\nstream\n", data.len()).as_bytes(), data, b"\nendstream"].concat()
+}
+
+/// A page whose contents are an array of `contents`, repeated.
+fn page_file(contents: Vec<u8>, times: usize) -> Vec<u8> {
+    let page = format!("<< /Type /Page /MediaBox [0 0 10 10] /Contents [{}] >>", "4 0 R ".repeat(times));
+    pdf(&[b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(), page.into_bytes(), contents])
+}
+
+/// With \pdfimagehicolor.
+fn hicolor(job: &mut Job) {
+    let settings = &mut job.messages.iter_mut().find(|(kind, _)| *kind == wire::SETTINGS).unwrap().1;
+    let at = settings.windows(15).position(|part| part == b"2026.12.17:1200").unwrap() + 15;
+    settings[at] = 1;
+}
+
+/// Every kind of PNG that is not copied as it is: the bytes written are
+/// those of 6c22bd5, which held a whole picture as 16-bit samples.
+#[test]
+fn pngs_are_unpacked_row_by_row() {
+    let mut state = 1u32;
+    let mut random = || {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (state >> 16) as u8
+    };
+    let palette: Vec<u8> = (0..48).map(|_| random()).collect();
+    let mut all = Vec::new();
+    let mut count = 0;
+    for (color, depths) in [(0u8, &[1u8, 2, 4, 8, 16][..]), (2, &[8, 16]), (3, &[1, 2, 4, 8]), (4, &[8, 16]), (6, &[8, 16])] {
+        for &depth in depths {
+            for interlace in [0, 1] {
+                for (size, transparent, missing) in [((13, 11), true, 0), ((13, 11), false, 0), ((3, 2), true, 0), ((1, 9), false, 0), ((17, 8), true, 40), ((8, 8), false, 3)] {
+                    if transparent && color >= 4 {
+                        continue;
+                    }
+                    // Any bytes are pixels; the filter types go round.
+                    let bits = usize::from(depth) * [1, 0, 3, 1, 2, 0, 4][usize::from(color)];
+                    let passes: &[(u32, u32, u32, u32)] =
+                        if interlace == 1 { &[(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)] } else { &[(0, 0, 1, 1)] };
+                    let mut raw = Vec::new();
+                    for &(x, y, dx, dy) in passes {
+                        if x >= size.0 || y >= size.1 {
+                            continue;
+                        }
+                        for row in 0..(size.1 - y).div_ceil(dy) {
+                            raw.push((row % 5) as u8);
+                            raw.extend((0..((size.0 - x).div_ceil(dx) as usize * bits).div_ceil(8)).map(|_| random()));
+                        }
+                    }
+                    raw.truncate(raw.len().saturating_sub(missing));
+                    if missing == 0 {
+                        raw.extend([9; 5]);
+                    }
+                    let trns: &[u8] = if color == 0 { &[0, 1] } else { &[0, 200, 0, 7, 0, 9] };
+                    let mut more: Vec<(&[u8; 4], &[u8])> = vec![(b"sRGB", b"\0"), (b"PLTE", &palette)];
+                    if transparent {
+                        more.push((b"tRNS", trns));
+                    }
+                    let file = png(size, depth, color, interlace, &more, &zlib(&raw));
+                    for high in [false, true] {
+                        let mut job = image_job(false, &file, "./a.png");
+                        if high {
+                            hicolor(&mut job);
+                        }
+                        job.record(&format!("png-{color}-{depth}-{interlace}-{}-{transparent}-{missing}-{high}", size.0));
+                        all.extend(job.pdf());
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!((count, md5_hex(&all).as_str()), (312, "2e9786c0c0f6ba27392ceb0fb1903e27"));
+}
+
+#[test]
+fn a_png_that_lies_about_its_size_is_refused() {
+    let data = zlib(&[0; 5000]);
+    let message = |file: &[u8]| {
+        let (code, message) = error(&image_job(false, file, "./a.png"));
+        assert_eq!(code, 9, "{message}");
+        message
+    };
+    // sRGB: not copied as it is.
+    let srgb: &[(&[u8; 4], &[u8])] = &[(b"sRGB", b"\0")];
+    for interlace in [0, 1] {
+        assert!(message(&png((60_000, 60_000), 8, 2, interlace, srgb, &data)).ends_with("more than 2 GiB and 100 times its size (image object 1)"));
+        assert!(message(&png((1_000_000, 1_000_000), 16, 6, interlace, srgb, &data)).contains("more than 2 GiB"));
+        assert!(message(&png((20_000, 20_000), 8, 2, interlace, srgb, &data)).contains("Not enough image data"));
+    }
+    // One bit a pixel becomes 16 with a transparent color.
+    assert!(message(&png((60_000, 60_000), 1, 0, 0, &[(b"tRNS", &[0, 1])], &data)).contains("more than 2 GiB"));
+    for (size, depth, color, interlace) in [((0, 1), 8, 0, 0), ((1, 1_000_001), 8, 0, 0), ((1 << 31, 1), 8, 0, 0), ((1, 1), 0, 0, 0), ((1, 1), 255, 0, 0), ((1, 1), 4, 2, 0), ((1, 1), 8, 5, 0), ((1, 1), 8, 3, 0), ((1, 1), 8, 0, 2)] {
+        assert_eq!(message(&png(size, depth, color, interlace, srgb, &data)), "libpng: internal error");
+    }
+    // A blank page is well below Flate's own ratio.
+    let blank = png((4000, 4000), 8, 2, 0, srgb, &zlib(&vec![0; 12_001 * 4000]));
+    assert!(blank.len() < 60_000);
+    assert_eq!(stream_object(&one_image(false, &blank, "./a.png"), 1).1.len(), 48_000_000);
+}
+
+#[test]
+fn an_included_page_unpacks_within_limits() {
+    let contents = stream("/Filter [/FlateDecode /FlateDecode]", &zlib(&zlib(&vec![b' '; 3_000_000])));
+    let good = one_image(false, &page_file(contents, 2), "./a.pdf");
+    assert_eq!(stream_object(&good, 1).1.len(), 6_000_001);
+    // Predictors with rows of any length.
+    for columns in ["1000000000000", "9223372036854775807", "-1"] {
+        let parms = format!("/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns {columns} /Colors 4 >>");
+        let job = image_job(false, &page_file(stream(&parms, &zlib(&[2; 100])), 1), "./a.pdf");
+        match job.run().pop().unwrap() {
+            Ok(_) => assert_eq!(columns, "-1"),
+            Err((code, fields)) => assert!(code == 9 && fields[0].contains("bad predictor"), "{fields:?}"),
+        }
+    }
+    // An object stream over its limit, which holds the pages.
+    let file = |padding: usize| {
+        let mut objects = b"2 0 3 42 << /Type /Pages /Kids [3 0 R] /Count 1 >> ".to_vec();
+        let first = 9;
+        objects.extend(b"<< /Type /Page /MediaBox [0 0 10 10] /Contents 4 0 R >>");
+        objects.resize(objects.len() + padding, b' ');
+        let mut out = b"%PDF-1.5\n".to_vec();
+        let mut offsets = [0u32; 7];
+        for (number, body) in [
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (4, stream("", b"0 g")),
+            (5, stream(&format!("/Type /ObjStm /N 2 /First {first} /Filter /FlateDecode"), &zlib(&objects))),
+        ] {
+            offsets[number] = out.len() as u32;
+            out.extend([format!("{number} 0 obj\n").as_bytes(), &body, b"\nendobj\n"].concat());
+        }
+        let start = out.len() as u32;
+        let mut table = vec![0u8; 6];
+        for (kind, two, three) in [(1u8, offsets[1], 0u8), (2, 5, 0), (2, 5, 1), (1, offsets[4], 0), (1, offsets[5], 0), (1, start, 0)] {
+            table.push(kind);
+            table.extend(two.to_be_bytes());
+            table.push(three);
+        }
+        out.extend([b"6 0 obj\n", &stream("/Type /XRef /Root 1 0 R /Size 7 /W [1 4 1]", &table)[..], b"\nendobj\n"].concat());
+        out.extend(format!("startxref\n{start}\n%%EOF\n").bytes());
+        out
+    };
+    one_image(false, &file(0), "./a.pdf");
+    if std::env::var_os("NTPF_LARGE").is_some() {
+        one_image(false, &file(200_000_000), "./a.pdf");
+        let (code, message) = error(&image_job(false, &file(300_000_000), "./a.pdf"));
+        assert!(code == 9 && message.contains("unpack to too much data"), "{message}");
+    }
+    for xetex in [false, true] {
+        fuzz(&image_job(xetex, &file(0), "./a.pdf"), 1500);
+    }
+}
+
+/// The largest real figures, and files just over the limits; they take
+/// minutes and gigabytes: NTPF_LARGE=1 cargo test --release large.
+#[test]
+fn large_files() {
+    if std::env::var_os("NTPF_LARGE").is_none() {
+        return;
+    }
+    let timed = |what: &str, job: Job| {
+        let start = std::time::Instant::now();
+        let reply = job.run().pop().unwrap();
+        println!("{what}: {:?} in {:?}", reply.as_ref().map(Vec::len), start.elapsed());
+        reply
+    };
+    // A0 at 600 dpi in RGB, blank and with noise in every fourth byte.
+    let (width, height) = (19_866usize, 28_087usize);
+    let mut raw = vec![0u8; (width * 3 + 1) * height];
+    let srgb: &[(&[u8; 4], &[u8])] = &[(b"sRGB", b"\0")];
+    let blank = png((width as u32, height as u32), 8, 2, 0, srgb, &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1));
+    println!("blank A0: {} bytes", blank.len());
+    assert!(timed("blank A0", image_job(false, &blank, "./a.png")).is_ok());
+    let mut state = 1u32;
+    for (index, byte) in raw.iter_mut().enumerate() {
+        if index % 16 == 5 {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            *byte = (state >> 16) as u8 % 5;
+        }
+    }
+    let scan = png((width as u32, height as u32), 8, 2, 0, srgb, &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1));
+    println!("A0 scan: {} bytes", scan.len());
+    assert!(timed("A0 scan", image_job(false, &scan, "./a.png")).is_ok());
+    drop(raw);
+    // A page of a map of 1.9 GB, and one of 2.2 GB in a small file.
+    let mut map = Vec::new();
+    while map.len() < 1_900_000_000 {
+        map.extend_from_slice(b"123.456 234.567 l\n");
+    }
+    let file = page_file(stream("/Filter /FlateDecode", &miniz_oxide::deflate::compress_to_vec_zlib(&map, 1)), 1);
+    assert!(timed("map", image_job(false, &file, "./a.pdf")).is_ok());
+    map.resize(2_200_000_000, b' ');
+    let file = page_file(stream("/Filter [/FlateDecode /FlateDecode]", &zlib(&miniz_oxide::deflate::compress_to_vec_zlib(&map, 1))), 1);
+    println!("bomb: {} bytes", file.len());
+    let (code, fields) = timed("bomb", image_job(false, &file, "./a.pdf")).unwrap_err();
+    assert!(code == 9 && fields[0].contains("2 GiB and 100 times") && fields[0].ends_with("(image object 1)"), "{fields:?}");
+    // 1 MiB of blanks, 3000 times.
+    let file = page_file(stream("/Filter /FlateDecode", &zlib(&vec![b' '; 1 << 20])), 3000);
+    let (code, fields) = timed("repeated", image_job(false, &file, "./a.pdf")).unwrap_err();
+    assert!(code == 9 && fields[0].contains("the page's contents unpack"), "{fields:?}");
+}

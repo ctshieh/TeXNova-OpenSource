@@ -1297,7 +1297,7 @@ fn fixture14(name: &str) -> Vec<u8> {
 
 /// OBJECT 3 with the 1.1 `parts`, no replaced fonts (1.3), then the 1.4
 /// alpha group and suppress bits.
-fn image14(job: &mut Job, number: u32, blob: u32, name: &str, parts: &[u32], alpha_group: u32, suppress: u8) {
+pub(crate) fn image14(job: &mut Job, number: u32, blob: u32, name: &str, parts: &[u32], alpha_group: u32, suppress: u8) {
     let mut w = Writer::default();
     let size = 6_578_176; // 100bp
     w.u32(number).u8(3).bytes(b"").u32(number).u32(size).u32(size).u32(0);
@@ -1916,7 +1916,7 @@ fn native_file_name_stays_out_of_the_pdf() {
     while let Some(start) = pdf[from..].windows(7).position(|w| w == b"stream\n" || w == b"stream\r").map(|at| from + at + 7) {
         let start = if pdf.get(start) == Some(&b'\n') { start + 1 } else { start };
         let end = start + pdf[start..].windows(9).position(|w| w == b"endstream").unwrap();
-        if let Ok(data) = crate::pdf::inflate::inflate_zlib(&pdf[start..end], true) {
+        if let Ok(data) = crate::pdf::inflate::inflate_zlib(&pdf[start..end], true, 1 << 30) {
             texts.push(data);
         }
         from = end + 9;
@@ -1970,7 +1970,7 @@ fn readable(pdf: &[u8]) -> String {
     let mut from = 0;
     while let Some(start) = find(from, b">>\nstream\n").map(|at| at + 10) {
         let end = find(start, b"endstream").unwrap();
-        if let Ok(data) = crate::pdf::inflate::inflate_zlib(&pdf[start..end], true) {
+        if let Ok(data) = crate::pdf::inflate::inflate_zlib(&pdf[start..end], true, 1 << 30) {
             text.push_str("\n%inflated\n");
             text.push_str(&String::from_utf8_lossy(&data));
         }
@@ -2013,7 +2013,7 @@ fn compressed_objects(pdf: &[u8]) -> std::collections::HashMap<usize, String> {
         let (count, first) = (number("/N"), number("/First"));
         let start = body + 10;
         let end = find(start, b"endstream").unwrap();
-        let data = crate::pdf::inflate::inflate_zlib(&pdf[start..end], true).unwrap();
+        let data = crate::pdf::inflate::inflate_zlib(&pdf[start..end], true, 1 << 30).unwrap();
         let head: Vec<usize> = String::from_utf8_lossy(&data[..first]).split_whitespace().map(|field| field.parse().unwrap()).collect();
         for index in 0..count {
             let offset = first + head[2 * index + 1];
@@ -2690,7 +2690,11 @@ fn engine_1_color_stacks_carry_to_the_next_page() {
 
 /// One image (OBJECT 1 from blob 4) shown on a page, in pdfTeX or XeTeX
 /// mode; its PDF.
-fn one_image(xetex: bool, data: &[u8], name: &str) -> Vec<u8> {
+pub(crate) fn one_image(xetex: bool, data: &[u8], name: &str) -> Vec<u8> {
+    image_job(xetex, data, name).pdf()
+}
+
+pub(crate) fn image_job(xetex: bool, data: &[u8], name: &str) -> Job {
     let mut job = Job::new(4);
     job.blob(4, data);
     job.settings(Settings::default());
@@ -2703,11 +2707,11 @@ fn one_image(xetex: bool, data: &[u8], name: &str) -> Vec<u8> {
     marks.image(0, 100 * PT, 1, 6_578_176, 6_578_176);
     job.page(0, &marks, None);
     job.render(0, 0, 1);
-    job.pdf()
+    job
 }
 
 /// The dictionary of stream object `number`, and its data.
-fn stream_object(pdf: &[u8], number: usize) -> (String, Vec<u8>) {
+pub(crate) fn stream_object(pdf: &[u8], number: usize) -> (String, Vec<u8>) {
     let head = format!("\n{number} 0 obj\n");
     let start = pdf.windows(head.len()).position(|w| w == head.as_bytes()).unwrap() + head.len();
     let body = start + pdf[start..].windows(7).position(|w| w == b"stream\n").unwrap();
@@ -2727,7 +2731,7 @@ fn alpha_png_samples_are_compressed_in_xetex_mode() {
         let (mask_dict, mask_data) = stream_object(&pdf, smask);
         let (color, alpha) = if xetex {
             assert!(dict.contains("/Filter /FlateDecode") && mask_dict.contains("/Filter /FlateDecode"), "{dict}\n{mask_dict}");
-            (crate::pdf::inflate::inflate_zlib(&data, false).unwrap(), crate::pdf::inflate::inflate_zlib(&mask_data, false).unwrap())
+            (crate::pdf::inflate::inflate_zlib(&data, false, 1 << 30).unwrap(), crate::pdf::inflate::inflate_zlib(&mask_data, false, 1 << 30).unwrap())
         } else {
             assert!(!dict.contains("/Filter") && !mask_dict.contains("/Filter"), "{dict}\n{mask_dict}");
             (data, mask_data)

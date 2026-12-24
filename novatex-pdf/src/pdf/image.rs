@@ -176,7 +176,20 @@ fn read_png(data: Arc<[u8]>, colorspace: i32) -> Result<Image, String> {
         }
         at += 12 + length;
     }
-    if info.width == 0 || info.height == 0 {
+    // png_check_IHDR, with libpng's limit of a million pixels a side.
+    const MAX_SIDE: u32 = 1_000_000;
+    let depths: &[u8] = match info.color_type {
+        0 => &[1, 2, 4, 8, 16],
+        3 => &[1, 2, 4, 8],
+        2 | 4 | 6 => &[8, 16],
+        _ => &[],
+    };
+    if !(1..=MAX_SIDE).contains(&info.width)
+        || !(1..=MAX_SIDE).contains(&info.height)
+        || !depths.contains(&info.bit_depth)
+        || info.interlace > 1
+        || (info.color_type == 3 && info.palette.len() < 3)
+    {
         return Err(fail());
     }
     Ok(Image {
@@ -329,7 +342,7 @@ fn read_pdf(
     font_lookup: &dyn Fn(&[u8]) -> Option<Arc<super::epdf_font::MapFont>>,
 ) -> Result<Image, String> {
     let file = PdfFile::parse(data.clone()).map_err(|error| format!("PDF inclusion: {}", error.0))?;
-    let pages = file.pages().map_err(|error| format!("PDF inclusion: {}", error.0))?;
+    let pages = file.pages().map_err(|error| format!("PDF inclusion: {}", file.within_limits().err().unwrap_or(error).0))?;
     let count = pages.len();
     let index = match page_name {
         Some(name) => {
@@ -370,6 +383,7 @@ fn read_pdf(
             }
         }
     }
+    file.within_limits().map_err(|error| format!("PDF inclusion: {}", error.0))?;
     Ok(Image {
         width: bp2int(width),
         height: bp2int(height),
@@ -475,6 +489,7 @@ impl Imports {
         }
         while let Some((file, number, new)) = self.pending.pop() {
             let object = file.object(number).unwrap_or(Obj::Null);
+            file.within_limits().map_err(|error| PdfError::Image(format!("PDF inclusion: {}", error.0)))?;
             let key = Arc::as_ptr(&file) as *const u8 as usize;
             if let (Some(font), Obj::Dict(dict)) = (self.replaced.get(&(key, number)).cloned(), &object) {
                 let mut out = Vec::new();
@@ -587,7 +602,7 @@ fn write_png(
     info: &PngInfo,
     options: ImageOptions,
 ) -> Result<(), PdfError> {
-    let bad = |_| PdfError::Image("libpng: internal error".to_owned());
+    let bad = |_| Err(PdfError::Image("libpng: internal error".to_owned()));
     // A stream of decoded samples, compressed in XeTeX mode.
     let decoded = |pdf: &mut Pdf, number: usize, head: &[u8], body: &[u8]| {
         if options.compress {
@@ -651,73 +666,103 @@ fn write_png(
     for &(start, length) in &info.idat {
         idat.extend_from_slice(&image.data[start..start + length]);
     }
-    let raw = inflate::inflate_zlib(&idat, true).map_err(bad)?;
-    let channels: usize = match info.color_type {
-        0 | 3 => 1,
-        2 => 3,
-        4 => 2,
-        6 => 4,
-        _ => return Err(PdfError::Image(format!("unsupported type of color_type <{}>", info.color_type))),
-    };
-    let depth = usize::from(info.bit_depth);
+    let (channels, depth) = (usize::from(info.channels()), usize::from(info.bit_depth));
     let (width, height) = (info.width as usize, info.height as usize);
-    let samples = deinterlace(&raw, width, height, channels, depth, info.interlace != 0);
-    // samples: one u16 per channel per pixel, at the file's depth.
-    let mut color_type = info.color_type;
-    let mut channels_out = channels;
-    let mut pixels = samples;
-    let mut depth_out = depth;
-    if let Some(trns) = &info.transparency {
+    // What the rows become: the samples written, their depth and kind.
+    let (color_type, channels_out, mut depth_out) = match (&info.transparency, info.color_type) {
         // png_set_tRNS_to_alpha: expands palette to RGBA and adds alpha.
-        match info.color_type {
-            3 => {
-                let mut expanded = Vec::with_capacity(width * height * 4);
-                for &index in &pixels {
-                    let index = usize::from(index);
-                    for channel in 0..3 {
-                        expanded.push(u16::from(info.palette.get(index * 3 + channel).copied().unwrap_or(0)));
-                    }
-                    expanded.push(u16::from(trns.get(index).copied().unwrap_or(255)));
-                }
-                pixels = expanded;
-                color_type = 6;
-                channels_out = 4;
-                depth_out = 8;
-            }
-            0 | 2 => {
-                let key: Vec<u16> =
-                    trns.chunks(2).map(|pair| u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)])).collect();
-                let mut expanded = Vec::with_capacity(width * height * (channels + 1));
-                let opaque = if depth == 16 { 65_535 } else { (1 << depth) - 1 };
-                for pixel in pixels.chunks(channels) {
-                    let transparent = pixel.iter().zip(&key).all(|(a, b)| a == b) && key.len() >= channels;
-                    if depth < 8 {
-                        // Expanded to 8 bits.
-                        for &value in pixel {
-                            expanded.push(value * 255 / opaque);
-                        }
-                        expanded.push(if transparent { 0 } else { 255 });
-                    } else {
-                        expanded.extend_from_slice(pixel);
-                        expanded.push(if transparent { 0 } else { opaque });
-                    }
-                }
-                pixels = expanded;
-                color_type = if info.color_type == 0 { 4 } else { 6 };
-                channels_out = channels + 1;
-                depth_out = depth.max(8);
-            }
-            _ => {}
-        }
-    }
+        (Some(_), 3) => (6, 4, 8),
+        (Some(_), 0) => (4, 2, depth.max(8)),
+        (Some(_), 2) => (6, 4, depth),
+        (_, kind) => (kind, channels, depth),
+    };
     if depth_out == 16 && !options.hicolor {
-        for value in &mut pixels {
-            *value >>= 8;
-        }
         depth_out = 8;
     }
-    head.extend_from_slice(format!("/Width {width}\n/Height {height}\n/BitsPerComponent {depth_out}\n/ColorSpace ").as_bytes());
+    // Refused before it is unpacked: more than an included stream may
+    // give, or more than its data can give, however well it is packed.
+    let unpacked = info.unpacked();
+    let written = (width * channels_out * depth_out).div_ceil(8) as u64 * height as u64;
+    if unpacked.max(written) > inflate::limit(idat.len()) as u64 {
+        return Err(PdfError::Image(format!("PNG image of {width} by {height} pixels unpacks to more than 2 GiB and 100 times its size")));
+    }
+    if unpacked > idat.len() as u64 * inflate::RATIO as u64 {
+        return Err(PdfError::Image(format!("libpng: Not enough image data for {width} by {height} pixels")));
+    }
+    let raw = match inflate::inflate_prefix(&idat, unpacked as usize) {
+        Ok(raw) => raw,
+        Err(error) => return bad(error),
+    };
+    drop(idat);
+    let rows = png_rows(raw, info);
     let color_channels = channels_out - usize::from(matches!(color_type, 4 | 6));
+    // The SMask is 8-bit when the image is 16-bit.
+    let alpha_depth = depth_out.min(8);
+    let mut color = Vec::with_capacity((width * color_channels * depth_out).div_ceil(8) * height);
+    let mut alpha = Vec::with_capacity(if color_channels < channels_out { (width * alpha_depth).div_ceil(8) * height } else { 0 });
+    let key: Vec<u16> = match &info.transparency {
+        Some(trns) if info.color_type != 3 => trns.chunks(2).map(|pair| u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)])).collect(),
+        _ => Vec::new(),
+    };
+    let (mut samples, mut colors, mut alphas) = (Vec::new(), Vec::new(), Vec::new());
+    for row in rows.chunks_exact((width * channels * depth).div_ceil(8)) {
+        // One u16 for each channel of each pixel, at the file's depth.
+        samples.clear();
+        read_samples(row, width * channels, depth, &mut samples);
+        if let Some(trns) = &info.transparency {
+            samples = match info.color_type {
+                3 => {
+                    let mut expanded = Vec::with_capacity(width * 4);
+                    for &index in &samples {
+                        let index = usize::from(index);
+                        for channel in 0..3 {
+                            expanded.push(u16::from(info.palette.get(index * 3 + channel).copied().unwrap_or(0)));
+                        }
+                        expanded.push(u16::from(trns.get(index).copied().unwrap_or(255)));
+                    }
+                    expanded
+                }
+                0 | 2 => {
+                    let mut expanded = Vec::with_capacity(width * (channels + 1));
+                    let opaque = if depth == 16 { 65_535 } else { (1 << depth) - 1 };
+                    for pixel in samples.chunks(channels) {
+                        let transparent = pixel.iter().zip(&key).all(|(a, b)| a == b) && key.len() >= channels;
+                        if depth < 8 {
+                            // Expanded to 8 bits.
+                            for &value in pixel {
+                                expanded.push(value * 255 / opaque);
+                            }
+                            expanded.push(if transparent { 0 } else { 255 });
+                        } else {
+                            expanded.extend_from_slice(pixel);
+                            expanded.push(if transparent { 0 } else { opaque });
+                        }
+                    }
+                    expanded
+                }
+                _ => samples,
+            };
+        }
+        if depth == 16 && depth_out == 8 {
+            for value in &mut samples {
+                *value >>= 8;
+            }
+        }
+        if color_channels == channels_out {
+            pack(&samples, depth_out, &mut color);
+            continue;
+        }
+        colors.clear();
+        alphas.clear();
+        for pixel in samples.chunks(channels_out) {
+            colors.extend_from_slice(&pixel[..color_channels]);
+            alphas.push(if depth_out == 16 { pixel[color_channels] >> 8 } else { pixel[color_channels] });
+        }
+        pack(&colors, depth_out, &mut color);
+        pack(&alphas, alpha_depth, &mut alpha);
+    }
+    drop(rows);
+    head.extend_from_slice(format!("/Width {width}\n/Height {height}\n/BitsPerComponent {depth_out}\n/ColorSpace ").as_bytes());
     match color_type {
         3 => {
             let palette = pdf.reserve();
@@ -728,39 +773,23 @@ fn write_png(
                     format!("[/Indexed /DeviceRGB {} {palette} 0 R]\n", info.palette.len() / 3 - 1).as_bytes(),
                 );
             }
-            let body = pack(&pixels, depth_out, width, 1);
-            decoded(pdf, number, &head, &body)?;
+            decoded(pdf, number, &head, &color)?;
             decoded(pdf, palette, b"", &info.palette)
         }
         0 | 2 => {
             colorspace(&mut head, if color_type == 0 { "/DeviceGray\n" } else { "/DeviceRGB\n" });
-            let body = pack(&pixels, depth_out, width, color_channels);
-            decoded(pdf, number, &head, &body)
+            decoded(pdf, number, &head, &color)
         }
         _ => {
             colorspace(&mut head, if color_type == 4 { "/DeviceGray\n" } else { "/DeviceRGB\n" });
             let smask = pdf.reserve();
             head.extend_from_slice(format!("/SMask {smask} 0 R\n").as_bytes());
-            let mut color = Vec::with_capacity(pixels.len());
-            let mut alpha = Vec::with_capacity(pixels.len() / channels_out);
-            for pixel in pixels.chunks(channels_out) {
-                color.extend_from_slice(&pixel[..color_channels]);
-                alpha.push(pixel[color_channels]);
-            }
-            let body = pack(&color, depth_out, width, color_channels);
-            decoded(pdf, number, &head, &body)?;
-            // The SMask is 8-bit when the image is 16-bit.
-            let alpha_depth = if depth_out == 16 { 8 } else { depth_out };
-            if depth_out == 16 {
-                for value in &mut alpha {
-                    *value >>= 8;
-                }
-            }
+            decoded(pdf, number, &head, &color)?;
+            drop(color);
             let mask_head = format!(
                 "/Type /XObject\n/Subtype /Image\n/Width {width}\n/Height {height}\n/BitsPerComponent {alpha_depth}\n/ColorSpace /DeviceGray\n"
             );
-            let body = pack(&alpha, alpha_depth, width, 1);
-            decoded(pdf, smask, mask_head.as_bytes(), &body)?;
+            decoded(pdf, smask, mask_head.as_bytes(), &alpha)?;
             if image.alpha_group != 0 {
                 pdf.write_alpha_group()?;
             }
@@ -769,88 +798,101 @@ fn write_png(
     }
 }
 
-/// Unfiltered PNG samples, Adam7 interlacing undone, one u16 per sample.
-fn deinterlace(raw: &[u8], width: usize, height: usize, channels: usize, depth: usize, interlaced: bool) -> Vec<u16> {
-    let bits_per_pixel = channels * depth;
-    let pixel_bytes = bits_per_pixel.div_ceil(8);
-    let mut out = vec![0u16; width * height * channels];
-    let read_samples = |row: &[u8], count: usize| -> Vec<u16> {
-        let mut samples = Vec::with_capacity(count * channels);
-        for index in 0..count * channels {
-            let value = match depth {
-                16 => u16::from_be_bytes([row[index * 2], row[index * 2 + 1]]),
-                8 => u16::from(row[index]),
-                _ => {
-                    let bit = index * depth;
-                    let byte = row[bit / 8];
-                    u16::from((byte >> (8 - depth - bit % 8)) & ((1 << depth) - 1) as u8)
-                }
-            };
-            samples.push(value);
+/// `count` samples of a row of `depth` bits each.
+fn read_samples(row: &[u8], count: usize, depth: usize, samples: &mut Vec<u16>) {
+    match depth {
+        16 => samples.extend(row.chunks_exact(2).take(count).map(|pair| u16::from_be_bytes([pair[0], pair[1]]))),
+        8 => samples.extend(row.iter().take(count).map(|&value| u16::from(value))),
+        _ => samples.extend((0..count).map(|index| {
+            let bit = index * depth;
+            u16::from((row[bit / 8] >> (8 - depth - bit % 8)) & ((1 << depth) - 1) as u8)
+        })),
+    }
+}
+
+/// Adam7's passes: first column and row, steps between them.
+const ADAM7: [(usize, usize, usize, usize); 7] = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
+
+impl PngInfo {
+    fn channels(&self) -> u8 {
+        match self.color_type {
+            2 => 3,
+            4 => 2,
+            6 => 4,
+            _ => 1,
         }
-        samples
-    };
-    let passes: &[(usize, usize, usize, usize)] = if interlaced {
-        &[(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
-    } else {
-        &[(0, 0, 1, 1)]
-    };
+    }
+
+    /// The passes of the image with pixels in them: where they start,
+    /// their steps, columns and rows.
+    fn passes(&self) -> impl Iterator<Item = ([usize; 4], usize, usize)> {
+        let (width, height) = (self.width as usize, self.height as usize);
+        let passes = if self.interlace != 0 { &ADAM7[..] } else { &[(0, 0, 1, 1)] };
+        passes.iter().filter(move |pass| pass.0 < width && pass.1 < height).map(move |&(x0, y0, dx, dy)| {
+            ([x0, y0, dx, dy], (width - x0).div_ceil(dx), (height - y0).div_ceil(dy))
+        })
+    }
+
+    /// The bytes of a row of `columns` pixels, without its filter type.
+    fn row_bytes(&self, columns: usize) -> usize {
+        (columns * usize::from(self.channels()) * usize::from(self.bit_depth)).div_ceil(8)
+    }
+
+    /// The bytes its data unpacks to.
+    fn unpacked(&self) -> u64 {
+        self.passes().map(|(_, columns, rows)| (self.row_bytes(columns) as u64 + 1) * rows as u64).sum()
+    }
+}
+
+/// The image's rows without filters and interlacing, at the file's depth;
+/// zeros for what the data lacks.
+fn png_rows(raw: Vec<u8>, info: &PngInfo) -> Vec<u8> {
+    let depth = usize::from(info.bit_depth);
+    let pixel_bits = usize::from(info.channels()) * depth;
+    let pixel_bytes = pixel_bits.div_ceil(8);
+    let row_bytes = info.row_bytes(info.width as usize);
+    let size = row_bytes * info.height as usize;
+    if info.interlace == 0 {
+        let mut rows = reader::png_unfilter(raw, row_bytes, pixel_bytes);
+        rows.resize(size, 0);
+        return rows;
+    }
+    let mut out = vec![0u8; size];
     let mut at = 0;
-    for &(x0, y0, dx, dy) in passes {
-        if x0 >= width || y0 >= height {
-            continue;
-        }
-        let columns = (width - x0).div_ceil(dx);
-        let rows = (height - y0).div_ceil(dy);
-        let row_bytes = (columns * bits_per_pixel).div_ceil(8);
-        let length = (row_bytes + 1) * rows;
+    for ([x0, y0, dx, dy], columns, rows) in info.passes() {
+        let bytes = info.row_bytes(columns);
+        let length = (bytes + 1) * rows;
         let pass = raw.get(at..(at + length).min(raw.len())).unwrap_or(&[]);
         at += length;
-        let mut unfiltered = reader::png_unfilter(pass, row_bytes, pixel_bytes);
-        unfiltered.resize(row_bytes * rows, 0);
-        for row in 0..rows {
-            let samples = read_samples(&unfiltered[row * row_bytes..(row + 1) * row_bytes], columns);
-            let y = y0 + row * dy;
+        let pass = reader::png_unfilter(pass.to_vec(), bytes, pixel_bytes);
+        for (row, line) in pass.chunks_exact(bytes).enumerate() {
+            let target = &mut out[(y0 + row * dy) * row_bytes..][..row_bytes];
             for column in 0..columns {
                 let x = x0 + column * dx;
-                let target = (y * width + x) * channels;
-                out[target..target + channels].copy_from_slice(&samples[column * channels..(column + 1) * channels]);
+                if depth >= 8 {
+                    target[x * pixel_bytes..][..pixel_bytes].copy_from_slice(&line[column * pixel_bytes..][..pixel_bytes]);
+                } else {
+                    let (from, to) = (column * depth, x * depth);
+                    let value = line[from / 8] >> (8 - depth - from % 8) & ((1 << depth) - 1) as u8;
+                    target[to / 8] |= value << (8 - depth - to % 8);
+                }
             }
         }
     }
     out
 }
 
-/// Samples packed into rows at `depth` bits, each row byte-aligned.
-fn pack(samples: &[u16], depth: usize, width: usize, channels: usize) -> Vec<u8> {
-    let mut out = Vec::new();
+/// A row's samples at `depth` bits, to a whole byte.
+fn pack(samples: &[u16], depth: usize, out: &mut Vec<u8>) {
     match depth {
-        16 => {
-            for value in samples {
-                out.extend_from_slice(&value.to_be_bytes());
-            }
-        }
+        16 => out.extend(samples.iter().flat_map(|value| value.to_be_bytes())),
         8 => out.extend(samples.iter().map(|&value| value as u8)),
         _ => {
-            for row in samples.chunks(width * channels) {
-                let mut byte = 0u8;
-                let mut used = 0;
-                for &value in row {
-                    byte |= (value as u8) << (8 - depth - used);
-                    used += depth;
-                    if used == 8 {
-                        out.push(byte);
-                        byte = 0;
-                        used = 0;
-                    }
-                }
-                if used > 0 {
-                    out.push(byte);
-                }
+            for part in samples.chunks(8 / depth) {
+                out.push(part.iter().enumerate().fold(0, |byte, (index, &value)| byte | (value as u8) << (8 - depth - index * depth)));
             }
         }
     }
-    out
 }
 
 /// write_epdf: the page as a Form XObject with its resources and
@@ -1012,12 +1054,17 @@ fn write_pdf_page(
         }
         Some(Obj::Array(items)) => {
             let mut body = Vec::new();
+            let most = inflate::limit(image.data.len());
             for (index, item) in items.iter().enumerate() {
                 if let Ok(Obj::Stream(dict, raw)) = file.resolve(item) {
                     body.extend_from_slice(&reader::decode_stream(&dict, &raw, Some(file)).map_err(fail)?);
                 }
                 if index + 1 < items.len() {
                     body.push(b'\n');
+                }
+                // An array can name a stream again and again.
+                if body.len() > most {
+                    return Err(PdfError::Image("PDF inclusion: the page's contents unpack to more than 2 GiB and 100 times the file's size".to_owned()));
                 }
             }
             pdf.raw_stream(number, &head, &body)?;
