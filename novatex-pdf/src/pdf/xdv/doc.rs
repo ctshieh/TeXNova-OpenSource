@@ -89,6 +89,8 @@ pub(crate) struct Shown {
     pub resources: Dict,
     pub images: Vec<i32>,
     pub forms: Vec<i32>,
+    /// The forms of specials; `name_special` makes them resources.
+    special: std::collections::BTreeSet<u32>,
 }
 
 /// A form between pdf:bxobj and pdf:exobj: what is around it.
@@ -517,6 +519,7 @@ impl Interp {
     /// or form without one: the form is lost.
     fn end_capture(&mut self, capture: Capture, attr: Option<&[u8]>, shown: &mut Shown) {
         let mut own = std::mem::replace(shown, capture.shown);
+        self.name_special(&mut own);
         let mut attr = attr.map(|text| self.specials.dictionary(text));
         if let Some(attr) = &mut attr {
             self.take_resources(attr, &mut own);
@@ -538,15 +541,21 @@ impl Interp {
         self.special_forms.insert(id, SpecialForm { content, fonts, shown: own, size: [right - left, up - down] });
     }
 
+    /// The /XObject entries of the forms pdf:uxobj showed.
+    fn name_special(&mut self, shown: &mut Shown) {
+        let entries: Vec<_> = std::mem::take(&mut shown.special).into_iter().map(|id| (format!("Fx{id}").into_bytes(), Obj::User(id))).collect();
+        if !entries.is_empty() {
+            self.specials.put_resource(&mut shown.resources, b"XObject", Obj::Dict(Dict(entries)));
+        }
+    }
+
     /// pdf:uxobj of a form made before.
     fn use_form(&mut self, name: &str, size: &super::specials::Dimensions, at: (i32, i32), shown: &mut Shown) {
         let Some(id) = self.specials.named(name) else { return };
         let Some(form) = self.special_forms.get(&id) else { return };
         let (ox, oy) = self.specials.origin();
         let m = size.placing(form.size, f64::from(at.0) * self.dev.dvi2pts - ox, -f64::from(at.1) * self.dev.dvi2pts - oy);
-        let mut entry = Dict::new();
-        entry.set(&format!("Fx{id}"), Obj::User(id));
-        self.specials.put_resource(&mut shown.resources, b"XObject", Obj::Dict(entry));
+        shown.special.insert(id);
         self.dev.graphics_mode();
         self.dev.gsave();
         self.dev.concat(&m);
@@ -703,6 +712,7 @@ impl Interp {
         while let Some(capture) = captures.pop() {
             self.end_capture(capture, None, shown);
         }
+        self.name_special(shown);
     }
 }
 

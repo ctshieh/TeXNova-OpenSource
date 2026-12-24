@@ -62,7 +62,7 @@ pub(crate) struct Specials {
     colors: Vec<(Color, Color)>,
     /// spc's coordinate stack (bcontent).
     coords: Vec<(f64, f64)>,
-    pub names: Vec<(String, u32)>,
+    pub names: std::collections::HashMap<String, u32>,
     /// Named objects' values by User number.
     pub objects: Vec<Obj>,
     /// Stream data of named objects that are streams.
@@ -198,7 +198,7 @@ fn merge_missing(target: &mut Dict, entries: Dict) {
 
 impl Default for Specials {
     fn default() -> Self {
-        Self { colors: vec![(BLACK, BLACK)], coords: Vec::new(), names: Vec::new(), objects: Vec::new(), streams: Vec::new(), job: None, dicts: Default::default(), merged: Default::default() }
+        Self { colors: vec![(BLACK, BLACK)], coords: Vec::new(), names: Default::default(), objects: Vec::new(), streams: Vec::new(), job: None, dicts: Default::default(), merged: Default::default() }
     }
 }
 
@@ -378,14 +378,14 @@ const MAX_DEPTH: usize = 128;
 
 /// What the objects in a special can name.
 struct Known<'a> {
-    names: &'a [(String, u32)],
+    names: &'a std::collections::HashMap<String, u32>,
     /// NTPF 1.7: `n 0 R` is the job's object n, up to this number.
     objects: Option<usize>,
 }
 
 impl Known<'_> {
     fn name(&self, name: &str) -> Option<Obj> {
-        self.names.iter().find(|(known, _)| known == name).map(|&(_, id)| Obj::User(id))
+        self.names.get(name).map(|&id| Obj::User(id))
     }
 }
 
@@ -701,7 +701,7 @@ impl Specials {
         }
         let dict = match self.job.as_ref().and_then(|job| job.object(number as i32)) {
             Some(crate::expand::pdf::PdfObject::Raw { data: Some(data), stream: false, .. }) => {
-                match object(data, &mut 0, &Known { names: &[], ..self.known() }) {
+                match object(data, &mut 0, &Known { names: &Default::default(), ..self.known() }) {
                     Some(Obj::Dict(dict)) => Some(dict),
                     _ => None,
                 }
@@ -751,7 +751,7 @@ impl Specials {
 
     /// The object a name stands for now.
     pub fn named(&self, name: &str) -> Option<u32> {
-        self.names.iter().find(|(known, _)| known == name).map(|&(_, id)| id)
+        self.names.get(name).copied()
     }
 
     /// A dictionary in a special, or an empty one.
@@ -766,10 +766,7 @@ impl Specials {
         let id = self.objects.len() as u32;
         self.objects.push(value);
         self.streams.push(stream);
-        match self.names.iter_mut().find(|(n, _)| n == name) {
-            Some(entry) => entry.1 = id,
-            None => self.names.push((name.to_owned(), id)),
-        }
+        self.names.insert(name.to_owned(), id);
     }
 
     /// dvi_do_special: every special leaves text mode first.
@@ -956,7 +953,7 @@ impl Specials {
                             for (key, value) in entries.0 {
                                 self.put_resource(resources, &key, value);
                             }
-                        } else if let Some(&(_, id)) = self.names.iter().find(|(n, _)| *n == name) {
+                        } else if let Some(&id) = self.names.get(&name) {
                             match (&mut self.objects[id as usize], value) {
                                 (Obj::Dict(target), Obj::Dict(extra)) => target.merge(&extra),
                                 (Obj::Array(target), item) => target.push(item),
