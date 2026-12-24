@@ -1507,16 +1507,16 @@ fn with_form_marks<'t>(marks: &[Mark<'t>], forms: &OwnMarks<'t>) -> Vec<Mark<'t>
 
 /// NTPF 1.7, part 8: DONE ends with the characters that are not drawn.
 fn write_undrawn(w: &mut Writer) {
-    let undrawn = undrawn::take();
-    w.u32(undrawn.list.len() as u32);
-    for (font, code, reason) in &undrawn.list {
-        match font {
+    let (list, total) = undrawn::take();
+    w.u32(list.len() as u32);
+    for entry in &list {
+        match &entry.font {
             FontRef::Tfm(id) => w.u8(1).u32(*id),
             FontRef::Native(file, face) => w.u8(2).bytes(file.as_bytes()).u32(*face),
         };
-        w.u32(u32::from(*code)).u8(*reason as u8);
+        w.u32(entry.code).u8(entry.reason as u8);
     }
-    w.u8(u8::from(undrawn.more));
+    w.u32(total);
 }
 
 /// An OBJECT, its 1.1 numbers, and (1.3) a form's immediacy and marks.

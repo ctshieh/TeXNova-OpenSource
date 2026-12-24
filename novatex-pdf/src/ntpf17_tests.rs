@@ -1097,6 +1097,41 @@ fn native_glyphs_that_are_not_drawn_are_named() {
     let mut server = crate::server::Server::new();
     for _ in 0..2 {
         let name = "lmroman10-regular.otf 0".to_owned();
-        assert_eq!(crate::ntpf16_tests::undrawn(&mut server, &job), (vec![(name.clone(), 921, 2), (name, 60_000, 2)], false));
+        assert_eq!(crate::ntpf16_tests::undrawn(&mut server, &job), (vec![(name.clone(), 60_000, 2), (name, 921, 2)], 2));
+    }
+}
+
+/// Characters in forms: where a page shows the form first, or at the end.
+#[test]
+fn characters_of_forms_that_are_not_drawn() {
+    let program = crate::ntpf16_tests::made_up_file();
+    let glyphs = |codes: &[u8]| {
+        let mut marks = Marks::default();
+        for &code in codes {
+            marks.glyph(0, 10 * PT, 1, code);
+        }
+        marks
+    };
+    let mut job = job(7, b"", None);
+    job.blob(9, &program).font(1, &crate::ntpf16_tests::plain_font(5 * PT), &[0, 1]);
+    job.type1(1, 9, None, Some("made"), false, b"\0\0");
+    // Form 1 is shown on page 1, 2 by no page but at once written, 3 nowhere.
+    send_form(&mut job, 1, &FormObject::default(), &glyphs(b"AFG"));
+    send_form(&mut job, 2, &FormObject { index: 2, immediate: true, ..FormObject::default() }, &glyphs(b"GH"));
+    send_form(&mut job, 3, &FormObject { index: 3, ..FormObject::default() }, &glyphs(b"X"));
+    page(&mut job, 0, &glyphs(b"AG"), false);
+    page(&mut job, 1, &show(0, 20, 1), false);
+    let named = |list: &[u32]| (list.iter().map(|&code| ("1".to_owned(), code, 1)).collect::<Vec<_>>(), list.len() as u32);
+    for (range, want) in [((0, 2), named(&[71, 70, 72])), ((1, 2), named(&[70, 71, 72])), ((0, 1), named(&[71, 72]))] {
+        job.render(0, range.0, range.1);
+        assert_eq!(crate::ntpf16_tests::undrawn(&mut crate::server::Server::new(), &job), want, "{range:?}");
+        job.messages.pop();
+        // pdfTeX mode.
+        let at = job.messages.iter().position(|(kind, _)| *kind == wire::SETTINGS).unwrap();
+        job.messages[at].1[0] = 0;
+        job.render(0, range.0, range.1);
+        assert_eq!(crate::ntpf16_tests::undrawn(&mut crate::server::Server::new(), &job), want, "pdfTeX mode {range:?}");
+        job.messages.pop();
+        job.messages[at].1[0] = 1;
     }
 }

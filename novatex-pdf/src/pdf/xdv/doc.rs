@@ -142,8 +142,8 @@ pub(crate) enum FontKind {
 /// A PDF font (pdf_font) and its resource name.
 #[derive(Clone, Debug)]
 pub(crate) struct PdfFont {
-    /// The first TfmFace's.
-    pub key: usize,
+    /// Those of the TfmFaces it is for.
+    pub keys: Vec<usize>,
     pub ident: String,
     pub resource: String,
     pub kind: FontKind,
@@ -289,7 +289,7 @@ impl Interp {
                         let id = self.font_ids;
                         self.font_ids += 1;
                         self.fonts.push(PdfFont {
-                            key: face.key,
+                            keys: Vec::new(),
                             ident: face.name.clone(),
                             resource: format!("F{id}"),
                             kind: match (&face.bitmap, &face.map) {
@@ -329,6 +329,7 @@ impl Interp {
                 dev
             }
         };
+        self.fonts[self.dev.fonts[dev].font_id].keys.push(face.key);
         self.tfm_loaded.insert(index, dev);
         Some(dev)
     }
@@ -379,7 +380,7 @@ impl Interp {
                                 })
                             };
                             self.fonts.push(PdfFont {
-                                key: 0,
+                                keys: Vec::new(),
                                 ident: key.clone(),
                                 resource: format!("F{id}"),
                                 kind: FontKind::Cid {
@@ -624,10 +625,7 @@ impl Interp {
                     // cannot be read.
                     let count = loaded.as_ref().map_or(0, |(_, advances)| advances.len());
                     if glyphs.iter().any(|glyph| usize::from(glyph.2) >= count) {
-                        let named = undrawn::native(&face.path, face.index);
-                        for glyph in glyphs.iter().filter(|glyph| usize::from(glyph.2) >= count) {
-                            undrawn::note(&named, glyph.2, Reason::NoGlyph);
-                        }
+                        undrawn::native_lacks(&face.path, face.index, glyphs.iter().map(|glyph| glyph.2).filter(|&glyph| usize::from(glyph) >= count));
                     }
                     let Some((dev, advances)) = loaded else { continue };
                     let font_id = self.dev.fonts[dev].font_id;
@@ -854,14 +852,24 @@ fn note_undrawn(font: &PdfFont, dropped: &[(u16, Reason)]) {
     if dropped.is_empty() {
         return;
     }
-    // The identity of a native font is its file, then face, direction, size
-    // and variations.
-    let named = match &font.kind {
-        FontKind::Cid { index, .. } => undrawn::native(font.ident.rsplitn(6, '/').last().unwrap_or(&font.ident), *index),
-        FontKind::Type1 { .. } | FontKind::Bitmap { .. } => undrawn::tfm(font.key),
-    };
-    for &(code, reason) in dropped {
-        undrawn::note(&named, code, reason);
+    match &font.kind {
+        FontKind::Cid { index, gid_to_cid, .. } => {
+            // The glyph numbers of the CIDs. The identity of a native font is
+            // its file, then face, direction, size and variations.
+            let file = font.ident.rsplitn(6, '/').last().unwrap_or(&font.ident);
+            match gid_to_cid {
+                None => undrawn::native_lacks(file, *index, dropped.iter().map(|&(cid, _)| cid)),
+                Some(map) => {
+                    let cids: std::collections::HashSet<u16> = dropped.iter().map(|&(cid, _)| cid).collect();
+                    undrawn::native_lacks(file, *index, (0..=u16::MAX).zip(map.iter()).filter(|(_, cid)| cids.contains(cid)).map(|(gid, _)| gid));
+                }
+            }
+        }
+        FontKind::Type1 { .. } | FontKind::Bitmap { .. } => {
+            for (&key, &(code, reason)) in font.keys.iter().flat_map(|key| dropped.iter().map(move |dropped| (key, dropped))) {
+                undrawn::lacks(key, code as u8, reason);
+            }
+        }
     }
 }
 

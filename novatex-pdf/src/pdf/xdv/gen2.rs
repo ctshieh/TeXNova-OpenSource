@@ -66,8 +66,15 @@ pub(crate) fn write(
     // The job's objects, links, destinations, outlines and images, as the
     // pdfTeX-mode writer writes them.
     let prelude = crate::pdf::xetex_records(pages, &interp, range.clone(), document)?;
-    super::doc::write_document(&mut interp, &glyph_list(), range, Some(&document.settings.clock), prelude.as_ref(), &page_attrs)
-        .map_err(|(font, reason)| PdfError::NativeFontFile { font, reason })
+    let pdf = super::doc::write_document(&mut interp, &glyph_list(), range.clone(), Some(&document.settings.clock), prelude.as_ref(), &page_attrs)
+        .map_err(|(font, reason)| PdfError::NativeFontFile { font, reason })?;
+    let own = forms.iter().filter_map(|mark| match mark {
+        Mark::Form { object, marks, .. } => Some((*object, marks.as_slice())),
+        _ => None,
+    });
+    let written = forms.iter().filter(|mark| matches!(mark, Mark::Form { object, .. } if interp.written_forms.contains(object)));
+    crate::undrawn::find(pages[range].iter().map(|page| page.marks()), &own.collect(), written);
+    Ok(pdf)
 }
 
 /// The pages as the XDV xetex writes them reads in xdvipdfmx: positions
@@ -323,7 +330,7 @@ fn collect<'m>(
                 }
             }
             // pdfTeX's other whatsits have no XDV form.
-            Mark::SavePos { .. } => {}
+            Mark::SavePos { .. } | Mark::Missing(_) => {}
             // NTPF 1.7; no form is known before.
             Mark::Form { h, v, object, .. } => ops.push(Op::Form { h: h.saturating_add(drift), v: *v, object: *object }),
         }

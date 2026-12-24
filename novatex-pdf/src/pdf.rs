@@ -550,7 +550,8 @@ fn write_pages(
             }
         }
     }
-    note_undrawn(fonts, &used, &needed);
+    note_undrawn(fonts, &used, &needed, &base);
+    undrawn::find(pages[range.clone()].iter().map(|page| page.marks()), &HashMap::new(), form_page.into_iter().flat_map(|page| page.marks()));
     let mut tags = std::collections::HashSet::new();
     let mut imports = image::Imports::default();
     // NTPF 1.3: the descriptors of the included pages' fonts come first,
@@ -1381,13 +1382,13 @@ fn scan_glyphs<'a>(
     Ok(())
 }
 
-/// NTPF 1.7: names the characters of the fonts written that come out as
-/// .notdef or as nothing. Of a font that is not embedded and has no encoding
-/// file nothing is known.
-fn note_undrawn(fonts: &[Type1Font<'_>], used: &[[bool; 256]], needed: &[bool]) {
+/// NTPF 1.7: what the fonts written lack of the characters `used`: those that
+/// come out as .notdef or as nothing. Of a font that is not embedded and has
+/// no encoding file nothing is known. `base` has the font each one shares.
+fn note_undrawn(fonts: &[Type1Font<'_>], used: &[[bool; 256]], needed: &[bool], base: &[Option<usize>]) {
     // Fonts share programs (`Type1Font::program`).
     let mut programs: HashMap<*const subset::Program, std::collections::HashSet<&[u8]>> = HashMap::new();
-    for ((resource, slots), _) in fonts.iter().zip(used).zip(needed).filter(|(_, needed)| **needed) {
+    for (shared, ((resource, slots), _)) in fonts.iter().zip(used).zip(needed).enumerate().filter(|(_, (_, needed))| **needed) {
         let glyphs = match resource.program().filter(|_| resource.embedded) {
             Some(program) => Some(&*programs.entry(program).or_insert_with(|| program.glyph_names())),
             None => None,
@@ -1399,7 +1400,9 @@ fn note_undrawn(fonts: &[Type1Font<'_>], used: &[[bool; 256]], needed: &[bool]) 
                 (None, Some(name)) => glyphs.filter(|glyphs| !glyphs.contains(name.as_bytes())).map(|_| Reason::NoGlyph),
             };
             if let Some(reason) = reason {
-                undrawn::note(&undrawn::tfm(font_address(resource.font)), code.into(), reason);
+                for (font, _) in fonts.iter().zip(base).filter(|(_, base)| **base == Some(shared)) {
+                    undrawn::lacks(font_address(font.font), code, reason);
+                }
             }
         }
     }
@@ -2248,7 +2251,7 @@ fn page_content<'a>(
                     .as_bytes(),
                 );
             }
-            Mark::Annotation(_) | Mark::Destination(_) | Mark::SavePos { .. } => {}
+            Mark::Annotation(_) | Mark::Destination(_) | Mark::SavePos { .. } | Mark::Missing(_) => {}
             // Refused by write_document_with_virtual_fonts.
             Mark::NativeGlyphs { .. } => {}
         }

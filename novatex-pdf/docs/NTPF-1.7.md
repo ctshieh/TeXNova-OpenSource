@@ -214,29 +214,48 @@ In every minor version, in both modes.
 ## 8. Characters that are not drawn
 
 A job of minor version 7 gets them at the end of every DONE, after the PDF or
-its length, in both modes:
+its length, in both modes and engines:
 
-    list<font, code u32, reason u8>, more flag
+    count u32, at most 256; then count entries:
+        font    u8 = 1, then FONT id u32
+              | u8 = 2, then file name bytes, face u32      (a NATIVE font)
+        code    u32
+        reason  u8
+    total u32, at least count
 
-    font: 1 u8, FONT id u32
-        | 2 u8, file name bytes, face u32      (a NATIVE font)
+All numbers are little-endian; `bytes` is a u32 length and the bytes. Nothing
+follows `total`. Without such characters it is 8 bytes of zeros.
 
-- `reason` is 1: the encoding (the encoding file, else the program's own)
-  has no name for the character, or .notdef. 2: the program or the
-  BITMAP_FONT has no such glyph. 3: the virtual font has no packet for it. A
-  reader takes a number it does not know as "not drawn".
-- `code` is the character, or a NATIVE font's glyph number.
-- Each font, code and reason comes once, in order of id, then code; at most
-  256, and `more` is 1 when there are others. A NATIVE font's file name is
-  that of NATIVE, cut to 1024 bytes.
-- An expanded font is the FONT it expands. FONTs that share a PDF font (one
-  program and encoding at several sizes) are named by the first one used.
-- The characters are those of the fonts that the written pages use; it can
-  name one that is only on a page outside of the range.
+- What is listed: every different (font, code, reason) that the pages of the
+  PDF just made ask for and that is not drawn. Pages kept from an earlier
+  RENDER count like new ones. A RENDER of some of the pages lists what those
+  pages ask for, no others.
+- `total` is how many there are. The entries are the first of them, in order of
+  first appearance: by page, then by position in the page's marks. A form's
+  marks come where it is shown first, a virtual font's character is replaced by
+  what its packet asks for. Last come those of the forms that are written but
+  that no page of the PDF shows by a mark, such as an immediate form or an
+  annotation's. The same job always gets the same list.
+- `reason` 1: the encoding (the encoding file, else the program's own) has no
+  name for the character, or .notdef. 2: the program or the BITMAP_FONT has no
+  such glyph, or a NATIVE font no glyph of this number. 3: the virtual font has
+  no packet for it. 4: a virtual font's packet asks for a character that the
+  metrics of its base font do not have. A reader takes any other number as "not
+  drawn".
+- `code` is the character, 0 to 255, or a NATIVE font's glyph number, 0 to
+  65535. With reason 4 it can be any number, for a packet can ask for any.
+- `font`: a character that is asked for in a packet (reasons 1, 2 and 4) is
+  named by the base FONT and its code there, not by the virtual font and what
+  was typed; reason 3 has the virtual FONT and its own code. An expanded font
+  is the FONT it expands. FONTs that share one PDF font (a TFM at two sizes)
+  are each named by their own id. A NATIVE font's file name is that of NATIVE,
+  cut to at most 1024 bytes at a character's start; bytes that are not UTF-8
+  are replaced by U+FFFD. Fonts that are the same after that are one font.
 - It is a warning: the PDF is what it is without it, with .notdef or nothing
-  in the character's place. It is empty for most jobs (5 bytes of zeros).
-- Not named: what a TYPE1_NAMED font without an encoding file lacks (its
+  in the character's place.
+- Not listed: what a TYPE1_NAMED font without an encoding file lacks (its
   program is the viewer's); glyph 0 of a NATIVE font, which the engine chose
-  itself; the fonts of an included PDF.
+  itself; the fonts of an included PDF. A character of a page's or form's own
+  marks that the FONT does not have stays ERROR 4 in pdfTeX mode.
 - A job of minor version 6 or earlier gets the DONE of 1.6, without a word
   of these characters.

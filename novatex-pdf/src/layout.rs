@@ -162,6 +162,20 @@ impl PartialEq for NativeWord {
     }
 }
 
+/// A character that a virtual font asks for and no font has.
+#[derive(Clone, Copy, Debug)]
+pub struct Missing<'a> {
+    pub(crate) font: &'a Font,
+    pub(crate) code: u32,
+    pub(crate) reason: crate::undrawn::Reason,
+}
+
+impl PartialEq for Missing<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.font, other.font) && (self.code, self.reason) == (other.code, other.reason)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Mark<'a> {
     Glyph { h: i32, v: i32, glyph: Glyph<'a> },
@@ -170,6 +184,8 @@ pub enum Mark<'a> {
     Pdf { h: i32, v: i32, whatsit: PdfWhatsit },
     /// An image's lower left corner and size.
     Image { h: i32, v: i32, object: i32, width: i32, height: i32 },
+    /// What a virtual font asks for and no font has: nothing is drawn.
+    Missing(Missing<'a>),
     /// A form's lower left corner, and its content's marks.
     Form { h: i32, v: i32, object: i32, marks: Arc<Vec<Mark<'a>>> },
     Annotation(Arc<Annotation>),
