@@ -250,9 +250,10 @@ fn large_files() {
     // 5000 objects at the place of one stream of 1 MB: a PDF of 5 GB.
     let file = one_place(5000, &stream("", &vec![b' '; 1_000_000]));
     assert_eq!(timed("one place", image_job(false, &file, "./a.pdf")), Err((6, Vec::new())));
-    // 200 objects at the place of one array: 10 GB of parsed values.
+    // 200 objects at the place of one array, 10 GB of parsed values: the
+    // work of reading them is over its limit before the memory is.
     let (code, fields) = timed("arrays", image_job(false, &one_place(200, &array(1_000_000)), "./a.pdf")).unwrap_err();
-    assert!(code == 9 && fields[0].contains("too much memory"), "{fields:?}");
+    assert!(code == 9 && fields[0].contains("the file's streams unpack to too much data"), "{fields:?}");
     // The same ends with ERROR 6 at a ceiling.
     let job = image_job(false, &one_place(200, &array(1_000_000)), "./a.pdf");
     assert_eq!(job.run_on(Server::with_max_pdf(Some(50_000_000))).pop().unwrap(), Err((6, Vec::new())));
