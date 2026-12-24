@@ -115,32 +115,6 @@ fn rest_of_line(data: &[u8], at: usize) -> usize {
     end
 }
 
-/// Whether a decrypted private part ends before its glyphs do: embedded as
-/// it is, letters would be missing and nobody told. One that is only written
-/// in a way not known here is not cut short.
-pub(crate) fn is_cut_short(private: &[u8]) -> bool {
-    let Some(at) = find(private, b"/CharStrings", 0) else { return true };
-    let Some((_, _, after_count)) = integer(private, at + 12) else { return token(private, at + 12).1 == private.len() };
-    let Some(begin) = find(private, b"begin", after_count) else { return true };
-    let mut position = begin + 5;
-    loop {
-        let (word, after) = token(private, position);
-        if word.is_empty() {
-            return true;
-        }
-        if private[word.start] != b'/' {
-            return after == private.len() && &private[word] != b"end";
-        }
-        let Some((length, _, after_length)) = integer(private, after) else { return token(private, after).1 == private.len() };
-        let (_, after_rd) = token(private, after_length);
-        position = (after_rd + 1).saturating_add(length);
-        if position >= private.len() {
-            return true;
-        }
-        position = rest_of_line(private, position);
-    }
-}
-
 impl Program {
     pub(crate) fn parse(segments: &[&[u8]], lengths: [usize; 3]) -> Option<Self> {
         let all: Vec<u8> = segments.concat();
@@ -332,6 +306,11 @@ impl Program {
             }
         }
         false
+    }
+
+    /// Its encrypted part reaches its end, as pdfTeX requires.
+    pub(crate) fn is_whole(&self) -> bool {
+        find(&self.private, b"closefile", self.charstrings.2).is_some()
     }
 
     /// The names of the glyphs it has.

@@ -294,7 +294,14 @@ impl<'a> Type1Font<'a> {
         let clear = segments[0];
         let shared = match known.filter(|known| known.parsed.is_some()) {
             Some(known) => known.clone(),
-            None => std::sync::Arc::new(Type1Program { parsed: Some(Self::parse_clear(clear, &segments, encoding)?), ..Type1Program::default() }),
+            None => {
+                let parsed = Self::parse_clear(clear, &segments, encoding)?;
+                // One whose glyphs are not found, or whose end is missing,
+                // does not show in viewers, and nobody would be told.
+                let program = super::subset::Program::parse(&segments, lengths).filter(super::subset::Program::is_whole);
+                let program = Some(program.ok_or(FontResourceError::InvalidPfb)?);
+                std::sync::Arc::new(Type1Program { parsed: Some(parsed), program: program.into(), ..Type1Program::default() })
+            }
         };
         let held = shared.clone();
         let parsed = held.parsed.as_ref().unwrap();
@@ -422,9 +429,6 @@ impl<'a> Type1Font<'a> {
             }
         }
         let private = decrypt_eexec(segments.get(1).copied().unwrap_or_default());
-        if super::subset::is_cut_short(&private) {
-            return Err(FontResourceError::InvalidPfb);
-        }
         let stem_v = std_vw(&private);
         let offset = |part: &str, base: &[u8]| {
             let start = part.as_ptr() as usize - base.as_ptr() as usize;

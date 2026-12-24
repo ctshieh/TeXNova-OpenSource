@@ -1,8 +1,19 @@
 # NTPF 1.7
 
-NTPF 1.7 is NTPF 1.6 (NTPF-1.6.md) plus the parts below. A job of minor
-version 6 or earlier gets the bytes it got from a 1.6 backend, but for the
-form specials of part 3, which work in every minor version.
+NTPF 1.7 is NTPF 1.6 (NTPF-1.6.md) plus the parts below. HELLO_REPLY says
+minor version 7. No message or reply of a job of minor version 6 or earlier
+has another form than from a 1.6 backend, but its PDF or error can differ, by
+what holds in every minor version:
+
+- the form specials of part 3;
+- encrypted files as pictures (part 5) and the errors of pictures (part 6);
+- Type 1 fonts (part 7);
+- limits on included PDF files, where 1.6 had none or a wider one. The work of
+  reading a file is counted for all its pages in the job together, not for
+  each page. The parsed values of a file take at most 1 GiB, else ERROR 9.
+  With `--max-pdf-bytes <n>` those of all files together take at most n or
+  64 MiB, whichever is more, else ERROR 6. The name tree that a named
+  destination is looked for in has at most 2^20 nodes and 2^24 names.
 
 ## 1. Forms in XeTeX mode
 
@@ -199,10 +210,12 @@ In every minor version, in both modes.
   (`dup dup 161 10 getinterval 0 exch putinterval`, `dup dup 127 exch 196
   get put`) is followed. /Ascender, /CapHeight, /Descender and /XHeight of
   its clear text come before the TFM's heights.
-- A program that is cut short is refused as `InvalidPfb`, by ERROR 13 with
-  the font's id: one whose clear text does not reach `eexec`, or whose
-  encrypted part ends before the last glyph does. Up to 1.6 pdfTeX mode
-  embedded the second kind as it was, with letters missing.
+- A program that is cut short or damaged is refused as `InvalidPfb`, by
+  ERROR 13 with the font's id, as pdfTeX refuses it: one whose clear text does
+  not reach `eexec`, in whose encrypted part the glyphs are not found, or
+  whose encrypted part does not reach `closefile`. Up to 1.6 pdfTeX mode
+  embedded the last two kinds as they were, and viewers showed other letters
+  or none.
 - So is one with a glyph name that needs an escape in a PDF: a name with a
   delimiter, `#`, `\` or a byte that is not printable ASCII.
 - pdfTeX mode: /FontBBox, /ItalicAngle and /StemV of a program are cut to

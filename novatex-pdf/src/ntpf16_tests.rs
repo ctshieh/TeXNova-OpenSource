@@ -1519,9 +1519,9 @@ fn characters_without_a_name_are_notdef() {
 #[test]
 fn a_program_cut_short_is_named() {
     let (clear, private) = made_up_program();
-    let end = private.windows(8).rposition(|part| part == b" ND\rend\r").unwrap() + 8;
+    let end = private.windows(9).rposition(|part| part == b"closefile").unwrap() + 9;
     let mut cuts: Vec<(&[u8], &[u8])> = (0..clear.len() - 1).map(|cut| (&clear[..cut], &private[..])).collect();
-    cuts.extend((0..end - 1).map(|cut| (&clear[..], &private[..cut])));
+    cuts.extend((0..end).map(|cut| (&clear[..], &private[..cut])));
     for (clear, private) in cuts {
         for (xetex, whole) in [(false, false), (false, true), (true, false)] {
             match program_job(xetex, whole, clear, private).run().pop().unwrap() {
@@ -1530,8 +1530,9 @@ fn a_program_cut_short_is_named() {
             }
         }
     }
-    // All the glyphs are there.
-    program_job(false, false, &clear, &private[..end]).pdf();
+    for whole in [false, true] {
+        program_job(false, whole, &clear, &private[..end]).pdf();
+    }
 }
 
 /// A program whose clear text can be read and whose glyphs cannot.
@@ -1539,12 +1540,12 @@ fn a_program_cut_short_is_named() {
 #[ignore = "needs TeX Live"]
 fn a_program_with_damaged_glyphs_is_named() {
     let font = Font::from_tfm(&tex_file("cmr10.tfm").unwrap(), Size::Design).unwrap();
-    let mut program = tex_file("cmr10.pfb").unwrap();
-    let start = program.windows(5).position(|part| part == b"eexec").unwrap() + 20;
-    for byte in &mut program[start..start + 20_000] {
-        *byte = 0x55;
-    }
-    for xetex in [false, true] {
+    let good = tex_file("cmr10.pfb").unwrap();
+    let start = good.windows(5).position(|part| part == b"eexec").unwrap() + 20;
+    // One byte changed spoils what comes after it.
+    for (from, count, xetex) in [(start, 20_000, false), (start, 20_000, true), (start + 15_000, 1, false), (start + 15_000, 1, true)] {
+        let mut program = good.clone();
+        program[from..from + count].iter_mut().for_each(|byte| *byte ^= 0x55);
         let mut job = Job::new(6);
         job.settings(Settings::default());
         let at = job.messages.iter().position(|(kind, _)| *kind == wire::SETTINGS).unwrap();
