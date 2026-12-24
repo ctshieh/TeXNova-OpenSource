@@ -200,7 +200,7 @@ pub(crate) struct GlyphInfo<'n> {
 
 /// otf_create_ToUnicode_stream for an Identity-ordered font: None when no
 /// glyph maps.
-pub(crate) fn native(font: &Sfnt<'_>, face: &[u8], index: u32, name: &str, used: &UsedGlyphs, info: &GlyphInfo<'_>, agl: Option<&GlyphList>) -> Option<Vec<u8>> {
+pub(crate) fn native(font: &Sfnt<'_>, name: &str, used: &UsedGlyphs, info: &GlyphInfo<'_>, agl: Option<&GlyphList>) -> Option<Vec<u8>> {
     let (format, sub) = find_cmap(font)?;
     let num_glyphs = usize::from(font.metrics()?.num_glyphs);
     let mut base = vec![-1i64; num_glyphs];
@@ -292,7 +292,7 @@ pub(crate) fn native(font: &Sfnt<'_>, face: &[u8], index: u32, name: &str, used:
     }
     // add_ToUnicode_via_glyph_name.
     if let Some(agl) = agl {
-        let post = ttf_parser::Face::parse(face, index).ok();
+        let post = font.table(b"post").and_then(super::post::GlyphNames::read);
         for gid in 0..num_glyphs {
             let cid = cid_of(gid);
             if !remaining.contains(cid) {
@@ -300,8 +300,7 @@ pub(crate) fn native(font: &Sfnt<'_>, face: &[u8], index: u32, name: &str, used:
             }
             let name = post
                 .as_ref()
-                .and_then(|face| face.tables().post)
-                .and_then(|post| post.names().nth(gid).map(str::to_owned))
+                .and_then(|post| post.get(gid).map(str::to_owned))
                 .or_else(|| info.cff_name.and_then(|name| name(gid as u16)));
             if let Some(unicodes) = name.and_then(|name| agl.unicodes(&name)).filter(|unicodes| !unicodes.is_empty()) {
                 let mut text = Vec::new();
@@ -499,4 +498,66 @@ fn ligature_sets(table: &[u8], num_glyphs: usize) -> Vec<(u16, Vec<(u16, Vec<u16
             Some((gid, ligatures))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A font of six glyphs, with A as glyph 1 in its cmap, without GSUB.
+    fn font(post: &[u8]) -> Vec<u8> {
+        let words = |words: &[u16]| -> Vec<u8> { words.iter().flat_map(|word| word.to_be_bytes()).collect() };
+        let mut maxp = vec![0; 32];
+        maxp[1] = 1;
+        maxp[5] = 6;
+        // Format 4: A, and the end.
+        let cmap = words(&[0, 1, 3, 1, 0, 12, 4, 32, 0, 4, 4, 1, 0, 0x41, 0xFFFF, 0, 0x41, 0xFFFF, 1u16.wrapping_sub(0x41), 1, 0, 0]);
+        let tables = [(b"cmap", cmap), (b"head", vec![0; 54]), (b"hhea", vec![0; 36]), (b"maxp", maxp), (b"post", post.to_vec())];
+        let mut out = words(&[0, 1, tables.len() as u16, 0, 0, 0]);
+        out[..4].copy_from_slice(&[0, 1, 0, 0]);
+        let mut at = 12 + 16 * tables.len();
+        for (tag, data) in &tables {
+            out.extend_from_slice(*tag);
+            out.extend([0, at as u32, data.len() as u32].iter().flat_map(|word| word.to_be_bytes()));
+            at += data.len();
+        }
+        out.extend(tables.into_iter().flat_map(|(_, data)| data));
+        out
+    }
+
+    /// Glyphs that only the post table names take the name its index gives,
+    /// not the string of the glyph's number.
+    #[test]
+    fn glyph_names_of_the_post_table() {
+        let agl = GlyphList::new(&["one;0031\ntwo;0032\nthree;0033\nfour;0034\nB;0042\n"]);
+        let used = (1..6).fold(UsedGlyphs::new(), |mut used, gid| {
+            used.insert(gid);
+            used
+        });
+        let text = |post: &[u8]| {
+            let font = font(post);
+            let info = GlyphInfo { gid_to_cid: Vec::new(), cff_name: None };
+            let cmap = native(&Sfnt::open(&font, 0).unwrap(), "F", &used, &info, Some(&agl)).unwrap();
+            let cmap = String::from_utf8(cmap).unwrap();
+            let lines = cmap.lines().filter(|line| line.starts_with("<000") && !line.ends_with("<FFFF>")).map(str::to_owned);
+            lines.collect::<Vec<String>>()
+        };
+        let mut post = vec![0; 32];
+        post[1] = 2;
+        // Glyph 1 is A by the cmap; 2 one_two, 3 B, 4 three, 5 four.
+        for word in [6u16, 0, 261, 260, 37, 259, 258] {
+            post.extend_from_slice(&word.to_be_bytes());
+        }
+        for name in ["four", "three", "one_two", "x"] {
+            post.push(name.len() as u8);
+            post.extend_from_slice(name.as_bytes());
+        }
+        assert_eq!(text(&post), ["<0001> <0041>", "<0002> <00310032>", "<0003> <0042>", "<0004> <0033>", "<0005> <0034>"]);
+        // No names, or a table cut off: only what the cmap has.
+        post[1] = 3;
+        assert_eq!(text(&post), ["<0001> <0041>"]);
+        post[1] = 2;
+        assert_eq!(text(&post[..40]), ["<0001> <0041>"]);
+        assert_eq!(text(&post[..32]), ["<0001> <0041>"]);
+    }
 }
