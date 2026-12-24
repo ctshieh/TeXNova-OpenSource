@@ -139,7 +139,22 @@ filters of single streams, /EncryptMetadata false) and V 5 with R 5 and 6
   names no object is the first of these errors; one that only an older
   trailer of the file has counts, and so does an encryption dictionary in a
   file that ends before its trailer; the key of R 5 and 6 is checked with
-  /Perms. (pdfTeX copies such content as it is.) Only a file that nowhere
-  says that it is encrypted is copied.
+  /Perms. (pdfTeX copies such content as it is.)
+- When none of the trailers in use has an /Encrypt but the file has one
+  elsewhere, the file is the first of these errors if it is damaged, or if
+  that /Encrypt names an encryption dictionary among the file's objects. A
+  damaged file without encryption that has an encrypted PDF attached as it
+  is can so be refused by mistake.
+- The exception: a file with a sound cross-reference table whose newest
+  section has neither /Encrypt nor a /Prev to one that does, and whose table
+  leaves the encryption dictionary out or whose old /Encrypt is a direct
+  dictionary, is copied as it is. An attached PDF looks the same.
+- A /Crypt filter that is not the first of its stream's filters is left out
+  when it names the filter that streams have anyway; if it names another,
+  or there are two, that is the first of these errors.
+- What is decrypted of one file, counted each time it is read, may be 512
+  MiB and eight times the file's length. More is an ERROR 9 whose text has
+  "encrypted data takes too long to read".
+- A stream with more than 16 filters is an error, encrypted or not.
 - Only the empty user password counts: a file whose owner password is empty
   but whose user password is not is refused, as by pdfTeX.

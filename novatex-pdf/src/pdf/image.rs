@@ -527,7 +527,7 @@ impl Imports {
             match &object {
                 // The dictionary's /Length may be a reference or wrong:
                 // write the real one.
-                Obj::Stream(dict, raw) => pdf.object_bytes(new, &with_length(dict, &raw.data(), &numbers))?,
+                Obj::Stream(dict, raw) => pdf.object_bytes(new, &with_length(dict, &raw.data().map_err(|error| PdfError::Image(format!("PDF inclusion: {}", error.0)))?, &numbers))?,
                 _ => pdf.object_bytes(new, &out)?,
             }
         }
@@ -1104,7 +1104,7 @@ fn write_pdf_page(
                     head.push(b'\n');
                 }
             }
-            pdf.raw_stream(number, &head, &raw.data())?;
+            pdf.raw_stream(number, &head, &raw.data().map_err(fail)?)?;
         }
         Some(Obj::Array(items)) => {
             let mut body = Vec::new();

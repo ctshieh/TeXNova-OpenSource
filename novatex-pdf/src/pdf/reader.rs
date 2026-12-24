@@ -48,11 +48,11 @@ impl Raw {
     }
 
     /// The data, decrypted: a copy that is not kept, if it was encrypted.
-    pub(crate) fn data(&self) -> std::borrow::Cow<'_, [u8]> {
-        match &self.0.cipher {
-            Some(cipher) => cipher.decrypt(self.stored()).into(),
+    pub(crate) fn data(&self) -> Result<std::borrow::Cow<'_, [u8]>> {
+        Ok(match &self.0.cipher {
+            Some(cipher) => cipher.decrypt(self.stored())?.into(),
             None => self.stored().into(),
-        }
+        })
     }
 }
 
@@ -335,6 +335,13 @@ pub(crate) const MAX_STRUCTURE: usize = 1 << 28;
 const MAX_STRUCTURES: usize = 1 << 32;
 /// How many trailers of a damaged file are looked at.
 const MAX_TRAILERS: usize = 64;
+/// How many places with the name /Encrypt are looked at, and how much of
+/// each.
+const MAX_WORDS: usize = 1024;
+const MAX_DIRECT: usize = 4096;
+/// The most filters of one stream.
+const MAX_FILTERS: usize = 16;
+const TOO_MANY_FILTERS: ReadError = ReadError("a stream has too many filters");
 /// The bytes of unpacked object streams kept for their other objects.
 const KEPT_STREAMS: usize = 1 << 27;
 
@@ -517,7 +524,7 @@ impl Parser<'_, '_> {
                     self.meter.take(bytes.len() + ALLOCATION)?;
                 }
                 if let (Obj::Str(text), Some(Encrypted { strings: Some(cipher), .. })) = (&mut obj, &self.crypt) {
-                    *text = cipher.decrypt(text).into();
+                    *text = cipher.decrypt(text)?.into();
                 }
                 Ok(obj)
             }
@@ -615,67 +622,78 @@ impl Parser<'_, '_> {
         }
     }
 
-    /// A stream's cipher. A /Crypt filter, which comes first, is taken from
-    /// its dictionary: copied without encryption it has no meaning.
+    /// A stream's cipher. Its /Crypt filter is taken from its dictionary:
+    /// copied without encryption it has no meaning.
     fn stream_cipher(&self, dict: &mut Dict) -> Result<Option<Cipher>> {
-        let Some(Encrypted { crypt, number, generation, .. }) = &self.crypt else { return Ok(None) };
+        let Some(encrypted) = &self.crypt else { return Ok(None) };
         if matches!(dict.get(b"Type"), Some(Obj::Name(name)) if name.as_ref() == b"XRef") {
             return Ok(None);
         }
-        let resolve = |value: &Obj| self.file.and_then(|file| file.resolve(value).ok()).unwrap_or(Obj::Null);
-        let first = |value: &Obj| match resolve(value) {
-            Obj::Array(items) => items.first().map_or(Obj::Null, resolve),
-            other => other,
-        };
-        let is_crypt = |filter: &Obj| matches!(resolve(filter), Obj::Name(name) if name.as_ref() == b"Crypt");
-        if !dict.get(b"Filter").map(first).is_some_and(|filter| is_crypt(&filter)) {
-            // One that is not the first is wrong and does nothing.
-            if let Some(Obj::Array(filters)) = dict.get(b"Filter").map(resolve) {
-                let places: Vec<usize> = (0..filters.len()).filter(|&index| is_crypt(&filters[index])).collect();
-                if !places.is_empty() {
-                    for (key, value) in &mut dict.0 {
-                        if !matches!(key.as_ref(), b"Filter" | b"DecodeParms") {
-                            continue;
-                        }
-                        if let Obj::Array(items) = resolve(value) {
-                            self.meter.take(ALLOCATION + items.len() * std::mem::size_of::<Obj>())?;
-                            let kept = items.iter().enumerate().filter(|(index, _)| places.binary_search(index).is_err());
-                            *value = Obj::Array(Arc::new(kept.map(|(_, item)| item.clone()).collect()));
-                        }
-                    }
-                }
-            }
-            return crypt.stream_cipher(None, *number, *generation);
-        }
-        let name = match dict.get(b"DecodeParms").map(first) {
-            Some(Obj::Dict(parameters)) => match parameters.get(b"Name").map(resolve) {
-                Some(Obj::Name(name)) => Some(name),
-                _ => None,
-            },
-            _ => None,
-        };
-        for (key, value) in &mut dict.0 {
-            if matches!(key.as_ref(), b"Filter" | b"DecodeParms") {
-                *value = match resolve(value) {
-                    Obj::Array(items) => {
-                        self.meter.take(ALLOCATION + items.len() * std::mem::size_of::<Obj>())?;
-                        Obj::Array(Arc::new(items.iter().skip(1).cloned().collect()))
-                    }
-                    _ => Obj::Array(Arc::default()),
-                };
-            }
-        }
-        let cipher = crypt.stream_cipher(Some(name.as_deref().unwrap_or(b"Identity")), *number, *generation);
+        let cipher = self.taken_cipher(encrypted, dict);
         if let Err(error) = &cipher {
             // Not as if the object were missing.
             let _ = self.meter.over.set(error.clone());
         }
         cipher
     }
+
+    fn taken_cipher(&self, encrypted: &Encrypted<'_>, dict: &mut Dict) -> Result<Option<Cipher>> {
+        let Encrypted { crypt, number, generation, .. } = encrypted;
+        let resolve = |value: &Obj| self.file.and_then(|file| file.resolve(value).ok()).unwrap_or(Obj::Null);
+        // One value, or an array of them.
+        let list = |key: &[u8]| match dict.get(key).map(resolve) {
+            None | Some(Obj::Null) => Ok(Vec::new()),
+            Some(Obj::Array(items)) if items.len() > MAX_FILTERS => Err(TOO_MANY_FILTERS),
+            Some(Obj::Array(items)) => Ok(items.to_vec()),
+            Some(other) => Ok(vec![other]),
+        };
+        let mut filters = list(b"Filter")?;
+        let mut places = (0..filters.len()).filter(|&at| matches!(resolve(&filters[at]), Obj::Name(name) if name.as_ref() == b"Crypt"));
+        let (place, more) = (places.next(), places.next());
+        let Some(place) = place else { return crypt.stream_cipher(None, *number, *generation) };
+        let mut parameters = list(b"DecodeParms")?;
+        let name = match parameters.get(place).map(resolve) {
+            Some(Obj::Dict(own)) => match own.get(b"Name").map(resolve) {
+                Some(Obj::Name(name)) => Some(name),
+                _ => None,
+            },
+            _ => None,
+        };
+        let name = name.as_deref().unwrap_or(b"Identity");
+        // It has to be the first, and the only one; elsewhere it is only
+        // harmless when it says what holds without it.
+        if more.is_some() || (place > 0 && !crypt.is_default(name)) {
+            return Err(PROTECTED);
+        }
+        filters.remove(place);
+        if place < parameters.len() {
+            parameters.remove(place);
+        }
+        for (key, value) in &mut dict.0 {
+            match key.as_ref() {
+                b"Filter" => *value = Obj::Array(Arc::new(std::mem::take(&mut filters))),
+                b"DecodeParms" => *value = Obj::Array(Arc::new(std::mem::take(&mut parameters))),
+                _ => {}
+            }
+        }
+        crypt.stream_cipher(Some(name), *number, *generation)
+    }
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+/// The same for a name, whose slash is looked for first.
+fn find_name(haystack: &[u8], name: &[u8]) -> Option<usize> {
+    let mut from = 0;
+    loop {
+        from += haystack[from..].iter().position(|&byte| byte == b'/')?;
+        if haystack[from..].starts_with(name) {
+            return Some(from);
+        }
+        from += 1;
+    }
 }
 
 fn rfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -712,10 +730,16 @@ pub(crate) struct Contents {
     unpacked: std::sync::atomic::AtomicUsize,
     /// The file is encrypted; its password is empty.
     crypt: Option<Crypt>,
+    /// The built-in encodings of Type 1 programs, by the object number of
+    /// their /FontFile.
+    builtins: std::sync::Mutex<HashMap<u32, Builtin>>,
     /// The page tree's leaves, when they were asked for.
     leaves: std::sync::OnceLock<Result<Arc<Vec<PdfPage>>>>,
     meter: Meter,
 }
+
+/// A font program's encoding, when it could be read.
+pub(crate) type Builtin = Option<Arc<Vec<Option<Arc<[u8]>>>>>;
 
 /// A page with its inherited attributes resolved.
 #[derive(Clone, Debug)]
@@ -756,22 +780,19 @@ impl Contents {
             streams: Default::default(),
             unpacked: Default::default(),
             crypt: None,
+            builtins: Default::default(),
             leaves: Default::default(),
             meter: Meter { budget, parsed: Default::default(), over: Default::default() },
         };
-        if file.read_xref().is_err() || file.trailer.get(b"Root").is_none() {
+        let damaged = file.read_xref().is_err() || file.trailer.get(b"Root").is_none();
+        if damaged {
             // Without what a cross-reference stream over the limits says.
             file.meter.over = Default::default();
             file.reconstruct()?;
         }
         file.within_limits()?;
-        if file.is_protected() {
-            file.crypt = Some(file.read_crypt()?);
-            // What was read without it.
-            file.cache = Default::default();
-            let (_, size) = std::mem::take(&mut *file.streams.lock().unwrap());
-            file.meter.budget.give_back(size);
-        }
+        file.decide_encryption(damaged)?;
+        file.within_limits()?;
         Ok(file)
     }
 
@@ -781,9 +802,10 @@ impl Contents {
         !matches!(self.trailer.get(b"Encrypt"), None | Some(Obj::Null))
     }
 
-    /// Takes /Encrypt and /ID from an older trailer when the newest lacks
-    /// them: a file's objects are all encrypted or none is.
-    fn inherit_encryption(&mut self, older: &Dict) {
+    /// Every trailer and cross-reference stream but the newest comes here:
+    /// /Encrypt and /ID count from any, the newest first. A file's objects
+    /// are all encrypted or none is.
+    fn see_trailer(&mut self, older: &Dict) {
         for key in [&b"Encrypt"[..], b"ID"] {
             if let (None | Some(Obj::Null), Some(value)) = (self.trailer.get(key), older.get(key)) {
                 let value = value.clone();
@@ -791,6 +813,58 @@ impl Contents {
                 self.trailer.0.push((key.into(), value));
             }
         }
+    }
+
+    /// The one decision whether the file is encrypted, when all of its
+    /// trailers that are in use were seen.
+    fn decide_encryption(&mut self, damaged: bool) -> Result<()> {
+        if !self.is_protected() {
+            return if self.unused_encryption(damaged) { Err(PROTECTED) } else { Ok(()) };
+        }
+        self.crypt = Some(self.read_crypt()?);
+        // What was read without it.
+        self.cache = Default::default();
+        let (_, size) = std::mem::take(&mut *self.streams.lock().unwrap());
+        self.meter.budget.give_back(size);
+        Ok(())
+    }
+
+    /// Whether the file has an /Encrypt that no trailer in use led to. It
+    /// can belong to another PDF, attached as it is: a sound file's counts
+    /// only when it names an encryption dictionary among the file's own
+    /// objects. In a damaged file nobody can tell, so any does, and the
+    /// dictionary itself too.
+    fn unused_encryption(&self, damaged: bool) -> bool {
+        for (count, at) in self.words(b"/Encrypt").enumerate() {
+            if count == MAX_WORDS {
+                return damaged;
+            }
+            let lexer = Lexer { data: &self.data[..self.data.len().min(at + MAX_DIRECT)], pos: at };
+            let value = Parser { lexer, file: None, source: None, meter: &self.meter, crypt: None }.object();
+            let counts = match &value {
+                Ok(Obj::Ref(..) | Obj::Dict(_)) if damaged => true,
+                Ok(reference @ Obj::Ref(..)) => {
+                    matches!(self.resolve(reference), Ok(Obj::Dict(dict)) if dict.get(b"Filter").is_some() && dict.get(b"P").is_some())
+                }
+                _ => false,
+            };
+            if counts {
+                return true;
+            }
+        }
+        damaged && self.words(b"/Standard").any(|at| self.data[..at - b"/Standard".len()].trim_ascii_end().ends_with(b"/Filter"))
+    }
+
+    /// Where the file has this name; the places after it.
+    fn words<'s>(&'s self, name: &'static [u8]) -> impl Iterator<Item = usize> + 's {
+        let mut from = 0;
+        std::iter::from_fn(move || loop {
+            let at = from + find_name(&self.data[from..], name)? + name.len();
+            from = at;
+            if self.data.get(at).is_none_or(|byte| !byte.is_ascii_alphanumeric()) {
+                return Some(at);
+            }
+        })
     }
 
     /// The encryption dictionary, whose own strings are not encrypted.
@@ -806,39 +880,43 @@ impl Contents {
             _ => None,
         };
         match id {
-            Some(Ok(Obj::Str(id))) => Crypt::new(&direct(&dict)?, &id),
-            _ => Crypt::new(&direct(&dict)?, b""),
+            Some(Ok(Obj::Str(id))) => Crypt::new(&direct(&dict)?, &id, self.data.len()),
+            _ => Crypt::new(&direct(&dict)?, b"", self.data.len()),
         }
     }
 
     /// An error when a compressed stream of the file was not read for its
     /// size, perhaps behind something that then counted as missing.
     pub(crate) fn within_limits(&self) -> Result<()> {
-        self.meter.over.get().map_or(Ok(()), |error| Err(error.clone()))
+        self.meter.over.get().map_or(Ok(()), |error| Err(error.clone()))?;
+        self.crypt.as_ref().map_or(Ok(()), Crypt::within_limits)
     }
 
     /// Unpacks a cross-reference or object stream.
     fn structure(&self, dict: &Dict, raw: &Raw, file: Option<&Contents>) -> Result<Vec<u8>> {
         use std::sync::atomic::Ordering;
         let most = MAX_STRUCTURE.min(MAX_STRUCTURES - self.unpacked.load(Ordering::Relaxed).min(MAX_STRUCTURES));
-        if raw.0.cipher.is_some() {
-            // Decrypting is work for all that is stored, whatever comes of
-            // it, and far slower than reading: it counts four times.
-            let stored = raw.len().saturating_mul(4);
-            if stored > MAX_STRUCTURES - self.unpacked.load(Ordering::Relaxed).min(MAX_STRUCTURES) {
-                let _ = self.meter.over.set(STRUCTURE_TOO_LONG);
-                return Err(STRUCTURE_TOO_LONG);
-            }
-            self.unpacked.fetch_add(stored, Ordering::Relaxed);
-        }
-        let most = most.min(MAX_STRUCTURES - self.unpacked.load(Ordering::Relaxed).min(MAX_STRUCTURES));
-        let data = decode_within(dict, raw.data(), file, most).map_err(|error| if error == TOO_LONG { STRUCTURE_TOO_LONG } else { error });
+        let data = decode_within(dict, raw.data()?, file, most).map_err(|error| if error == TOO_LONG { STRUCTURE_TOO_LONG } else { error });
         if data == Err(STRUCTURE_TOO_LONG) {
             let _ = self.meter.over.set(STRUCTURE_TOO_LONG);
         }
         let data = data?;
         self.unpacked.fetch_add(data.len(), Ordering::Relaxed);
         Ok(data)
+    }
+
+    /// The encoding of the program with this object number, read once:
+    /// every page has its fonts looked at anew.
+    pub(crate) fn builtin(&self, number: Option<u32>, read: impl FnOnce() -> Builtin) -> Builtin {
+        let Some(number) = number else { return read() };
+        if let Some(known) = self.builtins.lock().unwrap().get(&number) {
+            return known.clone();
+        }
+        let encoding = read();
+        let names = encoding.as_deref().map_or(0, |names| names.iter().map(|name| 16 + name.as_ref().map_or(0, |name| name.len() + ALLOCATION)).sum());
+        self.meter.take(ENTRY + names).ok()?;
+        self.builtins.lock().unwrap().insert(number, encoding.clone());
+        encoding
     }
 
     fn object_stream(&self, number: u32) -> Result<Arc<ObjectStream>> {
@@ -896,12 +974,12 @@ impl Contents {
                 self.trailer = trailer.clone();
                 first = false;
             } else {
-                self.inherit_encryption(&trailer);
+                self.see_trailer(&trailer);
             }
             // A hybrid file's XRefStm comes before its own section's /Prev.
             if let Some(Obj::Int(stream)) = trailer.get(b"XRefStm") {
                 if let Ok(older) = self.read_section(*stream as usize) {
-                    self.inherit_encryption(&older);
+                    self.see_trailer(&older);
                 }
             }
             match trailer.get(b"Prev") {
@@ -1061,11 +1139,11 @@ impl Contents {
                 if index == 0 {
                     self.trailer = (*dict).clone();
                 } else {
-                    self.inherit_encryption(&dict);
+                    self.see_trailer(&dict);
                 }
             }
         }
-        self.inherit_encryption(&read);
+        self.see_trailer(&read);
         if self.trailer.get(b"Root").is_none() {
             let mut numbers: Vec<u32> = self.entries.keys().copied().collect();
             numbers.sort_unstable();
@@ -1074,7 +1152,7 @@ impl Contents {
                 // A cross-reference stream is a trailer too.
                 if let Ok(Obj::Stream(dict, _)) = &object {
                     if matches!(dict.get(b"Type"), Some(Obj::Name(name)) if name.as_ref() == b"XRef") {
-                        self.inherit_encryption(dict);
+                        self.see_trailer(dict);
                     }
                 }
                 if let Ok(Obj::Dict(dict)) = object {
@@ -1315,7 +1393,7 @@ pub(crate) fn decode_stream(dict: &Dict, raw: &[u8], file: Option<&Contents>) ->
 
 /// The same; an error for more than `most` bytes, or than inflate::limit.
 pub(crate) fn decode_up_to(dict: &Dict, raw: &Raw, file: Option<&Contents>, most: usize) -> Result<Vec<u8>> {
-    let data = decode_within(dict, raw.data(), file, inflate::limit(raw.len()).min(most));
+    let data = decode_within(dict, raw.data()?, file, inflate::limit(raw.len()).min(most));
     if let (Some(file), Err(TOO_LONG)) = (file, &data) {
         let _ = file.meter.over.set(TOO_LONG);
     }
@@ -1330,12 +1408,13 @@ fn decode_within(dict: &Dict, raw: std::borrow::Cow<'_, [u8]>, file: Option<&Con
     };
     let filters: Vec<Obj> = match dict.get(b"Filter").map(resolve) {
         None | Some(Obj::Null) => Vec::new(),
+        Some(Obj::Array(items)) if items.len() > MAX_FILTERS => return Err(TOO_MANY_FILTERS),
         Some(Obj::Array(items)) => items.iter().map(resolve).collect(),
         Some(other) => vec![other],
     };
     let parameters: Vec<Obj> = match dict.get(b"DecodeParms").map(resolve) {
         None | Some(Obj::Null) => Vec::new(),
-        Some(Obj::Array(items)) => items.iter().map(resolve).collect(),
+        Some(Obj::Array(items)) => items.iter().take(filters.len()).map(resolve).collect(),
         Some(other) => vec![other],
     };
     let mut data = raw.into_owned();

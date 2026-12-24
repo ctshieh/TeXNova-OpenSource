@@ -217,7 +217,14 @@ pub(crate) fn replaced_font(
         Some(Obj::Real(value, _)) => value.round() as i32,
         _ => 0,
     };
-    let builtin = type1.and_then(|(dict, raw)| reader::decode_up_to(&dict, &raw, Some(file), reader::MAX_STRUCTURE).ok()).map(|program| builtin_encoding(&program));
+    let builtin = type1.and_then(|(dict, raw)| {
+        let number = if let Some(Obj::Ref(number, _)) = descriptor.get(b"FontFile") { Some(*number) } else { None };
+        file.builtin(number, || {
+            let program = reader::decode_up_to(&dict, &raw, Some(file), reader::MAX_STRUCTURE).ok()?;
+            Some(Arc::new(builtin_encoding(&program)))
+        })
+    });
+    let builtin = builtin.map(|names| names.to_vec());
     let encoding = gfx_encoding(file, &font, builtin);
     let charset = match descriptor.get(b"CharSet").and_then(|value| file.resolve(value).ok()) {
         Some(Obj::Str(text)) => Some(

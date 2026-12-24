@@ -489,13 +489,6 @@ fn encrypted_pdfs_that_need_no_password() {
             let (code, message) = error(&image_job(xetex, &update("password"), "./a.pdf"));
             assert!(code == 9 && message.contains("this PDF is protected"), "{message}");
         }
-        // A /Crypt filter where none can be is left out.
-        let file = encrypted("identity");
-        let from = b"[/Crypt /FlateDecode] /DecodeParms [<< /Type /CryptFilterDecodeParms /Name /Identity >> null]";
-        let to = b"[/FlateDecode /Crypt] /DecodeParms [null << /Type /CryptFilterDecodeParms /Name /Identity >>]";
-        let at = file.windows(from.len()).position(|part| part == from).unwrap();
-        let moved = one_image(xetex, &[&file[..at], to, &file[at + to.len()..]].concat(), "./a.pdf");
-        assert!(crate::ntpf17_tests::objects(&moved).values().all(|(text, _)| !text.contains("Crypt")));
         // Without its cross-reference table.
         let cut = |name: &str| {
             let file = encrypted(name);
@@ -543,6 +536,150 @@ fn encrypted_pdfs_that_are_refused() {
             let (code, message) = error(&image_job(xetex, &file, "./a.pdf"));
             assert!(code == 9 && message.contains(text), "{message}");
         }
+    }
+}
+
+/// The file with its last section replaced by one with these objects too:
+/// the first number, how many numbers name the place, and the body. `more`:
+/// further entries of the trailer.
+fn updated(name: &str, objects: &[(u32, usize, Vec<u8>)], more: &str) -> Vec<u8> {
+    let mut file = encrypted(name);
+    let at = file.windows(10).rposition(|part| part == b"startxref\n").unwrap() + 10;
+    let old = std::str::from_utf8(&file[at..]).unwrap().lines().next().unwrap().to_owned();
+    let mut table = String::new();
+    for (number, count, body) in objects {
+        table += &format!("{number} {count}\n{}", format!("{:010} 00000 n \n", file.len()).repeat(*count));
+        file.extend([format!("{number} 0 obj\n").as_bytes(), body, b"\nendobj\n"].concat());
+    }
+    let start = file.len();
+    file.extend(format!("xref\n{table}trailer << /Root 1 0 R /Size 100000 /Prev {old} {more} >>\nstartxref\n{start}\n%%EOF\n").bytes());
+    file
+}
+
+fn refused(xetex: bool, file: &[u8], text: &str) {
+    let start = std::time::Instant::now();
+    let (code, message) = error(&image_job(xetex, file, "./a.pdf"));
+    assert!(code == 9 && message.contains(text), "{code} {message}");
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+/// Page 3 of the encrypted files, with these resources and contents.
+fn page_with(resources: &str, contents: &str) -> (u32, usize, Vec<u8>) {
+    (3, 1, format!("<< /Type /Page /Parent 2 0 R /Contents {contents} /Resources << {resources} >> >>").into_bytes())
+}
+
+/// Objects that name one long stream again and again: the strings and
+/// streams a file has decrypted are counted, wherever they are read.
+#[test]
+fn encrypted_data_read_again_and_again() {
+    const TOO_MUCH: &str = "encrypted data takes too long to read";
+    let long = |entries: &str| stream(entries, &vec![0; 1 << 18]);
+    let names = |count: usize, from: usize| (0..count).map(|index| format!("/X{index} {} 0 R ", from + index)).collect::<String>();
+    // The contents of a page, an array of one stream.
+    let contents = page_with("", &format!("[{}]", "20 0 R ".repeat(100)));
+    refused(false, &updated("aes-128", &[contents, (20, 1, long(""))], ""), TOO_MUCH);
+    // Streams that are copied.
+    let copied = page_with(&format!("/XObject << {} >>", names(100, 1000)), "4 0 R");
+    refused(false, &updated("aes-128", &[copied, (1000, 100, long("/Type /XObject"))], ""), TOO_MUCH);
+    // Strings.
+    let strings = page_with(&format!("/Properties << {} >>", names(100, 1000)), "4 0 R");
+    refused(false, &updated("aes-128", &[strings, (1000, 100, format!("<< /A ({}) >>", "a".repeat(1 << 18)).into_bytes())], ""), TOO_MUCH);
+    // Font programs: many fonts with one, which is read once, and many
+    // numbers for the place of one.
+    let fonts = |programs: usize| {
+        let mut all = vec![page_with(&format!("/Font << {} >>", names(100, 1000)), "4 0 R"), (5000, programs, long(""))];
+        for index in 0..100u32 {
+            all.push((1000 + index, 1, format!("<< /Type /Font /Subtype /Type1 /BaseFont /CMR10 /FontDescriptor {} 0 R >>", 2000 + index).into_bytes()));
+            all.push((2000 + index, 1, format!("<< /Type /FontDescriptor /FontName /CMR10 /FontFile {} 0 R >>", 5000 + index as usize % programs).into_bytes()));
+        }
+        all
+    };
+    let read = |programs: usize| {
+        let file = crate::pdf::reader::PdfFile::parse(updated("aes-128", &fonts(programs), "").into()).unwrap();
+        let mapped = std::sync::Arc::new(crate::pdf::epdf_font::MapFont { ps_name: b"CMR10".to_vec(), program: b"".as_slice().into(), flags: None, subset: true });
+        for number in 1000..1100 {
+            let font = crate::pdf::epdf_font::replaced_font(&file, number, &|_| Some(mapped.clone()));
+            assert!(font.is_some());
+        }
+        file.within_limits()
+    };
+    assert_eq!(read(1), Ok(()));
+    assert!(read(100).unwrap_err().0.contains(TOO_MUCH));
+}
+
+/// Filters are counted before they are looked at.
+#[test]
+fn long_lists_of_filters() {
+    let names: String = (0..1000).map(|index| format!("/X{index} {} 0 R ", 1000 + index)).collect();
+    let file = |filters: usize| {
+        let list = format!("[{}]", "/A ".repeat(filters)).into_bytes();
+        updated("aes-128", &[page_with(&format!("/XObject << {names} >>"), "4 0 R"), (20, 1, list), (1000, 1000, stream("/Filter 20 0 R", b"0 g"))], "")
+    };
+    image_job(false, &file(16), "./a.pdf").pdf();
+    for count in [17, 700_000] {
+        refused(false, &file(count), "too many filters");
+    }
+}
+
+/// A /Crypt filter that is not the first one.
+#[test]
+fn crypt_filters_in_other_places() {
+    let from = b"[/Crypt /FlateDecode] /DecodeParms [<< /Type /CryptFilterDecodeParms /Name /Identity >> null]";
+    let moved = |to: &str| {
+        let file = encrypted("identity");
+        let at = file.windows(from.len()).position(|part| part == from).unwrap();
+        // The offsets stay.
+        [&file[..at], format!("{to:<width$}", width = from.len()).as_bytes(), &file[at + from.len()..]].concat()
+    };
+    for xetex in [false, true] {
+        let default = one_image(xetex, &moved("[/FlateDecode /Crypt] /DecodeParms [null << /Name /StdCF >>]"), "./a.pdf");
+        assert!(crate::ntpf17_tests::objects(&default).values().all(|(text, _)| !text.contains("Crypt")));
+        for other in [
+            "[/FlateDecode /Crypt] /DecodeParms [null << /Name /Identity >>]",
+            "[/FlateDecode /Crypt]",
+            "[/Crypt /Crypt] /DecodeParms [<< /Name /StdCF >> << /Name /StdCF >>]",
+        ] {
+            refused(xetex, &moved(other), "this PDF is protected");
+        }
+    }
+}
+
+/// Whether a file is encrypted is decided from all of it.
+#[test]
+fn encryption_that_no_trailer_in_use_names() {
+    const PROTECTED: &str = "this PDF is protected";
+    let cut = |name: &str, word: &[u8]| {
+        let file = encrypted(name);
+        let at = file.windows(word.len()).rposition(|part| part == word).unwrap();
+        file[..at].to_vec()
+    };
+    let later = b"trailer << /Root 1 0 R /Size 9 >>\nstartxref\n0\n%%EOF\n";
+    // A cross-reference stream, and then a classic trailer.
+    let hybrid = |entry: &str| {
+        let stream = stream(&format!("/Type /XRef /Size 9 /W [1 1 1] /Root 1 0 R {entry}"), b"");
+        [&cut("aes-128", b"xref\n0 ")[..], b"30 0 obj\n", &stream, b"\nendobj\n", later].concat()
+    };
+    // More trailers than are looked at.
+    let many = |name: &str| [&encrypted(name)[..], &b"trailer << /Root 1 0 R >>\n".repeat(100), b"startxref\n0\n%%EOF\n"].concat();
+    // A sound table that starts anew, with or without the dictionary.
+    let anew = |name: &str| {
+        let file = encrypted(name);
+        let table = cut(name, b"trailer")[cut(name, b"xref\n0 ").len()..].to_vec();
+        [&file[..], &table, format!("trailer << /Root 1 0 R /Size 9 >>\nstartxref\n{}\n%%EOF\n", file.len()).as_bytes()].concat()
+    };
+    for xetex in [false, true] {
+        refused(xetex, &hybrid("/Encrypt 8 0 R"), PROTECTED);
+        // Only the dictionary itself.
+        refused(xetex, &hybrid(""), PROTECTED);
+        refused(xetex, &many("aes-128"), PROTECTED);
+        refused(xetex, &anew("aes-128"), PROTECTED);
+        let plain = one_image(xetex, &encrypted("plain"), "./a.pdf");
+        for file in [many("plain"), anew("plain")] {
+            assert!(one_image(xetex, &file, "./a.pdf") == plain);
+        }
+        // Another PDF, attached as it is.
+        let attached = updated("plain", &[(40, 1, stream("/Type /EmbeddedFile", &encrypted("aes-256")))], "");
+        assert!(one_image(xetex, &attached, "./a.pdf") == plain);
     }
 }
 

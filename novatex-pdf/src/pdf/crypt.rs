@@ -32,17 +32,50 @@ enum Method {
     Aes,
 }
 
+/// More than a file of this size needs decrypted: its objects can name one
+/// long stream again and again.
+const TOO_MUCH: ReadError = ReadError("the file's encrypted data takes too long to read");
+
+/// That is eight times what it holds, for all of it can be read more than
+/// once, and this many bytes. Tests have less, for the time they take.
+const ALWAYS: usize = if cfg!(test) { 1 << 21 } else { 1 << 29 };
+
+/// How much of a file may be decrypted, and has been.
+#[derive(Debug)]
+struct Work {
+    most: usize,
+    done: std::sync::atomic::AtomicUsize,
+}
+
 /// How one object's strings or its stream are encrypted.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub(super) struct Cipher {
     aes: bool,
     key: Vec<u8>,
+    work: Arc<Work>,
+}
+
+impl PartialEq for Cipher {
+    fn eq(&self, other: &Self) -> bool {
+        self.aes == other.aes && self.key == other.key
+    }
 }
 
 impl Cipher {
+    /// The one way to a file's encrypted data: strings, streams, object
+    /// streams, fonts and page contents are all read, and counted, here.
     /// Never longer than `data`. An incomplete last block is left out, and
     /// a last byte that is no padding is kept, as readers do.
-    pub(super) fn decrypt(&self, data: &[u8]) -> Vec<u8> {
+    pub(super) fn decrypt(&self, data: &[u8]) -> Result<Vec<u8>> {
+        // The key's own preparation is worth a few hundred bytes.
+        let more = data.len() + 256;
+        if self.work.done.fetch_add(more, std::sync::atomic::Ordering::Relaxed) + more > self.work.most {
+            return Err(TOO_MUCH);
+        }
+        Ok(self.plain(data))
+    }
+
+    fn plain(&self, data: &[u8]) -> Vec<u8> {
         if !self.aes {
             return rc4(&self.key, data);
         }
@@ -63,12 +96,13 @@ pub(super) struct Crypt {
     streams: Method,
     /// /CF.
     filters: Option<Arc<Dict>>,
+    work: Arc<Work>,
 }
 
 impl Crypt {
     /// From the encryption dictionary, its entries resolved, and the first
-    /// string of the trailer's /ID.
-    pub(super) fn new(dict: &Dict, id: &[u8]) -> Result<Self> {
+    /// string of the trailer's /ID. `size`: the file's bytes.
+    pub(super) fn new(dict: &Dict, id: &[u8], size: usize) -> Result<Self> {
         let integer = |key: &[u8]| match dict.get(key) {
             Some(Obj::Int(value)) => Some(*value),
             _ => None,
@@ -108,7 +142,7 @@ impl Crypt {
             let metadata = dict.get(b"EncryptMetadata") != Some(&Obj::Bool(false));
             lengths.into_iter().flatten().find_map(|length| key_128(dict, id, permissions, revision, length, metadata))
         };
-        let mut crypt = Self { key: key.ok_or(PROTECTED)?, strings: Method::Rc4, streams: Method::Rc4, filters };
+        let mut crypt = Self { key: key.ok_or(PROTECTED)?, strings: Method::Rc4, streams: Method::Rc4, filters, work: Arc::new(Work { most: size.saturating_mul(8).saturating_add(ALWAYS), done: Default::default() }) };
         if version >= 4 {
             crypt.strings = crypt.method(name(b"StrF").unwrap_or(b"Identity"))?;
             crypt.streams = crypt.method(name(b"StmF").unwrap_or(b"Identity"))?;
@@ -143,7 +177,7 @@ impl Crypt {
             Method::Aes => true,
         };
         if self.key.len() == 32 {
-            return Some(Cipher { aes, key: self.key.clone() });
+            return Some(Cipher { aes, key: self.key.clone(), work: self.work.clone() });
         }
         let mut text = self.key.clone();
         text.extend_from_slice(&number.to_le_bytes()[..3]);
@@ -151,7 +185,17 @@ impl Crypt {
         if aes {
             text.extend_from_slice(b"sAlT");
         }
-        Some(Cipher { aes, key: md5(&text)[..(self.key.len() + 5).min(16)].to_vec() })
+        Some(Cipher { aes, key: md5(&text)[..(self.key.len() + 5).min(16)].to_vec(), work: self.work.clone() })
+    }
+
+    /// An error once more was asked for than may be decrypted.
+    pub(super) fn within_limits(&self) -> Result<()> {
+        if self.work.done.load(std::sync::atomic::Ordering::Relaxed) > self.work.most { Err(TOO_MUCH) } else { Ok(()) }
+    }
+
+    /// A crypt filter that streams have anyway.
+    pub(super) fn is_default(&self, filter: &[u8]) -> bool {
+        self.method(filter) == Ok(self.streams)
     }
 
     pub(super) fn string_cipher(&self, number: u32, generation: u16) -> Option<Cipher> {
