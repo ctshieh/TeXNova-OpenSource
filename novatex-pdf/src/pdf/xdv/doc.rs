@@ -792,7 +792,7 @@ fn write_font(pdf: &mut dyn super::obj::Sink, font: &PdfFont, agl: &super::agl::
             let glyph_names = names.and_then(|(_, names)| names);
             let name_of = |gid: u16| glyph_names.as_ref().and_then(|names| names.get(usize::from(gid)).cloned());
             let info = super::tounicode::GlyphInfo { gid_to_cid, cff_name: Some(&name_of) };
-            if let Some(cmap) = super::tounicode::native(&sfnt, data, *index, &fontname, used, &info, Some(agl)) {
+            if let Some(cmap) = super::tounicode::native(&sfnt, &fontname, used, &info, Some(agl)) {
                 let tounicode = pdf.alloc();
                 pdf.stream(tounicode, Dict::new(), &cmap, true);
                 dict.set("ToUnicode", Obj::Ref(tounicode));

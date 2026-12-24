@@ -14,6 +14,7 @@ pub(crate) mod gen2;
 pub(crate) mod obj;
 pub(crate) mod pageattr;
 pub(crate) mod read;
+mod post;
 pub(crate) mod sfnt;
 pub(crate) mod specials;
 pub(crate) mod tounicode;
