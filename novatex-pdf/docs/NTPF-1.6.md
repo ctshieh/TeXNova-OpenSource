@@ -138,6 +138,10 @@ ERROR 2.
   with those read for them, and its page tree has at most 2^20 nodes, as
   has the name tree a named destination is looked up in; else
   it is an error of that image. (All could end the process before.)
+- An included PDF with an /Encrypt in its trailer is an ERROR 9 whose text
+  has "this PDF is protected (encrypted)", in both engine modes, with a
+  password or without. Its streams were copied encrypted before. (pdfTeX
+  reads such a file when it opens without a password, else it stops.)
 - What compressed streams of pictures and included PDFs unpack to is
   limited, and checked while unpacking; beyond a limit: ERROR 9 (IMAGE),
   whose text has the image's object number when it is found in RENDER.

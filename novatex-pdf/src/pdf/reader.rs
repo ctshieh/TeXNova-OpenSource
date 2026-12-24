@@ -327,6 +327,8 @@ const SPARE_ENTRIES: usize = 1 << 16;
 pub(crate) const TOO_LONG: ReadError = ReadError("a compressed stream unpacks to too much data");
 const STRUCTURE_TOO_LONG: ReadError = ReadError("the file's object or cross-reference streams unpack to too much data");
 
+const PROTECTED: ReadError = ReadError("this PDF is protected (encrypted)");
+
 /// An unpacked object stream: where each of its objects starts.
 #[derive(Debug)]
 struct ObjectStream {
@@ -528,7 +530,17 @@ impl PdfFile {
             file.reconstruct()?;
         }
         file.within_limits()?;
+        if file.is_protected() {
+            return Err(PROTECTED);
+        }
         Ok(file)
+    }
+
+    /// The file has an encryption dictionary: its strings and streams
+    /// cannot be copied as they are. pdfTeX decrypts those that open without
+    /// a password.
+    fn is_protected(&self) -> bool {
+        self.trailer.get(b"Encrypt").is_some_and(|encrypt| self.resolve(encrypt) != Ok(Obj::Null))
     }
 
     /// An error when a compressed stream of the file was not read for its
@@ -750,13 +762,23 @@ impl PdfFile {
         if self.trailer.get(b"Root").is_none() {
             let numbers: Vec<u32> = self.entries.keys().copied().collect();
             for number in numbers {
-                if let Ok(Obj::Dict(dict)) = self.object(number) {
+                let object = self.object(number);
+                // A cross-reference stream is a trailer too.
+                if let Ok(Obj::Stream(dict, _)) = &object {
+                    if let (Some(Obj::Name(name)), Some(encrypt)) = (dict.get(b"Type"), dict.get(b"Encrypt")) {
+                        if name.as_ref() == b"XRef" {
+                            self.trailer.0.push((b"Encrypt".as_slice().into(), encrypt.clone()));
+                        }
+                    }
+                }
+                if let Ok(Obj::Dict(dict)) = object {
                     if matches!(dict.get(b"Type"), Some(Obj::Name(name)) if name.as_ref() == b"Catalog") {
                         root = Some(number);
                     }
                 }
             }
-            let root = root.ok_or(ReadError("no catalog"))?;
+            // An encrypted file's catalog can be in an encrypted stream.
+            let root = root.ok_or_else(|| if self.is_protected() { PROTECTED } else { ReadError("no catalog") })?;
             self.trailer.0.push((b"Root".as_slice().into(), Obj::Ref(root, 0)));
         }
         Ok(())

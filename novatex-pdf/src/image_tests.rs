@@ -373,3 +373,30 @@ fn a_named_destination_is_found_or_given_up() {
         assert!(start.elapsed().as_secs() < 60);
     }
 }
+
+#[test]
+fn a_protected_pdf_is_an_error() {
+    let plain = String::from_utf8(page_file(stream("", b"0 g"), 1)).unwrap();
+    let with = |entry: &str| plain.replace("trailer << ", &format!("trailer << {entry} ")).into_bytes();
+    assert_ne!(with("/A 1"), plain.as_bytes());
+    // The same without a trailer, and with a cross-reference stream.
+    let xref = "9 0 obj\n<< /Type /XRef /Encrypt << /Filter /Standard >> /Length 0 >>\nstream\n\nendstream\nendobj\n";
+    let broken = |plain: &str| format!("{}{xref}startxref\n0\n%%EOF\n", &plain[..plain.find("trailer").unwrap()]).into_bytes();
+    let hidden = broken(&plain.replace("/Type /Catalog", "/Type /Cat"));
+    for xetex in [false, true] {
+        for file in [with("/Encrypt << /Filter /Standard /V 1 >>"), with("/Encrypt 4 0 R"), with("/Encrypt 1"), broken(&plain), hidden.clone()] {
+            let (code, fields) = image_job(xetex, &file, "./a.pdf").run().pop().unwrap().unwrap_err();
+            assert!(code == 9 && fields[0].contains("this PDF is protected"), "{fields:?}");
+        }
+        image_job(xetex, &with("/Encrypt null"), "./a.pdf").pdf();
+    }
+}
+
+/// Files named in NTPF_PROTECTED, one a line.
+#[test]
+fn real_protected_pdfs() {
+    let Some(list) = std::env::var_os("NTPF_PROTECTED") else { return };
+    for path in std::fs::read_to_string(list).unwrap().lines() {
+        println!("{path}: {:?}", image_job(false, &std::fs::read(path).unwrap(), "./a.pdf").run().pop().unwrap().map(|pdf| pdf.len()));
+    }
+}
