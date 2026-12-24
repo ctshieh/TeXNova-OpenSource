@@ -8,6 +8,10 @@ what holds in every minor version:
 - the form specials of part 3;
 - encrypted files as pictures (part 5) and the errors of pictures (part 6);
 - Type 1 fonts (part 7);
+- XeTeX mode, minor version 4 and later: the images of one PDF file share what
+  is copied from it, as in pdfTeX mode since 1.4 and as by the XDV driver.
+  Here a file is one by its bytes, whatever its names; one with fonts that the
+  job replaces is copied for each image, as before;
 - limits on included PDF files, where 1.6 had none or a wider one. The work of
   reading a file is counted for all its pages in the job together, not for
   each page. The parsed values of a file take at most 1 GiB, else ERROR 9.

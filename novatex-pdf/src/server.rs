@@ -71,6 +71,37 @@ impl Failure {
     }
 }
 
+/// The PDF files of a job by their bytes: one for all images of the same.
+#[derive(Default)]
+struct SameFiles {
+    by_place: HashMap<usize, Arc<pdf::reader::PdfFile>>,
+    /// The first of each length: only when another has it are bytes hashed.
+    by_length: HashMap<usize, (Arc<[u8]>, Arc<pdf::reader::PdfFile>)>,
+    by_bytes: HashMap<Arc<[u8]>, Arc<pdf::reader::PdfFile>>,
+}
+
+impl SameFiles {
+    /// The file to copy from for an image of `data`; the caller keeps `data`.
+    fn of(&mut self, data: &Arc<[u8]>, own: &Arc<pdf::reader::PdfFile>) -> Arc<pdf::reader::PdfFile> {
+        let place = data.as_ptr() as usize;
+        if let Some(file) = self.by_place.get(&place) {
+            return file.clone();
+        }
+        let file = match self.by_length.get(&data.len()) {
+            None => {
+                self.by_length.insert(data.len(), (data.clone(), own.clone()));
+                own.clone()
+            }
+            Some((first, file)) => {
+                self.by_bytes.entry(first.clone()).or_insert_with(|| file.clone());
+                self.by_bytes.entry(data.clone()).or_insert_with(|| own.clone()).clone()
+            }
+        };
+        self.by_place.insert(place, file.clone());
+        file
+    }
+}
+
 impl From<Malformed> for Failure {
     fn from(error: Malformed) -> Self {
         Self::protocol(error.0)
@@ -428,6 +459,7 @@ impl Server {
             Some(numbering) => numbering.last.max(self.job.objects.len()),
             None => self.job.objects.len(),
         };
+        let mut same_files = SameFiles::default();
         let mut objects = Vec::with_capacity(count);
         let mut form_marks = Vec::new();
         for index in 0..count {
@@ -474,6 +506,13 @@ impl Server {
                     let image_mut = Arc::make_mut(&mut image);
                     image_mut.suppress = None;
                     image_mut.alpha_group = 0;
+                    // As the XDV driver does; a font the job replaces would
+                    // be replaced on every page or on none.
+                    if let (true, pdf::image::ImageKind::Pdf(included)) = (settings.xetex, &mut image_mut.kind) {
+                        if included.fonts.is_empty() {
+                            included.file = same_files.of(&image_mut.data, &included.file);
+                        }
+                    }
                     PdfObject::Image { image, attr, index, size }
                 }
                 PdfObject::Image { mut image, attr, index, size } if image.suppress.is_some() => {

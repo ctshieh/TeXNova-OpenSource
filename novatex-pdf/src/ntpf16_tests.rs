@@ -1603,6 +1603,50 @@ fn a_damaged_program_for_a_picture_is_named() {
     }
 }
 
+/// The pages of one file, named by its bytes: what they use is copied once.
+#[test]
+fn pages_of_one_file_share_its_objects_in_xetex_mode() {
+    let file = |color: &str| {
+        let body = |id: u32, text: &str| format!("{id} 0 obj {text} endobj\n");
+        let page = |id: u32| body(id, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /ExtGState << /G 5 0 R >> >> >>");
+        let objects = [
+            body(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            body(2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>"),
+            page(3),
+            page(4),
+            body(5, &format!("<< /Type /ExtGState /LW {color} >>")),
+        ];
+        format!("%PDF-1.4\n{}trailer << /Root 1 0 R /Size 6 >>\n%%EOF\n", objects.concat()).into_bytes()
+    };
+    let copies = |minor: u16, xetex: bool, last: u32| {
+        let mut job = Job::new(minor);
+        job.blob(3, &file("5")).blob(4, &file("5")).blob(5, &file("7")).settings(Settings::default());
+        let at = job.messages.iter().position(|(kind, _)| *kind == wire::SETTINGS).unwrap();
+        job.messages[at].1[0] = u8::from(xetex);
+        let mut marks = Marks::default();
+        // Twice from one blob, from another of the same bytes under another
+        // name, and from one of the same length.
+        for (number, (blob, name, page)) in [(3, "a.pdf", 1u32), (3, "a.pdf", 2), (4, "b.pdf", 2), (5, "a.pdf", 1)].into_iter().enumerate() {
+            let number = number as u32 + 1;
+            crate::ntpf_tests::image14(&mut job, number, blob, name, &[], 0, 0);
+            let object = &mut job.messages.last_mut().unwrap().1;
+            let at = object.windows(name.len()).position(|part| part == name.as_bytes()).unwrap() + name.len() + 4;
+            object[at..at + 4].copy_from_slice(&page.to_le_bytes());
+            marks.image(0, 100 * PT, number as i32, 6_578_176, 6_578_176);
+        }
+        page(&mut job, 0, &marks);
+        page(&mut job, 1, &marks);
+        job.render(0, 0, last);
+        let pdf = job.pdf();
+        ["/LW 5", "/LW 7"].map(|entry| pdf.windows(entry.len()).filter(|part| *part == entry.as_bytes()).count())
+    };
+    for last in [1, 2] {
+        assert_eq!(copies(4, true, last), [1, 1]);
+        // pdfTeX keeps files of two names apart.
+        assert_eq!(copies(4, false, last), [2, 1]);
+    }
+}
+
 /// A program whose clear text can be read and whose glyphs cannot.
 #[test]
 #[ignore = "needs TeX Live"]
