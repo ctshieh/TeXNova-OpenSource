@@ -832,7 +832,7 @@ fn write_cached_font(pdf: &mut Writer, font: &PdfFont, agl: &super::agl::GlyphLi
             let root = write_font(&mut recording, font, agl, &mut dropped);
             let (recording, dropped) = (Arc::new(recording), Arc::new(dropped));
             if let Ok(mut cache) = cache.lock() {
-                let size = recording.size();
+                let size = recording.size() + dropped.len() * std::mem::size_of::<(u16, Reason)>();
                 if cache.1 + size > FONT_CACHE_BYTES {
                     *cache = Default::default();
                 }

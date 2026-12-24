@@ -1792,6 +1792,12 @@ fn what_a_packet_asks_for() {
     }
 }
 
+/// As docs/NTPF-1.7.md says.
+#[test]
+fn the_longest_list() {
+    assert_eq!(crate::undrawn::MOST_BYTES, 265_736);
+}
+
 #[test]
 fn malformed_jobs_with_characters_that_are_not_drawn() {
     let program = made_up_file();

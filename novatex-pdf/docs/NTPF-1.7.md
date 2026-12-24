@@ -255,7 +255,10 @@ follows `total`. Without such characters it is 8 bytes of zeros.
   in the character's place.
 - Not listed: what a TYPE1_NAMED font without an encoding file lacks (its
   program is the viewer's); glyph 0 of a NATIVE font, which the engine chose
-  itself; the fonts of an included PDF. A character of a page's or form's own
+  itself (it is listed when the font cannot be read at all); the fonts of an
+  included PDF. A character of a page's or form's own
   marks that the FONT does not have stays ERROR 4 in pdfTeX mode.
+- The caller's ceiling (`--max-pdf-bytes`) is for the PDF alone: a DONE can be
+  longer by the list, at most 265,736 bytes.
 - A job of minor version 6 or earlier gets the DONE of 1.6, without a word
   of these characters.
