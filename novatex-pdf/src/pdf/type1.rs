@@ -275,8 +275,8 @@ impl<'a> Type1Font<'a> {
     /// ItalicAngle come from the font program's clear text and StemV from
     /// /StdVW in its private dictionary; Ascent, CapHeight and Descent are
     /// the TFM's height of `h` and `H` and depth of `y`, XHeight its
-    /// x-height, where the clear text has no /Ascender and so on. Glyph names come from the map line's encoding file when it
-    /// has one (`ReEncodeFont`), otherwise from the font's own /Encoding.
+    /// x-height, where the clear text has no /Ascender and so on. Glyph
+    /// names come from the map line's encoding file when it has one (`ReEncodeFont`), otherwise from the font's own /Encoding.
     pub fn from_font_file(font: &'a Font, pfb: &'a [u8], encoding: Option<&'a str>) -> Result<Self, FontResourceError> {
         Self::from_font_file_with(font, pfb, encoding, None)
     }
@@ -394,6 +394,8 @@ impl<'a> Type1Font<'a> {
                     // t1_builtin_enc do in this order (cmcyr7.pfb):
                     // dup dup <from> <count> getinterval <to> exch putinterval
                     // dup dup <to> exch <from> get put
+                    // Each is done once, where it stands: a copy of a copy
+                    // takes what is there by then.
                     let copied = match tokens[at..] {
                         ["dup", "dup", from, count, "getinterval", to, "exch", "putinterval", ..] => Some((from, count, to)),
                         ["dup", "dup", to, "exch", from, "get", "put", ..] => Some((from, "1", to)),
@@ -402,6 +404,7 @@ impl<'a> Type1Font<'a> {
                     if let Some((from, count, to)) = copied {
                         let number = |word: &str| word.parse::<usize>().ok().filter(|&number| number <= 256);
                         if let (Some(from), Some(count), Some(to)) = (number(from), number(count), number(to)) {
+                            // Not a part that leaves the array.
                             if from + count <= 256 && to + count <= 256 {
                                 names.copy_within(from..from + count, to);
                             }
@@ -626,7 +629,7 @@ fn std_vw(private: &[u8]) -> Option<f64> {
     let line = private.split(|byte| matches!(byte, b'\n' | b'\r')).filter_map(|line| line.trim_ascii_start().strip_prefix(b"/StdVW")).last()?;
     let number = line.split(|byte| byte.is_ascii_whitespace() || b"[]{}".contains(byte)).find(|word| !word.is_empty())?;
     let value: f64 = std::str::from_utf8(number).ok()?.parse().ok()?;
-    (value.is_finite() && value.abs() <= 1e6).then(|| value.trunc())
+    (value.is_finite() && value.abs() <= 1e6).then(|| value.trunc() + 0.0)
 }
 
 /// The program as a .pfb file with one part each of clear text, encrypted

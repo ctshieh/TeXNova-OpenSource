@@ -1392,24 +1392,51 @@ fn a_programs_notice_can_have_any_bytes() {
     }
 }
 
-/// As cmcyr7.pfb: codes that get their names by copies inside /Encoding,
-/// and the heights that the clear text gives.
+/// As cmcyr7.pfb: codes that get their names by copies inside /Encoding.
 #[test]
 fn a_programs_encoding_copies_parts_of_itself() {
     let (clear, private) = made_up_program();
     let clear = String::from_utf8_lossy(&clear).replace('\u{fffd}', "c");
-    let copies = "dup 65 /A put\rdup dup 60 10 getinterval 0 exch putinterval dup dup 250 10 getinterval 0 exch putinterval dup dup 127 exch 65 get put ";
-    let clear = clear.replace("dup 65 /A put\r", copies).replace("/PaintType", "/Ascender 701 def\r/CapHeight 702.9 def\r/Descender -203 def\r/XHeight 404 def\r/PaintType");
+    let zeros = [&b"0".repeat(512)[..], b"\rcleartomark\r"].concat();
+    // Whether these codes show the A, of an encoding with these copies.
+    let shows = |copies: &str, codes: &[u8]| -> Vec<bool> {
+        let clear = clear.replace("dup 65 /A put\r", &format!("dup 65 /A put\r{copies} "));
+        let program = pfb(&[(1, clear.as_bytes()), (2, &eexec(&private, 55665)), (1, &zeros)]);
+        codes.iter().map(|&code| text(font_file_job(false, false, &program, None, &[code]).pdf()).contains("/CharSet (/A)")).collect()
+    };
+    assert_eq!(shows("dup dup 60 10 getinterval 0 exch putinterval dup dup 127 exch 65 get put", &[0, 5, 65, 127]), [false, true, true, true]);
+    // A copy of a copy, and copies onto themselves and in a circle.
+    assert_eq!(shows("dup dup 65 1 getinterval 9 exch putinterval dup dup 10 exch 9 get put", &[9, 10, 65]), [true; 3]);
+    assert_eq!(shows("dup dup 0 256 getinterval 0 exch putinterval dup dup 8 exch 65 get put dup dup 65 exch 8 get put", &[8, 65]), [true; 2]);
+    // .notdef copied over a name; the name put after it stays.
+    assert_eq!(shows("dup dup 0 256 getinterval 0 exch putinterval dup dup 65 exch 1 get put", &[65]), [false]);
+    assert_eq!(shows("dup dup 65 exch 1 get put dup 65 /A put", &[65]), [true]);
+    // Outside the array, or no numbers of it: nothing is copied.
+    for copies in [
+        "dup dup 60 200 getinterval 0 exch putinterval",
+        "dup dup 60 10 getinterval 250 exch putinterval",
+        "dup dup 256 exch 65 get put dup dup 5 exch 256 get put dup dup 65 exch 256 get put",
+        "dup dup -1 70 getinterval 4 exch putinterval",
+        "dup dup 18446744073709551615 18446744073709551615 getinterval 5 exch putinterval",
+        "dup dup 65 1 getinterval 5 exch",
+        "dup dup 65 1 getinterval",
+        "dup dup 5 exch 65 get",
+        "dup dup",
+    ] {
+        assert_eq!(shows(copies, &[5, 65]), [false, true], "{copies}");
+    }
+}
+
+/// Heights that the clear text gives come before the TFM's.
+#[test]
+fn a_programs_own_heights() {
+    let (clear, private) = made_up_program();
+    let clear = String::from_utf8_lossy(&clear).replace('\u{fffd}', "c");
+    let clear = clear.replace("/PaintType", "/Ascender 701 def\r/CapHeight 702.9 def\r/Descender -203 def\r/XHeight 404 def\r/PaintType");
     let zeros = [&b"0".repeat(512)[..], b"\rcleartomark\r"].concat();
     let program = pfb(&[(1, clear.as_bytes()), (2, &eexec(&private, 55665)), (1, &zeros)]);
-    for code in [5, 65, 127] {
-        let pdf = text(font_file_job(false, false, &program, None, &[code]).pdf());
-        assert!(pdf.contains("/CharSet (/A)"), "{code}: {pdf}");
-        assert!(pdf.contains("/Ascent 701 /Descent -203 /CapHeight 702 ") && pdf.contains("/XHeight 404 "), "{pdf}");
-    }
-    // Past the end of the array: nothing is copied.
-    let pdf = text(font_file_job(false, false, &program, None, &[0]).pdf());
-    assert!(!pdf.contains("/CharSet (/A)"), "{pdf}");
+    let pdf = text(font_file_job(false, false, &program, None, b"A").pdf());
+    assert!(pdf.contains("/Ascent 701 /Descent -203 /CapHeight 702 ") && pdf.contains("/XHeight 404 "), "{pdf}");
 }
 
 /// pdfTeX takes a .pfa file, parts split in two, bytes after the end's mark
@@ -1729,4 +1756,17 @@ fn many_characters_that_are_not_drawn() {
         let want: Vec<_> = (3..5).flat_map(|id| (0..=255).filter(|code| *code != 1).map(move |code| (id.to_string(), code, if code == 0 { 2 } else { 1 }))).take(256).collect();
         assert!(more && list == want, "{xetex} {list:?}");
     }
+}
+
+#[test]
+fn malformed_jobs_with_characters_that_are_not_drawn() {
+    let program = made_up_file();
+    for xetex in [false, true] {
+        fuzz(&of_minor(font_file_job(xetex, false, &program, Some(b"/E [ /.notdef /A /Q ] def"), &[2, 1, 0, 9]), 7), 1000);
+    }
+    let mut marks = Marks::default();
+    marks.glyph(0, 10 * PT, 3, b'A').glyph(0, 10 * PT, 3, b'Q');
+    let mut job = vf_job(7, 100, &marks);
+    job.render(0, 0, 1);
+    fuzz(&job, 1000);
 }
