@@ -189,5 +189,9 @@ In every minor version, in both modes.
 - pdfTeX mode: a character that the FONT has and the encoding has no name
   for is shown as .notdef, as by pdfTeX. (Up to 1.6 it was ERROR 4; now
   that is only a character the FONT itself lacks.)
-- A program with a glyph name that needs an escape in a PDF is refused: a name with a
+- A program that is cut short is refused as `InvalidPfb`, by ERROR 13 with
+  the font's id: one whose clear text does not reach `eexec`, or whose
+  encrypted part ends before the last glyph does. Up to 1.6 pdfTeX mode
+  embedded the second kind as it was, with letters missing.
+- So is one with a glyph name that needs an escape in a PDF: a name with a
   delimiter, `#`, `\` or a byte that is not printable ASCII.

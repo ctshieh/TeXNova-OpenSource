@@ -1418,6 +1418,15 @@ fn a_program_in_other_parts_is_the_same() {
         for program in &programs[1..] {
             assert!(font_file_job(xetex, whole, program, None, b"A").pdf() == first, "{xetex} {whole} {}", program.len());
         }
+        // Cut anywhere, each is an error or the same program.
+        for program in &programs {
+            for cut in (0..program.len()).step_by(7) {
+                match font_file_job(xetex, whole, &program[..cut], None, b"A").run().pop().unwrap() {
+                    Err((code, fields)) => assert_eq!(code, 13, "{fields:?}"),
+                    Ok(_) => assert!(cut > clear.len() + 300, "{cut} of {}", program.len()),
+                }
+            }
+        }
     }
 }
 
@@ -1444,8 +1453,26 @@ fn characters_without_a_name_are_notdef() {
     }
 }
 
-/// A program whose clear text can be read and whose glyphs cannot: XeTeX
-/// mode names it; pdfTeX mode embeds a program it cannot subset whole.
+/// Letters would be missing, or the whole job fail for one font.
+#[test]
+fn a_program_cut_short_is_named() {
+    let (clear, private) = made_up_program();
+    let end = private.windows(8).rposition(|part| part == b" ND\rend\r").unwrap() + 8;
+    let mut cuts: Vec<(&[u8], &[u8])> = (0..clear.len() - 1).map(|cut| (&clear[..cut], &private[..])).collect();
+    cuts.extend((0..end - 1).map(|cut| (&clear[..], &private[..cut])));
+    for (clear, private) in cuts {
+        for (xetex, whole) in [(false, false), (false, true), (true, false)] {
+            match program_job(xetex, whole, clear, private).run().pop().unwrap() {
+                Err((13, fields)) => assert!(fields.len() == 4 && fields[1..3] == ["7", "made"], "{fields:?}"),
+                other => panic!("{xetex} {whole} {} {} {:?}", clear.len(), private.len(), other.map(|_| "a PDF")),
+            }
+        }
+    }
+    // All the glyphs are there.
+    program_job(false, false, &clear, &private[..end]).pdf();
+}
+
+/// A program whose clear text can be read and whose glyphs cannot.
 #[test]
 #[ignore = "needs TeX Live"]
 fn a_program_with_damaged_glyphs_is_named() {
@@ -1465,8 +1492,8 @@ fn a_program_with_damaged_glyphs_is_named() {
         job.render(0, 0, 1);
         let reply = job.run().pop().unwrap();
         match reply {
-            Err((13, fields)) => assert!(xetex && fields.len() == 4 && fields[1..3] == ["7", "cmr10"], "{fields:?}"),
-            other => assert!(!xetex && other.is_ok(), "{xetex} {:?}", other.err()),
+            Err((13, fields)) => assert!(fields.len() == 4 && fields[1..3] == ["7", "cmr10"], "{fields:?}"),
+            other => panic!("{xetex} {:?}", other.err()),
         }
     }
 }

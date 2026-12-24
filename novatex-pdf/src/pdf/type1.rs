@@ -339,6 +339,11 @@ impl<'a> Type1Font<'a> {
     /// private dictionary and the encoding file, as offsets into them.
     fn parse_clear(clear: &[u8], segments: &[&[u8]], encoding: Option<&str>) -> Result<ParsedProgram, FontResourceError> {
         let words: Vec<&str> = words(clear, b"{}[]").collect();
+        // Every clear part ends so; one that does not was cut short, and
+        // may lack part of its /Encoding.
+        if !words.contains(&"eexec") {
+            return Err(FontResourceError::InvalidPfb);
+        }
         let after = |key: &str| words.iter().position(|word| *word == key).map(|index| &words[index + 1..]);
         let name = after("/FontName")
             .and_then(|rest| rest.first())
@@ -382,6 +387,9 @@ impl<'a> Type1Font<'a> {
             }
         }
         let private = decrypt_eexec(segments.get(1).copied().unwrap_or_default());
+        if super::subset::is_cut_short(&private) {
+            return Err(FontResourceError::InvalidPfb);
+        }
         let stem_v = std_vw(&private).unwrap_or(0.0);
         let offset = |part: &str, base: &[u8]| {
             let start = part.as_ptr() as usize - base.as_ptr() as usize;
