@@ -891,6 +891,12 @@ struct BitmapRecord {
     bitmap: Arc<pdf::bitmap::BitmapFont>,
 }
 
+/// An encoding file, of which only the names count: a comment in another
+/// encoding than UTF-8 is no error, as in pdfTeX.
+fn encoding_text(text: Arc<[u8]>) -> Arc<[u8]> {
+    if std::str::from_utf8(&text).is_ok() { text } else { text.iter().map(|&byte| if byte.is_ascii() { byte } else { 0 }).collect() }
+}
+
 /// NTPF 1.6: the most fonts an ERROR FONT_RESOURCE names.
 const MAX_UNREADABLE: usize = 256;
 
@@ -1033,8 +1039,9 @@ impl Tables {
             let mut r = Reader::new(payload);
             let font = r.u32()?;
             let afm = r.bool()?;
-            let program = server.blob(r.u32()?)?;
+            let program = pdf::regular_program(server.blob(r.u32()?)?);
             let text = r.opt(Reader::u32)?.map(|id| server.blob(id)).transpose()?;
+            let text = if afm { text } else { text.map(encoding_text) };
             let tfm_name = r.opt(|r| r.str().map(str::to_owned))?;
             let whole = r.bool()?;
             let (no_tounicode, file) = if server.minor >= 3 {
@@ -1053,7 +1060,7 @@ impl Tables {
             let font = r.u32()?;
             let ps_name = r.str()?.to_owned();
             let flags = r.opt(Reader::i32)?;
-            let encoding = r.opt(Reader::u32)?.map(|id| server.blob(id)).transpose()?;
+            let encoding = r.opt(Reader::u32)?.map(|id| server.blob(id)).transpose()?.map(encoding_text);
             let tfm_name = r.opt(|r| r.str().map(str::to_owned))?;
             let no_tounicode = r.bool()?;
             if !fonts.contains_key(&font) || expands.contains_key(&font) {
@@ -1487,7 +1494,7 @@ fn decode_object<'p>(payload: &'p [u8], server: &Server, files: &Files) -> Resul
                         Ok((ps_name, program, flags, subset))
                     })?
                     .map(|(ps_name, program, flags, subset)| {
-                        Ok::<_, Failure>(Arc::new(pdf::image::MapFont { ps_name, program: server.blob(program)?, flags, subset }))
+                        Ok::<_, Failure>(Arc::new(pdf::image::MapFont { ps_name, program: pdf::regular_program(server.blob(program)?), flags, subset }))
                     })
                     .transpose()?;
                 lookups.push((asked, found));

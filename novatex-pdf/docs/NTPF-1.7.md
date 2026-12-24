@@ -176,3 +176,18 @@ pdfTeX has no message, names the file as OBJECT 3 gave it. Its text is
 memory", "too long to read", "page tree too large"). Control characters in
 the name are spaces, and bytes that are not UTF-8 are U+FFFD. The texts of
 other errors are what they were.
+
+## 7. Type 1 fonts
+
+In every minor version, in both modes.
+
+- A program (TYPE1, a map font of an included PDF) may be a .pfa file, or a
+  .pfb file whose parts are split, that has bytes after the end's mark or
+  lacks the mark. Its clear text and an encoding file may have bytes that
+  are not UTF-8; only an AFM text has to be UTF-8.
+- An encoding file may have fewer than 256 names.
+- pdfTeX mode: a character that the FONT has and the encoding has no name
+  for is shown as .notdef, as by pdfTeX. (Up to 1.6 it was ERROR 4; now
+  that is only a character the FONT itself lacks.)
+- A program with a glyph name that needs an escape in a PDF is refused: a name with a
+  delimiter, `#`, `\` or a byte that is not printable ASCII.

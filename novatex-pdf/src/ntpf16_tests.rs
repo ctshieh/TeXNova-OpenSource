@@ -1310,6 +1310,140 @@ fn unreadable_fonts_are_named() {
     }
 }
 
+/// A made-up Type 1 program: its clear text and its private part, not yet
+/// encrypted. The notice has the copyright sign of Latin-1, as PT Serif's.
+fn made_up_program() -> (Vec<u8>, Vec<u8>) {
+    let mut clear = b"%!PS-AdobeFont-1.0: MadeUp 1\r11 dict begin\r/FontInfo 2 dict dup begin\r/Notice (\xa9 Nobody) readonly def\rend readonly def\r".to_vec();
+    clear.extend(b"/FontName /MadeUp def\r/PaintType 0 def\r/FontType 1 def\r/FontMatrix [0.001 0 0 0.001 0 0] readonly def\r");
+    clear.extend(b"/Encoding 256 array\r0 1 255 {1 index exch /.notdef put} for\rdup 65 /A put\rreadonly def\r/FontBBox {0 0 500 700} readonly def\r");
+    clear.extend(b"currentdict end\rcurrentfile eexec\r");
+    let mut private = b"0000dup /Private 8 dict dup begin\r/RD {string currentfile exch readstring pop} executeonly def\r/ND {noaccess def} executeonly def\r".to_vec();
+    private.extend(b"/NP {noaccess put} executeonly def\r/BlueValues [] def\r/StdVW [80] def\r/password 5839 def\r");
+    private.extend(b"2 index /CharStrings 2 dict dup begin\r");
+    // 0 500 hsbw, for A a bar, endchar.
+    let bar = [139, 248, 136, 13, 139, 139, 21, 248, 136, 6, 248, 136, 7, 9, 14];
+    for (name, code) in [(".notdef", &[139, 248, 136, 13, 14][..]), ("A", &bar)] {
+        let code = eexec(&[b"0000", code].concat(), 4330);
+        private.extend(format!("/{name} {} RD ", code.len()).bytes().chain(code).chain(*b" ND\r"));
+    }
+    private.extend(b"end\rend\rreadonly put\rnoaccess put\rdup/FontName get exch definefont pop\rmark currentfile closefile\r");
+    (clear, private)
+}
+
+/// The encryption of Adobe Type 1 Font Format, chapter 7.
+fn eexec(plain: &[u8], key: u16) -> Vec<u8> {
+    let mut key = key;
+    let encrypted = plain.iter().map(|byte| {
+        let byte = byte ^ (key >> 8) as u8;
+        key = key.wrapping_add(u16::from(byte)).wrapping_mul(52845).wrapping_add(22719);
+        byte
+    });
+    encrypted.collect()
+}
+
+/// A .pfb file of these parts.
+fn pfb(parts: &[(u8, &[u8])]) -> Vec<u8> {
+    let mut out: Vec<u8> = parts.iter().flat_map(|(kind, part)| [&[0x80, *kind][..], &(part.len() as u32).to_le_bytes(), part].concat()).collect();
+    out.extend([0x80, 3]);
+    out
+}
+
+/// A page with an A of this program, whose segments have right lengths.
+fn program_job(xetex: bool, whole: bool, clear: &[u8], private: &[u8]) -> Job {
+    let zeros = [&b"0".repeat(512)[..], b"\rcleartomark\r"].concat();
+    font_file_job(xetex, whole, &pfb(&[(1, clear), (2, &eexec(private, 55665)), (1, &zeros)]), None, b"A")
+}
+
+/// A page with these characters of a font file's program.
+fn font_file_job(xetex: bool, whole: bool, program: &[u8], encoding: Option<&[u8]>, shown: &[u8]) -> Job {
+    let mut job = Job::new(6);
+    job.settings(Settings::default());
+    let at = job.messages.iter().position(|(kind, _)| *kind == wire::SETTINGS).unwrap();
+    job.messages[at].1[0] = u8::from(xetex);
+    job.font(7, &plain_font(5 * PT), &[0, 7]).blob(9, program);
+    if let Some(encoding) = encoding {
+        job.blob(10, encoding);
+    }
+    job.type1(7, 9, encoding.map(|_| 10), Some("made"), whole, TYPE1_12);
+    let mut marks = Marks::default();
+    for &code in shown {
+        marks.glyph(0, 10 * PT, 7, code);
+    }
+    page(&mut job, 0, &marks);
+    job.render(0, 0, 1);
+    job
+}
+
+/// TeX Live's PTF76F.pfb was refused for its notice.
+#[test]
+fn a_programs_notice_can_have_any_bytes() {
+    let (clear, private) = made_up_program();
+    for (xetex, whole) in [(false, false), (false, true), (true, false)] {
+        let pdf = program_job(xetex, whole, &clear, &private).pdf();
+        if !xetex {
+            let program = crate::ntpf_tests::stream_object(&pdf, 3).1;
+            let program = crate::pdf::inflate::inflate_zlib(&program, true, 1 << 20).unwrap();
+            assert!(program.windows(8).any(|part| part == b"\xa9 Nobody"));
+        }
+        let pdf = text(pdf);
+        assert!(pdf.contains(if xetex { "/Type1C" } else { "/FontFile " }), "{pdf}");
+        assert!(xetex || whole || pdf.contains("/CharSet (/A)"), "{pdf}");
+    }
+}
+
+/// pdfTeX takes a .pfa file, parts split in two, bytes after the end's mark
+/// and a file without the mark: they give the same PDF.
+#[test]
+fn a_program_in_other_parts_is_the_same() {
+    let (clear, private) = made_up_program();
+    let private = eexec(&private, 55665);
+    let zeros = [&b"0".repeat(512)[..], b"\rcleartomark\r"].concat();
+    let parts = |parts: &[(u8, &[u8])], end: &[u8]| {
+        let mut out: Vec<u8> = parts.iter().flat_map(|(kind, part)| [&[0x80, *kind][..], &(part.len() as u32).to_le_bytes(), part].concat()).collect();
+        out.extend(end);
+        out
+    };
+    let hex: String = private.iter().enumerate().map(|(at, byte)| format!("{byte:02X}{}", if at % 32 == 31 { "\r" } else { "" })).collect();
+    let (a, b) = clear.split_at(100);
+    let (c, d) = private.split_at(100);
+    let programs = [
+        parts(&[(1, &clear), (2, &private), (1, &zeros)], &[0x80, 3]),
+        parts(&[(1, a), (1, b), (2, c), (2, d), (1, &zeros[..9]), (1, &zeros[9..])], &[0x80, 3]),
+        parts(&[(1, &clear), (2, &private), (1, &zeros)], &[0x80, 3, b'\n', 0x1a]),
+        parts(&[(1, &clear), (2, &private), (1, &zeros)], &[]),
+        [&clear[..], hex.as_bytes(), &zeros].concat(),
+    ];
+    for (xetex, whole) in [(false, false), (false, true), (true, false)] {
+        let first = font_file_job(xetex, whole, &programs[0], None, b"A").pdf();
+        for program in &programs[1..] {
+            assert!(font_file_job(xetex, whole, program, None, b"A").pdf() == first, "{xetex} {whole} {}", program.len());
+        }
+    }
+}
+
+/// A TFM can have characters that the encoding lacks: pdfTeX shows .notdef.
+/// An encoding file can be short and in Latin-1; a glyph's name can have any
+/// character that needs no escape.
+#[test]
+fn characters_without_a_name_are_notdef() {
+    let (mut clear, private) = made_up_program();
+    let zeros = [&b"0".repeat(512)[..], b"\rcleartomark\r"].concat();
+    let program = |clear: &[u8]| pfb(&[(1, clear), (2, &eexec(&private, 55665)), (1, &zeros)]);
+    let show = |clear: &[u8], encoding: Option<&[u8]>, text: &[u8]| font_file_job(false, false, &program(clear), encoding, text).run().pop().unwrap();
+    let pdf = text(show(&clear, None, b"AB").unwrap());
+    assert!(pdf.contains("/CharSet (/.notdef/A)") && pdf.contains("/LastChar 66"), "{pdf}");
+    let encoding = [&b"% \xa9\n/E [ "[..], &b"/B ".repeat(65), b"/A] def"].concat();
+    let pdf = text(show(&clear, Some(&encoding), b"AZ").unwrap());
+    assert!(pdf.contains("/CharSet (/A)") && pdf.contains("/Differences [65 /A 90 /.notdef ]"), "{pdf}");
+    let long = [&b"/E [ "[..], &b"/A ".repeat(257), b"] def"].concat();
+    assert!(show(&clear, Some(&long), b"A").is_err());
+    let at = clear.windows(10).position(|part| part == b"dup 65 /A ").unwrap();
+    for (name, taken) in [("pedal.*", true), ("a#41", false), ("a\\", false), ("a(", false), ("a\u{e9}", false)] {
+        clear.splice(at.., format!("dup 65 /{name} put\rreadonly def\r/FontBBox {{0 0 500 700}} readonly def\rcurrentfile eexec\r").bytes());
+        assert_eq!(show(&clear, None, b"A").is_ok(), taken, "{name}");
+    }
+}
+
 /// A program whose clear text can be read and whose glyphs cannot: XeTeX
 /// mode names it; pdfTeX mode embeds a program it cannot subset whole.
 #[test]

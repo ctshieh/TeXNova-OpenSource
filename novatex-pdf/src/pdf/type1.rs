@@ -167,9 +167,7 @@ impl<'a> Type1Font<'a> {
 
     pub fn new(font: &'a Font, pfb: &'a [u8], afm: &'a str) -> Result<Self, FontResourceError> {
         let (segments, lengths) = parse_pfb(pfb)?;
-        let header = std::str::from_utf8(segments[0]).map_err(|_| FontResourceError::InvalidPfb)?;
-        let ps_name = header
-            .split_ascii_whitespace()
+        let ps_name = words(segments[0], b"")
             .skip_while(|&part| part != "/FontName")
             .nth(1)
             .and_then(|part| part.strip_prefix('/'))
@@ -252,6 +250,17 @@ impl<'a> Type1Font<'a> {
     }
 }
 
+/// The words of a program's clear text, between white space and these
+/// delimiters. A notice can have bytes that are no UTF-8 (the copyright sign of
+/// Windows or the Mac); a word with one is no key or number, nor a name that
+/// `valid_name` takes: "/\0".
+fn words<'t>(clear: &'t [u8], delimiters: &'static [u8]) -> impl Iterator<Item = &'t str> {
+    clear
+        .split(|byte| byte.is_ascii_whitespace() || delimiters.contains(byte))
+        .filter(|word| !word.is_empty())
+        .map(|word| std::str::from_utf8(word).unwrap_or("/\0"))
+}
+
 impl<'a> Type1Font<'a> {
     /// A font as pdfTeX writes it from a map entry, without an AFM
     /// (writefont.c and writet1.c): the descriptor's FontBBox and
@@ -274,14 +283,15 @@ impl<'a> Type1Font<'a> {
         known: Option<&std::sync::Arc<Type1Program>>,
     ) -> Result<Self, FontResourceError> {
         let (segments, lengths) = parse_pfb(pfb)?;
-        let clear = std::str::from_utf8(segments[0]).map_err(|_| FontResourceError::InvalidPfb)?;
+        let clear = segments[0];
         let shared = match known.filter(|known| known.parsed.is_some()) {
             Some(known) => known.clone(),
             None => std::sync::Arc::new(Type1Program { parsed: Some(Self::parse_clear(clear, &segments, encoding)?), ..Type1Program::default() }),
         };
         let held = shared.clone();
         let parsed = held.parsed.as_ref().unwrap();
-        let in_clear = |(start, end): (u32, u32)| &clear[start as usize..end as usize];
+        // A name that was found there.
+        let in_clear = |(start, end): (u32, u32)| std::str::from_utf8(&clear[start as usize..end as usize]).unwrap_or("");
         let mut names = [None; 256];
         for (code, (slot, place)) in names.iter_mut().zip(&parsed.names).enumerate() {
             *slot = place.and_then(|place| match place {
@@ -327,8 +337,8 @@ impl<'a> Type1Font<'a> {
 
     /// What `from_font_file` reads from the program's clear text, its
     /// private dictionary and the encoding file, as offsets into them.
-    fn parse_clear(clear: &str, segments: &[&[u8]], encoding: Option<&str>) -> Result<ParsedProgram, FontResourceError> {
-        let words: Vec<&str> = clear.split(|c: char| c.is_ascii_whitespace() || matches!(c, '{' | '}' | '[' | ']')).filter(|word| !word.is_empty()).collect();
+    fn parse_clear(clear: &[u8], segments: &[&[u8]], encoding: Option<&str>) -> Result<ParsedProgram, FontResourceError> {
+        let words: Vec<&str> = words(clear, b"{}[]").collect();
         let after = |key: &str| words.iter().position(|word| *word == key).map(|index| &words[index + 1..]);
         let name = after("/FontName")
             .and_then(|rest| rest.first())
@@ -362,9 +372,10 @@ impl<'a> Type1Font<'a> {
                 for window in tokens.windows(4) {
                     if let ["dup", code, glyph, "put"] = window {
                         if let (Ok(code), Some(glyph)) = (code.parse::<u8>(), glyph.strip_prefix('/')) {
-                            if valid_name(glyph) {
-                                names[usize::from(code)] = Some(glyph);
+                            if !valid_name(glyph) {
+                                return Err(FontResourceError::InvalidPfb);
                             }
+                            names[usize::from(code)] = Some(glyph);
                         }
                     }
                 }
@@ -372,19 +383,19 @@ impl<'a> Type1Font<'a> {
         }
         let private = decrypt_eexec(segments.get(1).copied().unwrap_or_default());
         let stem_v = std_vw(&private).unwrap_or(0.0);
-        let offset = |part: &str, base: &str| {
+        let offset = |part: &str, base: &[u8]| {
             let start = part.as_ptr() as usize - base.as_ptr() as usize;
             (start as u32, (start + part.len()) as u32)
         };
-        let within = |part: &str, base: &str| {
+        let within = |part: &str, base: &[u8]| {
             let at = part.as_ptr() as usize;
             at >= base.as_ptr() as usize && at + part.len() <= base.as_ptr() as usize + base.len()
         };
         let mut places = [None; 256];
         for (place, name) in places.iter_mut().zip(names) {
             *place = name.map(|name| match encoding {
-                Some(text) if within(name, text) => {
-                    let (start, end) = offset(name, text);
+                Some(text) if within(name, text.as_bytes()) => {
+                    let (start, end) = offset(name, text.as_bytes());
                     NamePlace::Encoding(start, end)
                 }
                 _ => {
@@ -399,7 +410,7 @@ impl<'a> Type1Font<'a> {
         let encoding_name = encoding.and_then(|text| {
             let before = &text[..text.find('[')?];
             let name = before.lines().filter(|line| !line.trim_start().starts_with('%')).flat_map(str::split_whitespace).filter_map(|token| token.strip_prefix('/')).last()?;
-            Some(offset(name, text))
+            Some(offset(name, text.as_bytes()))
         });
         Ok(ParsedProgram { name: offset(name, clear), bbox, italic_angle, stem_v, names: places, encoding_name })
     }
@@ -518,7 +529,8 @@ fn standard_flags(ps_name: &str) -> Option<u32> {
     })
 }
 
-/// The names of a PostScript encoding vector, `/Name [ /a /b … ] def`.
+/// The names of a PostScript encoding vector, `/Name [ /a /b … ] def`. One
+/// of fewer than 256 names gives .notdef for the other codes, as in pdfTeX.
 fn encoding_vector<'a>(text: &'a str, names: &mut [Option<&'a str>; 256]) -> Result<(), FontResourceError> {
     let body = text
         .lines()
@@ -535,20 +547,23 @@ fn encoding_vector<'a>(text: &'a str, names: &mut [Option<&'a str>; 256]) -> Res
                 word = &word[index + 1..];
             }
             if word.starts_with(']') {
-                return if code == 256 { Ok(()) } else { Err(FontResourceError::InvalidPfb) };
+                return Ok(());
             }
             for glyph in word.split('/').filter(|part| !part.is_empty()) {
                 let glyph = glyph.trim_end_matches(']');
                 if code >= 256 {
                     return Err(FontResourceError::InvalidPfb);
                 }
-                if glyph != ".notdef" && valid_name(glyph) {
+                if !valid_name(glyph) {
+                    return Err(FontResourceError::InvalidPfb);
+                }
+                if glyph != ".notdef" {
                     names[code] = Some(glyph);
                 }
                 code += 1;
             }
             if word.ends_with(']') {
-                return if code == 256 { Ok(()) } else { Err(FontResourceError::InvalidPfb) };
+                return Ok(());
             }
         }
     }
@@ -578,6 +593,91 @@ fn std_vw(private: &[u8]) -> Option<f64> {
         .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '.')
         .collect();
     text.parse().ok()
+}
+
+/// The program as a .pfb file with one part each of clear text, encrypted
+/// bytes and trailer, as `parse_pfb`'s callers need it: a .pfa file has no
+/// parts, and some .pfb files split theirs, have bytes after the end or lack
+/// its mark. What is neither is left alone, for `parse_pfb` to refuse.
+pub(crate) fn regular_program(data: std::sync::Arc<[u8]>) -> std::sync::Arc<[u8]> {
+    match irregular_parts(&data) {
+        Some(parts) => {
+            let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum::<usize>() + 20);
+            for (kind, part) in [1, 2, 1].into_iter().zip(&parts) {
+                if kind == 1 && part.is_empty() {
+                    continue;
+                }
+                out.extend_from_slice(&[0x80, kind]);
+                out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+                out.extend_from_slice(part);
+            }
+            out.extend_from_slice(&[0x80, 3]);
+            out.into()
+        }
+        None => data,
+    }
+}
+
+/// The three parts of a program that has to be written anew.
+fn irregular_parts(data: &[u8]) -> Option<[Vec<u8>; 3]> {
+    if data.first() == Some(&0x80) {
+        let end = pfb_end(data)?;
+        let ended;
+        let parts = if data[..end].ends_with(&[0x80, 3]) {
+            &data[..end]
+        } else {
+            ended = [&data[..end], &[0x80, 3]].concat();
+            &ended[..]
+        };
+        let (segments, lengths) = parse_pfb(parts).ok()?;
+        if parts.len() == data.len() && segments.len() <= 3 && segments[0].len() == lengths[0] && segments[1].len() == lengths[1] {
+            return None;
+        }
+        let mut all = segments.concat();
+        let trailer = all.split_off(lengths[0] + lengths[1]);
+        let private = all.split_off(lengths[0]);
+        return Some([all, private, trailer]);
+    }
+    if !data.starts_with(b"%!") {
+        return None;
+    }
+    // Type 1 Font Format, chapter 7.2: hexadecimal digits after `eexec`,
+    // then 512 zeros and cleartomark.
+    let find = |needle: &[u8]| data.windows(needle.len()).position(|window| window == needle);
+    let start = find(b"currentfile eexec")? + 17;
+    let start = start + data[start..].iter().take_while(|byte| byte.is_ascii_whitespace()).count();
+    let trailer = data.windows(11).rposition(|window| window == b"cleartomark").filter(|&at| at > start);
+    let mut end = trailer.unwrap_or(data.len());
+    let mut zeros = 0;
+    while trailer.is_some() && end > start && zeros < 512 {
+        match data[end - 1] {
+            b'0' => zeros += 1,
+            byte if byte.is_ascii_whitespace() => {}
+            _ => break,
+        }
+        end -= 1;
+    }
+    let digits: Vec<u8> = data[start..end].iter().filter(|byte| !byte.is_ascii_whitespace()).map_while(|&byte| char::from(byte).to_digit(16)).map(|digit| digit as u8).collect();
+    let private = digits.chunks_exact(2).map(|pair| pair[0] << 4 | pair[1]).collect();
+    Some([data[..start].to_vec(), private, data[end..].to_vec()])
+}
+
+/// Where a .pfb file's parts end, with the mark of the end if there is one.
+fn pfb_end(data: &[u8]) -> Option<usize> {
+    let mut at = 0_usize;
+    loop {
+        if at == data.len() {
+            return Some(at);
+        }
+        match data.get(at..at.checked_add(2)?)? {
+            [0x80, 3] => return Some(at + 2),
+            [0x80, _] => {
+                let size = data.get(at + 2..at + 6)?;
+                at = at.checked_add(6)?.checked_add(u32::from_le_bytes(size.try_into().ok()?) as usize)?;
+            }
+            _ => return None,
+        }
+    }
 }
 
 pub(super) fn parse_pfb(data: &[u8]) -> Result<(Vec<&[u8]>, [usize; 3]), FontResourceError> {
@@ -657,11 +757,10 @@ fn parse_character<'a>(
     Ok(())
 }
 
+/// A name that is the same in PostScript and in PDF, without an escape. (The
+/// musical font feta20 has a glyph `pedal.*`.)
 fn valid_name(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-'))
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic() && !b"()<>[]{}/%#\\".contains(&byte))
 }
 
 /// Unicode glyph-name mappings supplied by the host, normally TeX Live's

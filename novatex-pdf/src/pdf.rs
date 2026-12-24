@@ -27,6 +27,7 @@ use crate::layout::{
 };
 use crate::scaled::{dimension, Unit};
 
+pub(crate) use type1::regular_program;
 pub use type1::{FontResourceError, GlyphUnicode, Type1Font, Type1Program};
 
 const ONE_BP: i32 = 65_782;
@@ -536,6 +537,10 @@ fn write_pages(
         }
         let entry = glyphs.entry((resource.name, resource.lengths)).or_default();
         for (code, _) in slots.iter().enumerate().filter(|(_, used)| **used) {
+            // writet1.c marks .notdef in a program's own encoding only.
+            if resource.names[code].is_none() && resource.embedded && !resource.map_encoding {
+                entry.shown.insert(".notdef");
+            }
             if let Some(name) = resource.names[code] {
                 entry.shown.insert(name);
                 if !entry.codes.iter().any(|(other, _)| usize::from(*other) == code) {
@@ -1668,7 +1673,8 @@ fn font_objects<'a>(
                 // NTPF 1.3: a font without its program and without an
                 // encoding file has no /Encoding and no glyph names.
                 None if !resource.embedded => continue,
-                None => return Err(PdfError::MissingCharacter { font: resource.name.to_owned(), code: code as u8 }),
+                // As pdfTeX, whose TFM can have characters the encoding lacks.
+                None => ".notdef",
             };
             write!(differences, "{code} /{name} ").unwrap();
             if let Some(hex) = unicode.get_for(resource.tfm, name) {
