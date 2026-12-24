@@ -346,9 +346,9 @@ fn read_pdf(
     let count = pages.len();
     let index = match page_name {
         Some(name) => {
-            let reference = file
-                .find_dest_page(name)
-                .ok_or_else(|| format!("PDF inclusion: invalid destination <{}>", String::from_utf8_lossy(name)))?;
+            let reference = file.find_dest_page(name);
+            file.within_limits().map_err(|error| format!("PDF inclusion: {}", error.0))?;
+            let reference = reference.ok_or_else(|| format!("PDF inclusion: invalid destination <{}>", String::from_utf8_lossy(name)))?;
             pages.iter().position(|page| page.reference == reference).ok_or_else(|| {
                 format!("PDF inclusion: destination is not a page <{}>", String::from_utf8_lossy(name))
             })?

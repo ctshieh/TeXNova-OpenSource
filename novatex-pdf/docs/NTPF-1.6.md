@@ -135,7 +135,8 @@ ERROR 2.
   (in mode 0 they ended the process).
 - A special's object nests arrays and dictionaries at most 128 deep; a
   deeper one is ignored. An included PDF's objects go at most 256 deep,
-  with those read for them, and its page tree has at most 2^20 nodes; else
+  with those read for them, and its page tree has at most 2^20 nodes, as
+  has the name tree a named destination is looked up in; else
   it is an error of that image. (All could end the process before.)
 - What compressed streams of pictures and included PDFs unpack to is
   limited, and checked while unpacking; beyond a limit: ERROR 9 (IMAGE),

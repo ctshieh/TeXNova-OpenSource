@@ -329,3 +329,47 @@ fn the_caller_can_lower_the_ceiling() {
     }
     std::fs::remove_file(file).unwrap();
 }
+
+/// Image object 1 of a XeTeX or pdfTeX job is the page of `file` that the
+/// destination `name` is on.
+fn named_page_job(file: &[u8], name: &str) -> Job {
+    let mut job = image_job(false, file, "./a.pdf");
+    let object = &mut job.messages.iter_mut().find(|(kind, _)| *kind == wire::OBJECT).unwrap().1;
+    // After the name, the blob and the page: no named destination.
+    let at = object.windows(7).position(|part| part == b"./a.pdf").unwrap() + 15;
+    assert_eq!(object[at], 0);
+    let mut dest = vec![1];
+    dest.extend((name.len() as u32).to_le_bytes());
+    dest.extend(name.bytes());
+    object.splice(at..=at, dest);
+    job
+}
+
+/// A name tree is looked through up to a number of nodes and names.
+#[test]
+fn a_named_destination_is_found_or_given_up() {
+    let file = |tree: &str, leaf: &str| {
+        pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R /Names << /Dests 5 0 R >> >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /MediaBox [0 0 10 10] /Contents 4 0 R >>".to_vec(),
+            stream("", b"0 g"),
+            tree.as_bytes().to_vec(),
+            leaf.as_bytes().to_vec(),
+        ])
+    };
+    let leaf = "<< /Names [(a) [3 0 R /Fit] (b) [3 0 R /Fit]] >>";
+    // A node that names itself does no harm to what comes before it.
+    for tree in ["<< /Kids [6 0 R] >>", "<< /Kids [6 0 R 5 0 R 5 0 R] >>"] {
+        named_page_job(&file(tree, leaf), "b").pdf();
+    }
+    assert!(named_page_job(&file("<< /Kids [6 0 R] >>", leaf), "c").run().pop().unwrap().unwrap_err().1[0].contains("invalid destination"));
+    let many = format!("<< /Names [{}] >>", "(a) 0 ".repeat(100_000));
+    let kids = format!("<< /Kids [{}] >>", "6 0 R ".repeat(200_000));
+    for (tree, leaf) in [("<< /Kids [5 0 R 5 0 R] >>", leaf), (&kids, &many)] {
+        let start = std::time::Instant::now();
+        let (code, fields) = named_page_job(&file(tree, leaf), "c").run().pop().unwrap().unwrap_err();
+        assert!(code == 9 && fields[0].contains("name tree too large"), "{fields:?}");
+        assert!(start.elapsed().as_secs() < 60);
+    }
+}

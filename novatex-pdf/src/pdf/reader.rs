@@ -334,8 +334,11 @@ struct ObjectStream {
     starts: Vec<usize>,
 }
 
-/// The most nodes of a page tree; one can name its kids again and again.
+/// The most nodes of a page or name tree; one can name its kids again and
+/// again.
 const MAX_NODES: usize = 1 << 20;
+/// The most names looked at in a name tree.
+const MAX_NAMES: usize = 1 << 24;
 
 /// A parser over a buffer; `objects` resolves stream lengths given by
 /// reference.
@@ -900,7 +903,7 @@ impl PdfFile {
         if dest.is_none() {
             if let Some(Obj::Dict(names)) = self.resolved(catalog, b"Names") {
                 if let Some(tree) = self.resolved(&names, b"Dests") {
-                    dest = self.name_tree_lookup(&tree, name, 0);
+                    dest = self.name_tree_lookup(&tree, name, 0, &mut (0, 0));
                 }
             }
         }
@@ -917,13 +920,21 @@ impl PdfFile {
         }
     }
 
-    fn name_tree_lookup(&self, node: &Obj, name: &[u8], depth: u32) -> Option<Obj> {
+    /// `seen` counts the nodes and names looked at; a tree with too many is
+    /// an error of the file (within_limits).
+    fn name_tree_lookup(&self, node: &Obj, name: &[u8], depth: u32, seen: &mut (usize, usize)) -> Option<Obj> {
+        seen.0 += 1;
+        if seen.0 > MAX_NODES || seen.1 > MAX_NAMES {
+            let _ = self.over.set(ReadError("name tree too large"));
+            return None;
+        }
         if depth > 32 {
             return None;
         }
         let node = self.resolve(node).ok()?;
         let dict = node.dict()?;
         if let Some(Obj::Array(names)) = self.resolved(dict, b"Names") {
+            seen.1 += names.len() / 2;
             for pair in names.chunks(2) {
                 if let [Obj::Str(key), value] = pair {
                     if key.as_ref() == name {
@@ -934,7 +945,7 @@ impl PdfFile {
         }
         if let Some(Obj::Array(kids)) = self.resolved(dict, b"Kids") {
             for kid in kids.iter() {
-                if let Some(found) = self.name_tree_lookup(kid, name, depth + 1) {
+                if let Some(found) = self.name_tree_lookup(kid, name, depth + 1, seen) {
                     return Some(found);
                 }
             }
