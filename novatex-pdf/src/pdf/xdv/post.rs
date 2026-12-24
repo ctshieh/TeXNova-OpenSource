@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Glyph names from a font's `post` table (OpenType specification, post),
 //! for the ToUnicode of glyphs no character maps to.
 
@@ -21,7 +22,9 @@ impl<'a> GlyphNames<'a> {
                 let count = usize::from(u16_at(post, 32)?);
                 let (indices, mut rest) = post.get(34..)?.split_at_checked(2 * count)?;
                 let mut strings = Vec::new();
-                while let Some((&length, after)) = rest.split_first() {
+                // No index reaches further.
+                while strings.len() < 65_536 - STANDARD.len() {
+                    let Some((&length, after)) = rest.split_first() else { break };
                     // The last one can be cut off.
                     let Some((string, after)) = after.split_at_checked(usize::from(length)) else { break };
                     strings.push(string);
