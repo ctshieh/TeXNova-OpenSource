@@ -211,11 +211,15 @@ In every minor version, in both modes.
   get put`) is followed. /Ascender, /CapHeight, /Descender and /XHeight of
   its clear text come before the TFM's heights.
 - A program that is cut short or damaged is refused as `InvalidPfb`, by
-  ERROR 13 with the font's id, as pdfTeX refuses it: one whose clear text does
-  not reach `eexec`, in whose encrypted part the glyphs are not found, or
-  whose encrypted part does not reach `closefile`. Up to 1.6 pdfTeX mode
-  embedded the last two kinds as they were, and viewers showed other letters
-  or none.
+  ERROR 13 with the font's id: one whose clear text does not reach `eexec`,
+  or whose encrypted part has no /CharStrings or does not reach `closefile`
+  after them. pdfTeX refuses these, too. A font that is not embedded whole is
+  also refused when its glyphs or /Subrs are in a writing the backend cannot
+  read. In XeTeX mode nothing after the last glyph is needed, as by the XDV
+  driver. Up to 1.6 pdfTeX mode embedded such programs as they were, and viewers
+  showed other letters or none.
+- The same holds for a map font that replaces one of an included PDF; it is
+  ERROR 9 with the picture's name.
 - So is one with a glyph name that needs an escape in a PDF: a name with a
   delimiter, `#`, `\` or a byte that is not printable ASCII.
 - pdfTeX mode: /FontBBox, /ItalicAngle and /StemV of a program are cut to

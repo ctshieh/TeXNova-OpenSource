@@ -62,6 +62,7 @@ pub struct Type1Program {
     parsed: Option<ParsedProgram>,
     pub(crate) packed: std::sync::OnceLock<Vec<u8>>,
     pub(crate) program: std::sync::OnceLock<Option<super::subset::Program>>,
+    cut_short: std::sync::OnceLock<bool>,
     /// The last subset written, by its glyph names: a later PDF of the
     /// same glyphs reuses it.
     pub(crate) last_subset: std::sync::Mutex<Option<(Vec<String>, std::sync::Arc<super::subset::Subset>)>>,
@@ -129,6 +130,22 @@ impl<'a> Type1Font<'a> {
     pub fn embed_whole(mut self) -> Self {
         self.subset = false;
         self
+    }
+
+    /// An error for a program that would not show in viewers, with nobody
+    /// told: damaged, or in a writing not known here and not embedded whole. In XeTeX
+    /// mode the program is read again later, with errors of its own.
+    pub(crate) fn checked(self, xetex: bool) -> Result<Self, FontResourceError> {
+        let good = if xetex {
+            let private = || decrypt_eexec(self.segments.get(1).copied().unwrap_or_default());
+            !self.shared.cut_short.get_or_init(|| super::subset::is_cut_short(&private()))
+        } else {
+            match self.program() {
+                Some(program) => program.is_whole(),
+                None => !self.subset && super::subset::has_its_end(&self.segments, self.lengths),
+            }
+        };
+        if good { Ok(self) } else { Err(FontResourceError::InvalidPfb) }
     }
 
     /// The subset of the glyphs `shown`, from the last one when it has
@@ -294,14 +311,7 @@ impl<'a> Type1Font<'a> {
         let clear = segments[0];
         let shared = match known.filter(|known| known.parsed.is_some()) {
             Some(known) => known.clone(),
-            None => {
-                let parsed = Self::parse_clear(clear, &segments, encoding)?;
-                // One whose glyphs are not found, or whose end is missing,
-                // does not show in viewers, and nobody would be told.
-                let program = super::subset::Program::parse(&segments, lengths).filter(super::subset::Program::is_whole);
-                let program = Some(program.ok_or(FontResourceError::InvalidPfb)?);
-                std::sync::Arc::new(Type1Program { parsed: Some(parsed), program: program.into(), ..Type1Program::default() })
-            }
+            None => std::sync::Arc::new(Type1Program { parsed: Some(Self::parse_clear(clear, &segments, encoding)?), ..Type1Program::default() }),
         };
         let held = shared.clone();
         let parsed = held.parsed.as_ref().unwrap();

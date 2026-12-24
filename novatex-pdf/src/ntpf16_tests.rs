@@ -1520,10 +1520,16 @@ fn characters_without_a_name_are_notdef() {
 fn a_program_cut_short_is_named() {
     let (clear, private) = made_up_program();
     let end = private.windows(9).rposition(|part| part == b"closefile").unwrap() + 9;
+    let glyphs = private.windows(8).rposition(|part| part == b" ND\rend\r").unwrap() + 8;
     let mut cuts: Vec<(&[u8], &[u8])> = (0..clear.len() - 1).map(|cut| (&clear[..cut], &private[..])).collect();
     cuts.extend((0..end).map(|cut| (&clear[..], &private[..cut])));
     for (clear, private) in cuts {
         for (xetex, whole) in [(false, false), (false, true), (true, false)] {
+            if xetex && (glyphs - 1..end).contains(&private.len()) {
+                // The XDV driver needs nothing after the glyphs.
+                program_job(xetex, whole, clear, private).pdf();
+                continue;
+            }
             match program_job(xetex, whole, clear, private).run().pop().unwrap() {
                 Err((13, fields)) => assert!(fields.len() == 4 && fields[1..3] == ["7", "made"], "{fields:?}"),
                 other => panic!("{xetex} {whole} {} {} {:?}", clear.len(), private.len(), other.map(|_| "a PDF")),
@@ -1532,6 +1538,68 @@ fn a_program_cut_short_is_named() {
     }
     for whole in [false, true] {
         program_job(false, whole, &clear, &private[..end]).pdf();
+    }
+}
+
+/// Ways to write a program that pdfTeX takes and TeX Live's fonts don't
+/// have. All its glyphs are found.
+#[test]
+fn a_program_in_unusual_writing() {
+    let (clear, private) = made_up_program();
+    let list = "/CharStrings 2 dict dup begin\r";
+    let written = |new: &str| {
+        let at = private.windows(list.len()).position(|part| part == list.as_bytes()).unwrap();
+        [&private[..at], new.as_bytes(), &private[at + list.len()..]].concat()
+    };
+    let subrs = |count: &str| format!("/Subrs {count} dup 0 5 RD abcde NP\rdup 1 5 RD fghij NP\rND\r2 index {list}");
+    for new in [
+        "/CharStrings 2. dict dup begin\r",
+        "/CharStrings 2.0 dict dup begin\r",
+        "/CharStrings 9 dict dup begin ",
+        "/CharStrings 2 dict dup begin % note /A 1 RD\r",
+        "/CharStrings 2 dict dup begin\r% note\r  % /A 1 RD\r\r  ",
+        &subrs("2 array\r"),
+        &subrs("2 array"),
+        &subrs("2. array\r% dup 0 5 RD\r"),
+    ] {
+        let private = written(new);
+        let encrypted = eexec(&private, 55665);
+        let program = crate::pdf::subset::Program::parse(&[&clear, &encrypted], [clear.len(), encrypted.len(), 0]).unwrap();
+        assert_eq!(program.glyph_names(), [&b".notdef"[..], b"A"].into(), "{new:?}");
+        let subset = program.subset(&["A"].into(), &[(65, "A")], &mut Default::default());
+        // The subset can be read again, and has them too.
+        let plain = crate::pdf::inflate::inflate_zlib(&subset.packed, false, 1 << 20).unwrap();
+        let again = crate::pdf::subset::Program::parse(&[&plain], subset.lengths).unwrap();
+        assert_eq!(again.glyph_names(), program.glyph_names(), "{new:?}");
+        for whole in [false, true] {
+            program_job(false, whole, &clear, &private).pdf();
+        }
+        // The XDV driver cannot read every such count, nor can XeTeX mode.
+        if let Err((code, _)) = program_job(true, false, &clear, &private).run().pop().unwrap() {
+            assert!(code == 13 && new.contains("2."), "{new:?} {code}");
+        }
+    }
+    // Only a font that is embedded whole need not be understood.
+    let private = written(&format!("/Subrs [ ] def {list}"));
+    program_job(false, true, &clear, &private).pdf();
+    assert!(matches!(program_job(false, false, &clear, &private).run().pop().unwrap(), Err((13, _))));
+}
+
+/// The map's font for one of an included file, damaged.
+#[test]
+fn a_damaged_program_for_a_picture_is_named() {
+    let (clear, private) = made_up_program();
+    let file = crate::image_tests::fonts_at_one_place(1, 1, &crate::image_tests::stream("", b"a"), "", "");
+    let end = private.windows(9).rposition(|part| part == b"closefile").unwrap() + 9;
+    for (length, good) in [(private.len(), true), (end, true), (end - 1, false), (end / 2, false)] {
+        let program = pfb(&[(1, &clear), (2, &eexec(&private[..length], 55665)), (1, b"cleartomark\r")]);
+        match crate::ntpf_tests::mapped_image_job(&file, &program).run().pop().unwrap() {
+            Ok(_) => assert!(good, "{length}"),
+            Err((code, fields)) => {
+                assert!(!good && code == 9, "{length} {code} {fields:?}");
+                assert_eq!(fields, ["damaged Type 1 font file: included.pdf (image object 1)"]);
+            }
+        }
     }
 }
 

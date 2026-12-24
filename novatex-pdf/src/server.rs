@@ -563,7 +563,7 @@ impl Server {
             let marks = immediate.iter().map(|&object| Mark::Form { h: 0, v: 0, object, marks: resolved[&object].0.clone() }).collect();
             pages.push(Page { width: 0, height: 0, marks: Arc::new(marks), pdf: None, boxes: Arc::new(Vec::new()) });
         }
-        let type1 = tables.type1(&mut self.programs, self.minor)?;
+        let type1 = tables.type1(&mut self.programs, self.minor, settings.xetex)?;
         let unicode_storage;
         match mode {
             MODE_FIXED_PAPER => {
@@ -1178,7 +1178,7 @@ impl Tables {
         error.into()
     }
 
-    fn type1(&self, programs: &mut Programs, minor: u16) -> Result<Vec<Type1Font<'_>>, Failure> {
+    fn type1(&self, programs: &mut Programs, minor: u16, xetex: bool) -> Result<Vec<Type1Font<'_>>, Failure> {
         let mut failed: Vec<(u32, String)> = Vec::new();
         let resource_error = |error: pdf::FontResourceError| Failure { code: code::FONT_RESOURCE, fields: vec![format!("{error:?}")] };
         fn utf8(text: &Option<Arc<[u8]>>) -> Result<Option<&str>, Failure> {
@@ -1207,7 +1207,7 @@ impl Tables {
                     Some(name) => parsed.with_tfm_name(name),
                     None => parsed,
                 };
-                Ok::<_, Failure>(if record.whole { parsed.embed_whole() } else { parsed })
+                if record.whole { parsed.embed_whole() } else { parsed }.checked(xetex).map_err(resource_error)
             })
             .chain(self.named.iter().map(|record| {
                 let font = self.font(record.font)?;

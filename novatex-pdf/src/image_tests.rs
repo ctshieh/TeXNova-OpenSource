@@ -762,7 +762,7 @@ fn malformed_encrypted_pdfs_are_errors() {
 /// A page with `count` Type 1 fonts, whose programs are `numbers` objects
 /// at the place of one stream; `encoding` goes to their dictionaries and
 /// `descriptor` to their descriptors.
-fn fonts_at_one_place(count: usize, numbers: usize, program: &[u8], encoding: &str, descriptor: &str) -> Vec<u8> {
+pub(crate) fn fonts_at_one_place(count: usize, numbers: usize, program: &[u8], encoding: &str, descriptor: &str) -> Vec<u8> {
     let names: String = (0..count).map(|index| format!("/F{index} {} 0 R ", 1000 + index)).collect();
     let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /Font << {names} >> >> >>");
     let mut objects = vec![

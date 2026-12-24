@@ -90,6 +90,54 @@ fn integer(data: &[u8], at: usize) -> Option<(usize, std::ops::Range<usize>, usi
     Some((value, range, end))
 }
 
+/// `integer` for a count, which can be written as `132.` too.
+fn count(data: &[u8], at: usize) -> Option<(usize, std::ops::Range<usize>, usize)> {
+    integer(data, at).or_else(|| {
+        let (range, end) = token(data, at);
+        let value: f64 = std::str::from_utf8(&data[range.clone()]).ok()?.parse().ok()?;
+        (0.0..=65536.0).contains(&value).then_some((value as usize, range, end))
+    })
+}
+
+/// Where the entries of a list are looked for that begin with `mark`: at one
+/// on the rest of the line, else on the lines after it, without comments.
+fn first_entry(data: &[u8], at: usize, mark: &[u8]) -> usize {
+    let mut position = at;
+    loop {
+        let (word, after) = token(data, position);
+        if word.is_empty() || data[word.clone()].starts_with(b"%") || data[at..word.start].iter().any(|byte| matches!(byte, b'\n' | b'\r')) {
+            break;
+        }
+        if data[word.clone()].starts_with(mark) {
+            return position;
+        }
+        position = after;
+    }
+    position = rest_of_line(data, at);
+    while data.get(skip_space(data, position)) == Some(&b'%') {
+        position = rest_of_line(data, position);
+    }
+    position
+}
+
+/// Where the entry begins whose bytes are at `data_start`: at its line, or at
+/// its `mark` when the list's count, which ends at `from`, is on that line.
+fn entry_start(data: &[u8], data_start: usize, mark: &[u8], from: usize) -> usize {
+    let line = line_start(data, data_start);
+    if line >= from {
+        return line;
+    }
+    data[from..data_start].windows(mark.len()).rposition(|window| window == mark).map_or(data_start, |at| from + at)
+}
+
+/// Whether a program's encrypted part has glyphs and reaches its end, as
+/// pdfTeX requires of one that is embedded whole.
+pub(crate) fn has_its_end(segments: &[&[u8]], lengths: [usize; 3]) -> bool {
+    let all = segments.concat();
+    let private = all.get(lengths[0]..).and_then(|rest| rest.get(..lengths[1])).map(|part| decrypt(part, EEXEC_KEY, 4));
+    private.is_some_and(|private| find(&private, b"/CharStrings", 0).is_some_and(|at| find(&private, b"closefile", at).is_some()))
+}
+
 fn find(data: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     data.get(from..)?.windows(needle.len()).position(|window| window == needle).map(|at| at + from)
 }
@@ -113,6 +161,32 @@ fn rest_of_line(data: &[u8], at: usize) -> usize {
         end += 1;
     }
     end
+}
+
+/// Whether a decrypted private part ends before its glyphs do, in XeTeX mode,
+/// where nothing after them is needed. One that is only written in a way not
+/// known here is not cut short.
+pub(crate) fn is_cut_short(private: &[u8]) -> bool {
+    let Some(at) = find(private, b"/CharStrings", 0) else { return true };
+    let Some((_, _, after_count)) = integer(private, at + 12) else { return token(private, at + 12).1 == private.len() };
+    let Some(begin) = find(private, b"begin", after_count) else { return true };
+    let mut position = begin + 5;
+    loop {
+        let (word, after) = token(private, position);
+        if word.is_empty() {
+            return true;
+        }
+        if private[word.start] != b'/' {
+            return after == private.len() && &private[word] != b"end";
+        }
+        let Some((length, _, after_length)) = integer(private, after) else { return token(private, after).1 == private.len() };
+        let (_, after_rd) = token(private, after_length);
+        position = (after_rd + 1).saturating_add(length);
+        if position >= private.len() {
+            return true;
+        }
+        position = rest_of_line(private, position);
+    }
 }
 
 impl Program {
@@ -139,8 +213,8 @@ impl Program {
         let mut np = b" NP".to_vec();
         let subrs = match find(&private, b"/Subrs", 0) {
             Some(at) => {
-                let (_, count, mut position) = integer(&private, at + 6)?;
-                position = rest_of_line(&private, position);
+                let (_, count, after_count) = count(&private, at + 6)?;
+                let mut position = first_entry(&private, after_count, b"dup");
                 let mut entries = Vec::new();
                 loop {
                     let (word, after) = token(&private, position);
@@ -162,9 +236,9 @@ impl Program {
             None => None,
         };
         let at = find(&private, b"/CharStrings", 0)?;
-        let (_, count, after_count) = integer(&private, at + 12)?;
+        let (_, count, after_count) = count(&private, at + 12)?;
         let begin = find(&private, b"begin", after_count)? + 5;
-        let mut position = rest_of_line(&private, begin);
+        let mut position = first_entry(&private, begin, b"/");
         let mut entries = Vec::new();
         let mut nd = b" ND".to_vec();
         loop {
@@ -360,7 +434,7 @@ impl Program {
             let count = last.map_or(0, |last| last + 1);
             out.extend_from_slice(&private[..subrs_count.start]);
             out.extend_from_slice(count.to_string().as_bytes());
-            let first = subr_entries.first().map_or(*subrs_end, |entry| line_start(private, entry.data.start));
+            let first = subr_entries.first().map_or(*subrs_end, |entry| entry_start(private, entry.data.start, b"dup", subrs_count.end));
             out.extend_from_slice(&private[subrs_count.end..first]);
             let mut plain = vec![0; self.len_iv.unwrap_or(0)];
             plain.push(11);
@@ -383,7 +457,7 @@ impl Program {
         out.extend_from_slice(&private[copied..count_range.start]);
         let kept: Vec<&Entry> = entries.iter().filter(|entry| wanted.contains(&entry.key)).collect();
         out.extend_from_slice(kept.len().to_string().as_bytes());
-        let first = entries.first().map_or(*charstrings_end, |entry| line_start(private, entry.data.start));
+        let first = entries.first().map_or(*charstrings_end, |entry| entry_start(private, entry.data.start, b"/", count_range.end));
         out.extend_from_slice(&private[count_range.end..first]);
         for entry in kept {
             out.push(b'/');

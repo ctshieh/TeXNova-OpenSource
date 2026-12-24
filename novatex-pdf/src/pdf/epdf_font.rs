@@ -444,8 +444,18 @@ impl EpdfFonts {
                 .map_or(0, |value| value.round() as i32);
             // writet1.c: the glyphs marked, with the codes of the
             // program's own encoding that name them.
-            let subset = glyphs.filter(|_| font.subset).and_then(|glyphs| {
-                let program = super::subset::Program::parse(&segments, [length1, length2, length3])?;
+            // A damaged program is refused, as for a FONT.
+            let lengths = [length1, length2, length3];
+            let program = super::subset::Program::parse(&segments, lengths);
+            let glyphs = glyphs.filter(|_| font.subset);
+            let good = match &program {
+                Some(program) => program.is_whole(),
+                None => glyphs.is_none() && super::subset::has_its_end(&segments, lengths),
+            };
+            if !good {
+                return Err(super::image::font_error("damaged Type 1 font file", &font, objects));
+            }
+            let subset = glyphs.zip(program).map(|(glyphs, program)| {
                 let names: Vec<String> = glyphs.iter().filter_map(|name| String::from_utf8(name.clone()).ok()).collect();
                 let shown: std::collections::BTreeSet<&str> =
                     names.iter().map(String::as_str).filter(|name| *name != ".notdef").collect();
@@ -458,7 +468,7 @@ impl EpdfFonts {
                         Some((u8::try_from(code).ok()?, *shown.get(name)?))
                     })
                     .collect();
-                Some(program.subset(&shown, &codes, &mut tags))
+                program.subset(&shown, &codes, &mut tags)
             });
             let file = pdf.reserve();
             let (ps_name_bytes, charset) = match &subset {
