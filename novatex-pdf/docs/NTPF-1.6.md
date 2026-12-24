@@ -20,9 +20,10 @@ As pdfTeX does:
 
 The backend relies on the base FONT, its VF, the FONTs of its local fonts
 and their TYPE1 being sent also when only expanded characters of the
-virtual font are used. It keys the local fonts by the virtual font's FONT
-id, the amount and the local FONT id. They depend on the job's messages
-alone: a resident backend and a fresh one write the same bytes.
+virtual font are used. It makes one local font for each entry of the VF
+message's font list at each amount, as pdfTeX does: a FONT id listed twice
+gives two. They depend on the job's messages alone: a resident backend and
+a fresh one write the same bytes.
 
 Both render modes draw virtual fonts (mode 1 since 1.6).
 

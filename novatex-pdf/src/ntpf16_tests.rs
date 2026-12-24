@@ -1354,3 +1354,13 @@ fn specials_nest_only_so_deep() {
         }
     }
 }
+
+/// An expanded copy has nothing of the TFM's variable length but the first
+/// seven parameters: 16384 local fonts can be of one FONT.
+#[test]
+fn expanded_fonts_share_no_long_tables() {
+    let font = Font::from_parts([0; 4], 0, 10 * PT, [None; 256], vec![PT; 32_000], [0; 256], [(0, 0); 256], vec![[0; 4]; 256], [0; 256]);
+    let expanded = font.expanded(20);
+    assert_eq!(expanded.parameters(), &[PT; 7]);
+    assert_eq!(expanded.extensible(0), [0; 4]);
+}

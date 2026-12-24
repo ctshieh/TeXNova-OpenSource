@@ -272,7 +272,9 @@ impl Font {
 
     /// The font expanded by `amount` thousandths (NTPF 1.3 FONT_EXPAND):
     /// widths and italic corrections times (1000 + amount) / 1000,
-    /// rounded half away from zero; everything else as it is.
+    /// rounded half away from zero; everything else as it is. Without the
+    /// lig/kern program and what the PDF does not use: a job can have
+    /// thousands of these for one TFM.
     pub(crate) fn expanded(&self, amount: i32) -> Self {
         let scale = |value: i32| crate::pdf::round_xn_over_d(i64::from(value), i64::from(1000 + amount), 1000) as i32;
         let mut glyphs = self.glyphs;
@@ -288,13 +290,13 @@ impl Font {
             design_size: self.design_size,
             size: self.size,
             glyphs,
-            parameters: self.parameters.clone(),
-            ligature_entry: self.ligature_entry,
-            ligature_program: self.ligature_program.clone(),
-            kerns: self.kerns.iter().map(|kern| scale(*kern)).collect(),
+            parameters: self.parameters.iter().take(7).copied().collect(),
+            ligature_entry: [None; 256],
+            ligature_program: Vec::new(),
+            kerns: Vec::new(),
             italics,
             tags: self.tags,
-            extensibles: self.extensibles.clone(),
+            extensibles: Vec::new(),
             fix_widths: self.fix_widths,
         }
     }
