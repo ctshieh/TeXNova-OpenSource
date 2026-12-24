@@ -3,6 +3,7 @@
 pub(crate) mod epdf_font;
 pub(crate) mod image;
 pub(crate) mod inflate;
+mod crypt;
 pub(crate) mod bitmap;
 mod deflate;
 pub(crate) mod reader;

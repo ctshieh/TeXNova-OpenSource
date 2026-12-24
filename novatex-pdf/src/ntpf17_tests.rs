@@ -88,7 +88,7 @@ fn find(data: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
 
 /// Each object of `pdf`: its number, its text up to `stream`, and the
 /// stream unpacked; those of object streams too.
-fn objects(pdf: &[u8]) -> std::collections::BTreeMap<usize, (String, String)> {
+pub(crate) fn objects(pdf: &[u8]) -> std::collections::BTreeMap<usize, (String, String)> {
     let mut found = std::collections::BTreeMap::new();
     let mut from = 0;
     while let Some(at) = find(pdf, from, b" 0 obj") {

@@ -471,7 +471,7 @@ fn font_dictionaries(pdf: &[u8]) -> Vec<String> {
             }
             object @ (Obj::Dict(_) | Obj::Stream(..)) => {
                 if let Obj::Stream(dict, raw) = &object {
-                    let data = decode_stream(dict, raw, Some(file)).unwrap();
+                    let data = decode_stream(dict, &raw.data(), Some(file)).unwrap();
                     // An empty glyph's box: pdfTeX writes any.
                     let has_image = data.windows(4).any(|part| part == b"\nBI\n");
                     let text = data.iter().map(|&byte| if byte.is_ascii_graphic() || byte == b' ' { (byte as char).to_string() } else { format!("\\{byte:02x}") }).collect::<String>();
@@ -1208,7 +1208,7 @@ fn pages_of(pdf: &[u8]) -> Vec<(String, String)> {
             let mut content = Vec::new();
             for part in contents {
                 let Obj::Stream(dict, raw) = file.resolve(&part).unwrap() else { panic!("no stream") };
-                content.extend(decode_stream(&dict, &raw, Some(&file)).unwrap());
+                content.extend(decode_stream(&dict, &raw.data(), Some(&file)).unwrap());
             }
             (entries.join(" "), String::from_utf8_lossy(&content).into_owned())
         })

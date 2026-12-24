@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::crypt::{Cipher, Crypt, PROTECTED};
 use super::inflate;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -26,22 +27,38 @@ pub(crate) enum Obj {
 /// A stream's data as the file has it: a part of the file's own bytes, so
 /// that many objects at one place take no more memory than one.
 #[derive(Clone)]
-pub(crate) struct Raw {
+pub(crate) struct Raw(Arc<Part>);
+
+struct Part {
     data: Arc<[u8]>,
     from: usize,
     to: usize,
+    /// How the file has it encrypted.
+    cipher: Option<Cipher>,
 }
 
-impl std::ops::Deref for Raw {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.data[self.from..self.to]
+impl Raw {
+    fn stored(&self) -> &[u8] {
+        &self.0.data[self.0.from..self.0.to]
+    }
+
+    /// The length in the file; the data is no longer than this.
+    pub(crate) fn len(&self) -> usize {
+        self.0.to - self.0.from
+    }
+
+    /// The data, decrypted: a copy that is not kept, if it was encrypted.
+    pub(crate) fn data(&self) -> std::borrow::Cow<'_, [u8]> {
+        match &self.0.cipher {
+            Some(cipher) => cipher.decrypt(self.stored()).into(),
+            None => self.stored().into(),
+        }
     }
 }
 
 impl PartialEq for Raw {
     fn eq(&self, other: &Self) -> bool {
-        **self == **other
+        self.stored() == other.stored() && self.0.cipher == other.0.cipher
     }
 }
 
@@ -327,8 +344,6 @@ const SPARE_ENTRIES: usize = 1 << 16;
 pub(crate) const TOO_LONG: ReadError = ReadError("a compressed stream unpacks to too much data");
 const STRUCTURE_TOO_LONG: ReadError = ReadError("the file's object or cross-reference streams unpack to too much data");
 
-const PROTECTED: ReadError = ReadError("this PDF is protected (encrypted)");
-
 /// The most memory the values parsed from one file take: about ten million
 /// numbers or names. Many object numbers can name one large array.
 const MAX_PARSED: usize = 1 << 30;
@@ -458,6 +473,17 @@ struct Parser<'a, 'f> {
     /// The file's bytes, when the lexer reads them.
     source: Option<&'f Arc<[u8]>>,
     meter: &'f Meter,
+    /// In an object of an encrypted file, outside object streams.
+    crypt: Option<Encrypted<'f>>,
+}
+
+/// An object of an encrypted file: what its strings are encrypted with,
+/// and what its stream's cipher is made from.
+struct Encrypted<'f> {
+    crypt: &'f Crypt,
+    number: u32,
+    generation: u16,
+    strings: Option<Cipher>,
 }
 
 impl Parser<'_, '_> {
@@ -484,9 +510,12 @@ impl Parser<'_, '_> {
                 self.lexer.pos = save;
                 Ok(Obj::Int(number))
             }
-            Token::Obj(obj) => {
+            Token::Obj(mut obj) => {
                 if let Obj::Str(bytes) | Obj::Name(bytes) | Obj::Real(_, bytes) = &obj {
                     self.meter.take(bytes.len() + ALLOCATION)?;
+                }
+                if let (Obj::Str(text), Some(Encrypted { strings: Some(cipher), .. })) = (&mut obj, &self.crypt) {
+                    *text = cipher.decrypt(text).into();
                 }
                 Ok(obj)
             }
@@ -516,7 +545,7 @@ impl Parser<'_, '_> {
                     let value = self.object()?;
                     self.meter.push(&mut entries, (key, value))?;
                 }
-                let dict = Dict(entries);
+                let mut dict = Dict(entries);
                 // A stream follows its dictionary.
                 let save = self.lexer.pos;
                 self.lexer.skip_white();
@@ -565,14 +594,16 @@ impl Parser<'_, '_> {
                     if let Some(at) = find(&data[end..], b"endstream") {
                         self.lexer.pos = end + at + 9;
                     }
-                    let raw = match self.source {
-                        Some(source) => Raw { data: source.clone(), from: start, to: end },
+                    self.meter.take(ALLOCATION + std::mem::size_of::<Part>())?;
+                    let cipher = self.stream_cipher(&mut dict)?;
+                    let part = match self.source {
+                        Some(source) => Part { data: source.clone(), from: start, to: end, cipher },
                         None => {
                             self.meter.take(end - start + ALLOCATION)?;
-                            Raw { data: data[start..end].into(), from: 0, to: end - start }
+                            Part { data: data[start..end].into(), from: 0, to: end - start, cipher }
                         }
                     };
-                    return Ok(Obj::Stream(Arc::new(dict), raw));
+                    return Ok(Obj::Stream(Arc::new(dict), Raw(Arc::new(part))));
                 }
                 self.lexer.pos = save;
                 Ok(Obj::Dict(Arc::new(dict)))
@@ -580,6 +611,47 @@ impl Parser<'_, '_> {
             Token::ArrayEnd | Token::DictEnd => Err(ReadError("unexpected delimiter")),
             Token::Keyword(_) => Err(ReadError("unexpected keyword")),
         }
+    }
+
+    /// A stream's cipher. A /Crypt filter, which comes first, is taken from
+    /// its dictionary: copied without encryption it has no meaning.
+    fn stream_cipher(&self, dict: &mut Dict) -> Result<Option<Cipher>> {
+        let Some(Encrypted { crypt, number, generation, .. }) = &self.crypt else { return Ok(None) };
+        if matches!(dict.get(b"Type"), Some(Obj::Name(name)) if name.as_ref() == b"XRef") {
+            return Ok(None);
+        }
+        let resolve = |value: &Obj| self.file.and_then(|file| file.resolve(value).ok()).unwrap_or(Obj::Null);
+        let first = |value: &Obj| match resolve(value) {
+            Obj::Array(items) => items.first().map_or(Obj::Null, resolve),
+            other => other,
+        };
+        if !matches!(dict.get(b"Filter").map(first), Some(Obj::Name(name)) if name.as_ref() == b"Crypt") {
+            return crypt.stream_cipher(None, *number, *generation);
+        }
+        let name = match dict.get(b"DecodeParms").map(first) {
+            Some(Obj::Dict(parameters)) => match parameters.get(b"Name").map(resolve) {
+                Some(Obj::Name(name)) => Some(name),
+                _ => None,
+            },
+            _ => None,
+        };
+        for (key, value) in &mut dict.0 {
+            if matches!(key.as_ref(), b"Filter" | b"DecodeParms") {
+                *value = match resolve(value) {
+                    Obj::Array(items) => {
+                        self.meter.take(ALLOCATION + items.len() * std::mem::size_of::<Obj>())?;
+                        Obj::Array(Arc::new(items.iter().skip(1).cloned().collect()))
+                    }
+                    _ => Obj::Array(Arc::default()),
+                };
+            }
+        }
+        let cipher = crypt.stream_cipher(Some(name.as_deref().unwrap_or(b"Identity")), *number, *generation);
+        if let Err(error) = &cipher {
+            // Not as if the object were missing.
+            let _ = self.meter.over.set(error.clone());
+        }
+        cipher
     }
 }
 
@@ -619,6 +691,8 @@ pub(crate) struct Contents {
     streams: std::sync::Mutex<(HashMap<u32, Arc<ObjectStream>>, usize)>,
     /// What the file's structure has unpacked to so far.
     unpacked: std::sync::atomic::AtomicUsize,
+    /// The file is encrypted; its password is empty.
+    crypt: Option<Crypt>,
     /// The page tree's leaves, when they were asked for.
     leaves: std::sync::OnceLock<Result<Arc<Vec<PdfPage>>>>,
     meter: Meter,
@@ -662,6 +736,7 @@ impl Contents {
             cache: Default::default(),
             streams: Default::default(),
             unpacked: Default::default(),
+            crypt: None,
             leaves: Default::default(),
             meter: Meter { budget, parsed: Default::default(), over: Default::default() },
         };
@@ -672,16 +747,36 @@ impl Contents {
         }
         file.within_limits()?;
         if file.is_protected() {
-            return Err(PROTECTED);
+            file.crypt = Some(file.read_crypt()?);
+            // What was read without it.
+            file.cache = Default::default();
+            let (_, size) = std::mem::take(&mut *file.streams.lock().unwrap());
+            file.meter.budget.give_back(size);
         }
         Ok(file)
     }
 
-    /// The file has an encryption dictionary: its strings and streams
-    /// cannot be copied as they are. pdfTeX decrypts those that open without
-    /// a password.
+    /// The file has an encryption dictionary.
     fn is_protected(&self) -> bool {
         self.trailer.get(b"Encrypt").is_some_and(|encrypt| self.resolve(encrypt) != Ok(Obj::Null))
+    }
+
+    /// The encryption dictionary, whose own strings are not encrypted.
+    fn read_crypt(&self) -> Result<Crypt> {
+        let Some(Obj::Dict(dict)) = self.resolved(&self.trailer, b"Encrypt") else { return Err(PROTECTED) };
+        let direct = |dict: &Dict| {
+            let entry = |(key, value): &(Arc<[u8]>, Obj)| (key.clone(), self.resolve(value).unwrap_or(Obj::Null));
+            self.meter.take(dict.0.len() * std::mem::size_of::<(Arc<[u8]>, Obj)>())?;
+            Ok(Dict(dict.0.iter().map(entry).collect()))
+        };
+        let id = match self.resolved(&self.trailer, b"ID") {
+            Some(Obj::Array(items)) => items.first().map(|id| self.resolve(id)),
+            _ => None,
+        };
+        match id {
+            Some(Ok(Obj::Str(id))) => Crypt::new(&direct(&dict)?, &id),
+            _ => Crypt::new(&direct(&dict)?, b""),
+        }
     }
 
     /// An error when a compressed stream of the file was not read for its
@@ -691,10 +786,10 @@ impl Contents {
     }
 
     /// Unpacks a cross-reference or object stream.
-    fn structure(&self, dict: &Dict, raw: &[u8], file: Option<&Contents>) -> Result<Vec<u8>> {
+    fn structure(&self, dict: &Dict, raw: &Raw, file: Option<&Contents>) -> Result<Vec<u8>> {
         use std::sync::atomic::Ordering;
         let most = MAX_STRUCTURE.min(MAX_STRUCTURES - self.unpacked.load(Ordering::Relaxed).min(MAX_STRUCTURES));
-        let data = decode_within(dict, raw, file, most).map_err(|error| if error == TOO_LONG { STRUCTURE_TOO_LONG } else { error });
+        let data = decode_within(dict, raw.data(), file, most).map_err(|error| if error == TOO_LONG { STRUCTURE_TOO_LONG } else { error });
         if data == Err(STRUCTURE_TOO_LONG) {
             let _ = self.meter.over.set(STRUCTURE_TOO_LONG);
         }
@@ -813,14 +908,14 @@ impl Contents {
                     _ => return Err(ReadError("bad xref table")),
                 }
             }
-            let mut parser = Parser { lexer, file: None, source: None, meter: &self.meter };
+            let mut parser = Parser { lexer, file: None, source: None, meter: &self.meter, crypt: None };
             match parser.object()? {
                 Obj::Dict(dict) => Ok((*dict).clone()),
                 _ => Err(ReadError("bad trailer")),
             }
         } else {
             // An xref stream: "n g obj << ... >> stream".
-            let mut parser = Parser { lexer, file: None, source: None, meter: &self.meter };
+            let mut parser = Parser { lexer, file: None, source: None, meter: &self.meter, crypt: None };
             let _number = parser.lexer.token()?;
             let _generation = parser.lexer.token()?;
             let _obj = parser.lexer.token()?;
@@ -909,20 +1004,23 @@ impl Contents {
         }
         self.meter.take(self.entries.len() * ENTRY)?;
         if let Some(at) = rfind(&data, b"trailer") {
-            let mut parser = Parser { lexer: Lexer { data: &data, pos: at + 7 }, file: None, source: None, meter: &self.meter };
+            let mut parser = Parser { lexer: Lexer { data: &data, pos: at + 7 }, file: None, source: None, meter: &self.meter, crypt: None };
             if let Ok(Obj::Dict(dict)) = parser.object() {
                 self.trailer = (*dict).clone();
             }
         }
         if self.trailer.get(b"Root").is_none() {
-            let numbers: Vec<u32> = self.entries.keys().copied().collect();
+            let mut numbers: Vec<u32> = self.entries.keys().copied().collect();
+            numbers.sort_unstable();
             for number in numbers {
                 let object = self.object(number);
                 // A cross-reference stream is a trailer too.
                 if let Ok(Obj::Stream(dict, _)) = &object {
-                    if let (Some(Obj::Name(name)), Some(encrypt)) = (dict.get(b"Type"), dict.get(b"Encrypt")) {
-                        if name.as_ref() == b"XRef" {
-                            self.trailer.0.push((b"Encrypt".as_slice().into(), encrypt.clone()));
+                    if matches!(dict.get(b"Type"), Some(Obj::Name(name)) if name.as_ref() == b"XRef") {
+                        for key in [&b"Encrypt"[..], b"ID"] {
+                            if let (None, Some(value)) = (self.trailer.get(key), dict.get(key)) {
+                                self.trailer.0.push((key.into(), value.clone()));
+                            }
                         }
                     }
                 }
@@ -930,6 +1028,7 @@ impl Contents {
                     // Nor does anything name an encryption dictionary when
                     // the file ends before its trailer.
                     if matches!(dict.get(b"Filter"), Some(Obj::Name(name)) if name.as_ref() == b"Standard")
+                        && self.trailer.get(b"Encrypt").is_none()
                         && [b"O", b"U"].iter().all(|key| matches!(dict.get(*key), Some(Obj::Str(_))))
                     {
                         self.trailer.0.push((b"Encrypt".as_slice().into(), Obj::Ref(number, 0)));
@@ -954,9 +1053,13 @@ impl Contents {
         let object = match self.entries.get(&number) {
             None | Some(Entry::Offset(0)) => Obj::Null,
             Some(&Entry::Offset(offset)) => {
-                let mut parser = Parser { lexer: Lexer { data: &self.data, pos: offset }, file: Some(self), source: Some(&self.data), meter: &self.meter };
+                let mut parser = Parser { lexer: Lexer { data: &self.data, pos: offset }, file: Some(self), source: Some(&self.data), meter: &self.meter, crypt: None };
                 let _number = parser.lexer.token()?;
-                let _generation = parser.lexer.token()?;
+                let generation = match parser.lexer.token()? {
+                    Token::Obj(Obj::Int(generation)) => generation as u16,
+                    _ => 0,
+                };
+                parser.crypt = self.crypt.as_ref().map(|crypt| Encrypted { crypt, number, generation, strings: crypt.string_cipher(number, generation) });
                 match parser.lexer.token()? {
                     Token::Keyword(word) if word == b"obj" => {}
                     _ => return Err(ReadError("object header expected")),
@@ -966,7 +1069,7 @@ impl Contents {
             Some(&Entry::Compressed { stream, index }) => {
                 let stream = self.object_stream(stream)?;
                 let start = *stream.starts.get(index as usize).ok_or(ReadError("object not in its stream"))?;
-                let mut parser = Parser { lexer: Lexer { data: &stream.data, pos: start.min(stream.data.len()) }, file: Some(self), source: None, meter: &self.meter };
+                let mut parser = Parser { lexer: Lexer { data: &stream.data, pos: start.min(stream.data.len()) }, file: Some(self), source: None, meter: &self.meter, crypt: None };
                 parser.object()?
             }
         };
@@ -1154,12 +1257,12 @@ struct Inherited {
 /// PNG and TIFF predictors), ASCIIHexDecode and ASCII85Decode.
 #[cfg(test)]
 pub(crate) fn decode_stream(dict: &Dict, raw: &[u8], file: Option<&Contents>) -> Result<Vec<u8>> {
-    decode_up_to(dict, raw, file, usize::MAX)
+    decode_within(dict, raw.into(), file, inflate::limit(raw.len()))
 }
 
 /// The same; an error for more than `most` bytes, or than inflate::limit.
-pub(crate) fn decode_up_to(dict: &Dict, raw: &[u8], file: Option<&Contents>, most: usize) -> Result<Vec<u8>> {
-    let data = decode_within(dict, raw, file, inflate::limit(raw.len()).min(most));
+pub(crate) fn decode_up_to(dict: &Dict, raw: &Raw, file: Option<&Contents>, most: usize) -> Result<Vec<u8>> {
+    let data = decode_within(dict, raw.data(), file, inflate::limit(raw.len()).min(most));
     if let (Some(file), Err(TOO_LONG)) = (file, &data) {
         let _ = file.meter.over.set(TOO_LONG);
     }
@@ -1167,7 +1270,7 @@ pub(crate) fn decode_up_to(dict: &Dict, raw: &[u8], file: Option<&Contents>, mos
 }
 
 /// Decodes a stream; no step may give more than `most` bytes.
-fn decode_within(dict: &Dict, raw: &[u8], file: Option<&Contents>, most: usize) -> Result<Vec<u8>> {
+fn decode_within(dict: &Dict, raw: std::borrow::Cow<'_, [u8]>, file: Option<&Contents>, most: usize) -> Result<Vec<u8>> {
     let resolve = |object: &Obj| match file {
         Some(file) => file.resolve(object).unwrap_or(Obj::Null),
         None => object.clone(),
@@ -1182,7 +1285,7 @@ fn decode_within(dict: &Dict, raw: &[u8], file: Option<&Contents>, most: usize) 
         Some(Obj::Array(items)) => items.iter().map(resolve).collect(),
         Some(other) => vec![other],
     };
-    let mut data = raw.to_vec();
+    let mut data = raw.into_owned();
     for (index, filter) in filters.iter().enumerate() {
         let Obj::Name(name) = filter else {
             return Err(ReadError("bad filter"));

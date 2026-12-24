@@ -117,3 +117,23 @@ Three kinds of whatsit (tag 4) after 5. Below minor 7 they are ERROR 14.
 - Measured on pdfTeX, which differs in one thing: in a font that itself has
   the glyph `space` at 32 it writes that glyph and not its space font.
 - In XeTeX mode the three do nothing.
+
+## 5. Encrypted PDF files as pictures
+
+In every minor version and both engine modes, an included PDF that is
+encrypted with the standard security handler and an empty user password is
+read as pdfTeX reads it, and its content is written decrypted. No other
+password is tried and none can be sent. The versions and revisions are V 1
+and 2 (RC4, 40 to 128 bits), V 4 (RC4 or AES-128 crypt filters, /Crypt
+filters of single streams, /EncryptMetadata false) and V 5 with R 5 and 6
+(AES-256).
+
+- A file that needs a password, or has another handler or method, is an
+  ERROR 9 whose text has "this PDF is protected (encrypted)".
+- One whose permissions do not allow printing (bit 3 of /P) is an ERROR 9
+  whose text has "this PDF does not allow printing". pdfTeX refuses it too;
+  other permissions are not looked at, as in pdfTeX.
+- xdvipdfmx refuses every encrypted file; XeTeX mode here does not, so that
+  a picture works in both modes.
+- Only the empty user password counts: a file whose owner password is empty
+  but whose user password is not is refused, as by pdfTeX.

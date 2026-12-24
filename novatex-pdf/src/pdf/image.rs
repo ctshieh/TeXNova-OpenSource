@@ -525,15 +525,9 @@ impl Imports {
             out.clear();
             reader::write_object(&object, &mut out, &mut |number, _| numbers[&number]);
             match &object {
-                Obj::Stream(_, raw) => {
-                    out.extend_from_slice(b"\nstream\n");
-                    out.extend_from_slice(raw);
-                    out.extend_from_slice(b"\nendstream");
-                    // The dictionary's /Length may be a reference or wrong:
-                    // write the real one.
-                    let rewritten = with_length(&object, raw.len(), &numbers);
-                    pdf.object_bytes(new, &rewritten)?;
-                }
+                // The dictionary's /Length may be a reference or wrong:
+                // write the real one.
+                Obj::Stream(dict, raw) => pdf.object_bytes(new, &with_length(dict, &raw.data(), &numbers))?,
                 _ => pdf.object_bytes(new, &out)?,
             }
         }
@@ -541,16 +535,15 @@ impl Imports {
     }
 }
 
-/// A stream object's dictionary with /Length set to `length`, then its data.
-fn with_length(object: &Obj, length: usize, numbers: &HashMap<u32, usize>) -> Vec<u8> {
-    let Obj::Stream(dict, raw) = object else { unreachable!() };
+/// A stream object's dictionary with its data's /Length, then the data.
+fn with_length(dict: &Dict, data: &[u8], numbers: &HashMap<u32, usize>) -> Vec<u8> {
     let mut entries: Vec<(Arc<[u8]>, Obj)> =
         dict.0.iter().filter(|(key, _)| key.as_ref() != b"Length").cloned().collect();
-    entries.push((b"Length".as_slice().into(), Obj::Int(length as i64)));
+    entries.push((b"Length".as_slice().into(), Obj::Int(data.len() as i64)));
     let mut out = Vec::new();
     reader::write_dict(&Dict(entries), &mut out, &mut |number, _| numbers[&number]);
     out.extend_from_slice(b"\nstream\n");
-    out.extend_from_slice(raw);
+    out.extend_from_slice(data);
     out.extend_from_slice(b"\nendstream");
     out
 }
@@ -1111,13 +1104,15 @@ fn write_pdf_page(
                     head.push(b'\n');
                 }
             }
-            pdf.raw_stream(number, &head, &raw)?;
+            pdf.raw_stream(number, &head, &raw.data())?;
         }
         Some(Obj::Array(items)) => {
             let mut body = Vec::new();
             let most = inflate::limit(image.data.len());
+            let mut stored = 0usize;
             for (index, item) in items.iter().enumerate() {
                 if let Ok(Obj::Stream(dict, raw)) = file.resolve(item) {
+                    stored = stored.saturating_add(raw.len());
                     let left = pdf.left().saturating_sub(body.len());
                     let data = reader::decode_up_to(&dict, &raw, Some(file), left).map_err(|error| match error {
                         reader::TOO_LONG if left < inflate::limit(raw.len()) => PdfError::SizeLimit,
@@ -1132,8 +1127,9 @@ fn write_pdf_page(
                 if index + 1 < items.len() {
                     body.push(b'\n');
                 }
-                // An array can name a stream again and again.
-                if body.len() > most {
+                // An array can name a stream again and again, also one that
+                // is long in the file only.
+                if body.len().max(stored) > most {
                     return Err(PdfError::Image("PDF inclusion: the page's contents unpack to too much data".to_owned()));
                 }
             }

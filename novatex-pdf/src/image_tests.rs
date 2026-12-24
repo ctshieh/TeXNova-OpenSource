@@ -441,3 +441,93 @@ fn parsed_objects_count_for_the_ceiling() {
     let strings = image_job(false, &one_place(100, format!("({})", "a".repeat(1_000_000)).as_bytes()), "./a.pdf");
     assert_eq!(run(&strings, 60_000_000), Err((6, Vec::new())));
 }
+
+/// tests/fixtures/encrypted: one page, plain and encrypted in each way,
+/// written with pypdf's ciphers; then gs-*, quartz and dpx-* files that
+/// Ghostscript, macOS and xdvipdfmx encrypted. The user password is empty,
+/// but for password*.
+fn encrypted(name: &str) -> Vec<u8> {
+    let path = format!("{}/tests/fixtures/encrypted/{name}.pdf", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
+}
+
+const SAME_PAGE: [&str; 7] = ["rc4-40", "rc4-128", "aes-128", "aes-256-r5", "aes-256", "aes-128-metadata", "aes-256-metadata"];
+/// identity: the page's contents have a /Crypt filter of their own.
+const OTHER_FILES: [&str; 7] = ["identity", "gs-r2", "gs-r3", "quartz", "dpx-40", "dpx-128", "dpx-256"];
+
+/// A file the empty password opens gives the bytes of the same file without
+/// encryption.
+#[test]
+fn encrypted_pdfs_that_need_no_password() {
+    for xetex in [false, true] {
+        let plain = one_image(xetex, &encrypted("plain"), "./a.pdf");
+        for name in SAME_PAGE {
+            assert!(one_image(xetex, &encrypted(name), "./a.pdf") == plain, "{name}");
+        }
+        for name in OTHER_FILES {
+            let file = one_image(xetex, &encrypted(name), "./a.pdf");
+            assert!(crate::ntpf17_tests::objects(&file).values().any(|(_, data)| data.contains("1 0 0 rg") && data.contains(" re")), "{name}");
+            assert!(crate::ntpf17_tests::objects(&file).values().all(|(text, _)| !text.contains("/Crypt")), "{name}");
+        }
+        // Without its cross-reference table.
+        let cut = |name: &str| {
+            let file = encrypted(name);
+            let at = file.windows(9).rposition(|part| part == b"startxref").unwrap();
+            [&file[..at], b"startxref\n0\n%%EOF\n"].concat()
+        };
+        assert!(one_image(xetex, &cut("aes-128"), "./a.pdf") == one_image(xetex, &cut("plain"), "./a.pdf"));
+    }
+}
+
+#[test]
+fn encrypted_pdfs_that_are_refused() {
+    let replaced = |name: &str, from: &[u8], to: &[u8]| {
+        let mut file = encrypted(name);
+        let at = file.windows(from.len()).position(|part| part == from).unwrap_or_else(|| panic!("{name}"));
+        file.splice(at..at + from.len(), to.iter().copied());
+        file
+    };
+    for xetex in [false, true] {
+        for (file, text) in [
+            (encrypted("password"), "this PDF is protected"),
+            (encrypted("password-rc4"), "this PDF is protected"),
+            (encrypted("no-printing"), "this PDF does not allow printing"),
+            // Another handler, version, key and method.
+            (replaced("aes-128", b"/Standard", b"/Standarx"), "this PDF is protected"),
+            (replaced("aes-128", b"/V 4", b"/V 3"), "this PDF is protected"),
+            (replaced("aes-128", b"/AESV2", b"/AESV9"), "this PDF is protected"),
+            (replaced("aes-128", b"/ID [<30", b"/ID [<31"), "this PDF is protected"),
+            (replaced("aes-128-metadata", b"/EncryptMetadata false", b"/EncryptMetadata true "), "this PDF is protected"),
+            (replaced("identity", b"/Name /Identity", b"/Name /Identitx"), "this PDF is protected"),
+        ] {
+            let (code, message) = error(&image_job(xetex, &file, "./a.pdf"));
+            assert!(code == 9 && message.contains(text), "{message}");
+        }
+    }
+}
+
+/// The pages of the files as pdfTeX includes them.
+#[test]
+#[ignore = "needs TeX Live"]
+fn encrypted_pdfs_as_pdftex() {
+    let dir = crate::ntpf16_tests::work_dir("encrypted");
+    for name in SAME_PAGE.iter().chain(&OTHER_FILES).chain(&["plain"]) {
+        std::fs::write(dir.join("a.pdf"), encrypted(name)).unwrap();
+        std::fs::write(dir.join("t.tex"), "\\pdfoutput=1 \\pdfhorigin=72bp \\pdfvorigin=71.626bp \\pdfpagewidth=590.648bp \\pdfpageheight=839.24bp \\pdfximage width 100bp height 100bp{a.pdf}\\setbox0\\hbox{\\pdfrefximage\\pdflastximage}\\shipout\\box0 \\end").unwrap();
+        crate::ntpf16_tests::run(&dir, "pdftex", &["-interaction=batchmode", "t.tex"]);
+        let want = crate::ntpf16_tests::drawn(&dir, "want", &std::fs::read(dir.join("t.pdf")).unwrap());
+        assert!(want.0.iter().any(|&byte| byte < 200), "{name}: nothing drawn");
+        let job = image_job(false, &encrypted(name), "./a.pdf");
+        job.record(&format!("encrypted-{name}"));
+        std::fs::write(dir.join("got.pdf"), job.pdf()).unwrap();
+        let got = crate::ntpf16_tests::drawn(&dir, "got", &job.pdf());
+        assert!(got.0 == want.0, "{name}: the pages differ at 600 dpi");
+    }
+}
+
+#[test]
+fn malformed_encrypted_pdfs_are_errors() {
+    for name in ["rc4-40", "aes-128", "aes-256", "identity", "gs-r3", "dpx-256"] {
+        fuzz(&image_job(false, &encrypted(name), "./a.pdf"), 30);
+    }
+}
