@@ -922,6 +922,13 @@ fn work_is_counted_when_it_is_done() {
     };
     let entries = |count: usize| "/A 1 ".repeat(count);
     let zeros = zlib(&vec![0; LONG]);
+    // Fonts at one place, which share a descriptor and an encoding.
+    let sharing = |name: &str, descriptor: &str, encoding: &str, program: &str| {
+        let font = format!("<< /Type /Font /Subtype /Type1 /BaseFont /{name} /Encoding 6 0 R /FontDescriptor 5 0 R >>");
+        let descriptor = format!("<< /Type /FontDescriptor {descriptor} >>");
+        let objects = vec![(5, 1, descriptor.into()), (6, 1, format!("<< {encoding} >>").into()), (7, 1, stream(program, b"")), (10_000, 5000, font.into())];
+        numbered(&one_page(&format!("/Contents 4 0 R /Resources << /Font << {} >> >>", refs(5000, 10_000)), objects), 0, "")
+    };
     let refusing = "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 9999999999 >>";
     // A small section for each /Prev, all with one long section as /XRefStm.
     let chain = |long: &[u8]| {
@@ -957,6 +964,9 @@ fn work_is_counted_when_it_is_done() {
         ("list of parameters", fonts(&stream("/Filter /FlateDecode /DecodeParms 6 0 R", &zlib(b"a"))), Err(READ)),
         ("long descriptor", fonts_at_one_place(300, 1, &stream("", b"eexec"), "", &entries(20_000)), Err(MUCH)),
         ("parameters", fonts(&stream(&format!("/Filter /FlateDecode /DecodeParms << {} >>", entries(20_000)), &zlib(b"a"))), Err(MUCH)),
+        ("descriptor of unmapped fonts", sharing("Unmapped", &(entries(20_000) + "/FontFile 7 0 R"), "", ""), Err(MUCH)),
+        ("encoding", sharing("CMR10", "/FontFile 7 0 R", &entries(20_000), ""), Err(MUCH)),
+        ("dictionary of a /FontFile3", sharing("Unmapped", "/FontFile3 7 0 R", "", &(entries(20_000) + "/Subtype /Type1C")), Err(MUCH)),
         (
             "contents with a long dictionary",
             numbered(&one_page(&format!("/Contents [{}]", "5 0 R ".repeat(1000)), vec![(5, 1, stream(&entries(20_000), b""))]), 0, ""),

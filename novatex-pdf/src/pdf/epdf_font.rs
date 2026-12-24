@@ -202,18 +202,26 @@ pub(crate) fn replaced_font(
     let base_font = name(&font, b"BaseFont")?;
     let Some(Obj::Ref(..)) = font.get(b"FontDescriptor") else { return None };
     let Ok(Obj::Dict(descriptor)) = file.resolve(font.get(b"FontDescriptor")?) else { return None };
+    // Each dictionary before it is looked through: many fonts can name one
+    // long one, whether the map has them or not.
+    file.take_entries(&descriptor).ok()?;
     let program = |key: &[u8]| descriptor.get(key).and_then(|value| file.resolve(value).ok());
     let type1 = match program(b"FontFile") {
         Some(Obj::Stream(dict, raw)) => Some((dict, raw)),
         _ => None,
     };
-    let type1c = matches!(program(b"FontFile3"), Some(Obj::Stream(dict, _)) if name(&dict, b"Subtype").as_deref() == Some(b"Type1C"));
+    let type1c = match program(b"FontFile3") {
+        Some(Obj::Stream(dict, _)) => {
+            file.take_entries(&dict).ok()?;
+            name(&dict, b"Subtype").as_deref() == Some(b"Type1C")
+        }
+        _ => false,
+    };
     if type1.is_none() && !type1c {
         return None;
     }
     let mapped = lookup(&base_font)?;
-    // Many fonts can name one long descriptor; each keeps its encoding.
-    file.take_entries(&descriptor).ok()?;
+    // Each keeps its encoding.
     file.work.take(reader::REPLACED_WORK).ok()?;
     let stem_v = match descriptor.get(b"StemV").and_then(|value| file.resolve(value).ok()) {
         Some(Obj::Int(value)) => value as i32,
@@ -267,6 +275,7 @@ fn gfx_encoding(file: &PdfFile, font: &Dict, builtin: Option<Vec<Option<Arc<[u8]
         Some(value) => file.resolve(value).ok()?,
     };
     let Obj::Dict(dict) = encoding else { return None };
+    file.take_entries(&dict).ok()?;
     if dict.get(b"BaseEncoding").is_some() {
         return None;
     }

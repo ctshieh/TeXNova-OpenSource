@@ -507,8 +507,10 @@ thread_local! {
     pub(crate) static TEST_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_WORK) };
 }
 
-/// The work done for a file, and the first limit it met. Where it is
-/// counted, always before a later step can fail:
+/// The work done for a file, and the first limit it met. Each included
+/// page reads the file anew, with a total of its own: a document that
+/// includes many pages of a hostile file is ended by the caller.
+/// Where work is counted, always before a later step can fail:
 ///
 /// - PDF syntax (names, strings, numbers, white space, comments; tables,
 ///   trailers, offsets of object streams): Lexer::token and skip, when the
@@ -523,7 +525,8 @@ thread_local! {
 ///   decode_within, before they are looked through. At most 16 filters.
 /// - Object and cross-reference streams: structure, through decode_within.
 /// - Font programs: builtin, through decode_within. Names of /CharSet and
-///   /Differences, descriptors and replaced fonts: epdf_font.rs, before.
+///   /Differences, a font's descriptor, /Encoding and the dictionary of its
+///   /FontFile3, replaced fonts: epdf_font.rs, before.
 /// - Nodes of the page tree and of a name tree: before they are read.
 /// - Decryption: Cipher::decrypt, with a total of its own, before; a kept
 ///   stream's copy in decode_within. The /CF and the parameters of a /Crypt
