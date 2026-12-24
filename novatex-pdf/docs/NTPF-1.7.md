@@ -135,5 +135,11 @@ filters of single streams, /EncryptMetadata false) and V 5 with R 5 and 6
   other permissions are not looked at, as in pdfTeX.
 - xdvipdfmx refuses every encrypted file; XeTeX mode here does not, so that
   a picture works in both modes.
+- No PDF is written with content that is still encrypted: an /Encrypt that
+  names no object is the first of these errors; one that only an older
+  trailer of the file has counts, and so does an encryption dictionary in a
+  file that ends before its trailer; the key of R 5 and 6 is checked with
+  /Perms. (pdfTeX copies such content as it is.) Only a file that nowhere
+  says that it is encrypted is copied.
 - Only the empty user password counts: a file whose owner password is empty
   but whose user password is not is refused, as by pdfTeX.

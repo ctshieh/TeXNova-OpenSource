@@ -445,13 +445,14 @@ fn parsed_objects_count_for_the_ceiling() {
 /// tests/fixtures/encrypted: one page, plain and encrypted in each way,
 /// written with pypdf's ciphers; then gs-*, quartz and dpx-* files that
 /// Ghostscript, macOS and xdvipdfmx encrypted. The user password is empty,
-/// but for password*.
+/// but for password*. The derivation of r6-stop-* ends at the first round
+/// that may end it.
 fn encrypted(name: &str) -> Vec<u8> {
     let path = format!("{}/tests/fixtures/encrypted/{name}.pdf", env!("CARGO_MANIFEST_DIR"));
     std::fs::read(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
 }
 
-const SAME_PAGE: [&str; 7] = ["rc4-40", "rc4-128", "aes-128", "aes-256-r5", "aes-256", "aes-128-metadata", "aes-256-metadata"];
+const SAME_PAGE: [&str; 9] = ["rc4-40", "rc4-128", "aes-128", "aes-256-r5", "aes-256", "aes-128-metadata", "aes-256-metadata", "r6-stop-1", "r6-stop-2"];
 /// identity: the page's contents have a /Crypt filter of their own.
 const OTHER_FILES: [&str; 7] = ["identity", "gs-r2", "gs-r3", "quartz", "dpx-40", "dpx-128", "dpx-256"];
 
@@ -469,6 +470,30 @@ fn encrypted_pdfs_that_need_no_password() {
             assert!(crate::ntpf17_tests::objects(&file).values().any(|(_, data)| data.contains("1 0 0 rg") && data.contains(" re")), "{name}");
             assert!(crate::ntpf17_tests::objects(&file).values().all(|(text, _)| !text.contains("/Crypt")), "{name}");
         }
+        // Updated by a tool that forgot /Encrypt and /ID, with a table that
+        // can be read and one that cannot.
+        for readable in [true, false] {
+            let update = |name: &str| {
+                let mut file = encrypted(name);
+                let at = file.windows(10).rposition(|part| part == b"startxref\n").unwrap() + 10;
+                let old = std::str::from_utf8(&file[at..]).unwrap().lines().next().unwrap().to_owned();
+                let start = if readable { file.len() } else { 0 };
+                file.extend(format!("xref\n0 1\n0000000000 65535 f \ntrailer << /Root 1 0 R /Prev {old} >>\nstartxref\n{start}\n%%EOF\n").bytes());
+                file
+            };
+            for name in ["aes-128", "rc4-128"] {
+                assert!(one_image(xetex, &update(name), "./a.pdf") == one_image(xetex, &update("plain"), "./a.pdf"), "{name}");
+            }
+            let (code, message) = error(&image_job(xetex, &update("password"), "./a.pdf"));
+            assert!(code == 9 && message.contains("this PDF is protected"), "{message}");
+        }
+        // A /Crypt filter where none can be is left out.
+        let file = encrypted("identity");
+        let from = b"[/Crypt /FlateDecode] /DecodeParms [<< /Type /CryptFilterDecodeParms /Name /Identity >> null]";
+        let to = b"[/FlateDecode /Crypt] /DecodeParms [null << /Type /CryptFilterDecodeParms /Name /Identity >>]";
+        let at = file.windows(from.len()).position(|part| part == from).unwrap();
+        let moved = one_image(xetex, &[&file[..at], to, &file[at + to.len()..]].concat(), "./a.pdf");
+        assert!(crate::ntpf17_tests::objects(&moved).values().all(|(text, _)| !text.contains("Crypt")));
         // Without its cross-reference table.
         let cut = |name: &str| {
             let file = encrypted(name);
@@ -481,6 +506,13 @@ fn encrypted_pdfs_that_need_no_password() {
 
 #[test]
 fn encrypted_pdfs_that_are_refused() {
+    // The first digit after `from`, another one.
+    let digit = |name: &str, from: &[u8]| {
+        let mut file = encrypted(name);
+        let at = file.windows(from.len()).position(|part| part == from).unwrap_or_else(|| panic!("{name}")) + from.len();
+        file[at] = if file[at] == b'0' { b'1' } else { b'0' };
+        file
+    };
     let replaced = |name: &str, from: &[u8], to: &[u8]| {
         let mut file = encrypted(name);
         let at = file.windows(from.len()).position(|part| part == from).unwrap_or_else(|| panic!("{name}"));
@@ -492,6 +524,12 @@ fn encrypted_pdfs_that_are_refused() {
             (encrypted("password"), "this PDF is protected"),
             (encrypted("password-rc4"), "this PDF is protected"),
             (encrypted("no-printing"), "this PDF does not allow printing"),
+            (digit("aes-256", b"/UE <"), "this PDF is protected"),
+            (digit("aes-256-r5", b"/UE <"), "this PDF is protected"),
+            (digit("aes-256", b"/Perms <"), "this PDF is protected"),
+            // No such object.
+            (replaced("aes-128", b"/Encrypt 8 0 R", b"/Encrypt 7 0 R"), "this PDF is protected"),
+            (replaced("aes-128", b"/Encrypt 8 0 R", b"/Encrypt 9 0 R"), "this PDF is protected"),
             // Another handler, version, key and method.
             (replaced("aes-128", b"/Standard", b"/Standarx"), "this PDF is protected"),
             (replaced("aes-128", b"/V 4", b"/V 3"), "this PDF is protected"),

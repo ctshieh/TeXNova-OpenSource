@@ -3,7 +3,8 @@
 //! standard security handler of ISO 32000-1, 7.6, and ISO 32000-2, 7.6
 //! (revisions 2 to 6), with the empty user password only. Written from the
 //! public standards: these two, FIPS 197 (AES), NIST SP 800-38A (CBC), FIPS
-//! 180-4 (SHA-2), RFC 1321 (MD5) and RFC 6229 (RC4's test vectors).
+//! 180-4 (SHA-2), RFC 1321 (MD5) and RFC 6229 (RC4's test vectors). No code
+//! of qpdf, xpdf or poppler was read for it.
 
 use std::sync::Arc;
 
@@ -205,12 +206,16 @@ fn key_256(dict: &Dict, hardened: bool) -> Option<Vec<u8>> {
     if hash(&user[32..40]) != user[..32] {
         return None;
     }
-    Some(Aes::new(&hash(&user[40..])).decrypt_cbc([0; 16], entry(dict, b"UE", 32)?))
+    let key = Aes::new(&hash(&user[40..])).decrypt_cbc([0; 16], entry(dict, b"UE", 32)?);
+    // Algorithm 13: /Perms says whether it is the file's key. (One block
+    // of ECB is one of CBC that starts with zeros.)
+    let permissions = Aes::new(&key).decrypt_cbc([0; 16], entry(dict, b"Perms", 16)?);
+    (&permissions[9..12] == b"adb").then_some(key)
 }
 
-/// Algorithm 2.B for the empty password. A round after the 64th ends it
-/// when the last byte is at most its number less 32: the 288th at the
-/// latest.
+/// Algorithm 2.B for the empty password. The 64th round or a later one
+/// ends it when the last byte is at most its number less 32: the 287th at
+/// the latest.
 fn hash_r6(salt: &[u8]) -> Vec<u8> {
     let mut key = sha256(salt);
     for round in 0.. {
@@ -223,7 +228,7 @@ fn hash_r6(salt: &[u8]) -> Vec<u8> {
             1 => sha384(&text),
             _ => sha512(&text),
         };
-        if round >= 63 && i32::from(text[text.len() - 1]) <= round - 32 {
+        if round >= 63 && i32::from(text[text.len() - 1]) <= round + 1 - 32 {
             break;
         }
     }
@@ -507,6 +512,14 @@ mod tests {
         let key: Vec<u8> = (1..=16).collect();
         assert_eq!(hex(&rc4(&key[..5], &[0; 16])), "b2396305f03dc027ccc3524a0a1118a8");
         assert_eq!(hex(&rc4(&key, &[0; 16])), "9ac7cc9a609d1ef7b2932899cde41b97");
+    }
+
+    /// The hashes of 200 salts, by pypdf's calculate_hash: one in twenty
+    /// ends at the first round that may end it.
+    #[test]
+    fn the_hash_of_revision_6() {
+        let all: Vec<u8> = (0..200u64).flat_map(|salt| hash_r6(&salt.to_le_bytes())).collect();
+        assert_eq!(hex(&md5(&all)), "c990d666976377682d540de54406cab3");
     }
 
     /// FIPS 180-4's "abc", then messages of 0 to 300 bytes: the hash of

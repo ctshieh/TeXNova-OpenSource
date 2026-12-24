@@ -333,6 +333,8 @@ impl Drop for Level {
 /// a megabyte each.
 pub(crate) const MAX_STRUCTURE: usize = 1 << 28;
 const MAX_STRUCTURES: usize = 1 << 32;
+/// How many trailers of a damaged file are looked at.
+const MAX_TRAILERS: usize = 64;
 /// The bytes of unpacked object streams kept for their other objects.
 const KEPT_STREAMS: usize = 1 << 27;
 
@@ -625,7 +627,24 @@ impl Parser<'_, '_> {
             Obj::Array(items) => items.first().map_or(Obj::Null, resolve),
             other => other,
         };
-        if !matches!(dict.get(b"Filter").map(first), Some(Obj::Name(name)) if name.as_ref() == b"Crypt") {
+        let is_crypt = |filter: &Obj| matches!(resolve(filter), Obj::Name(name) if name.as_ref() == b"Crypt");
+        if !dict.get(b"Filter").map(first).is_some_and(|filter| is_crypt(&filter)) {
+            // One that is not the first is wrong and does nothing.
+            if let Some(Obj::Array(filters)) = dict.get(b"Filter").map(resolve) {
+                let places: Vec<usize> = (0..filters.len()).filter(|&index| is_crypt(&filters[index])).collect();
+                if !places.is_empty() {
+                    for (key, value) in &mut dict.0 {
+                        if !matches!(key.as_ref(), b"Filter" | b"DecodeParms") {
+                            continue;
+                        }
+                        if let Obj::Array(items) = resolve(value) {
+                            self.meter.take(ALLOCATION + items.len() * std::mem::size_of::<Obj>())?;
+                            let kept = items.iter().enumerate().filter(|(index, _)| places.binary_search(index).is_err());
+                            *value = Obj::Array(Arc::new(kept.map(|(_, item)| item.clone()).collect()));
+                        }
+                    }
+                }
+            }
             return crypt.stream_cipher(None, *number, *generation);
         }
         let name = match dict.get(b"DecodeParms").map(first) {
@@ -756,9 +775,22 @@ impl Contents {
         Ok(file)
     }
 
-    /// The file has an encryption dictionary.
+    /// The file has an encryption dictionary, or should have the one that
+    /// its trailer names.
     fn is_protected(&self) -> bool {
-        self.trailer.get(b"Encrypt").is_some_and(|encrypt| self.resolve(encrypt) != Ok(Obj::Null))
+        !matches!(self.trailer.get(b"Encrypt"), None | Some(Obj::Null))
+    }
+
+    /// Takes /Encrypt and /ID from an older trailer when the newest lacks
+    /// them: a file's objects are all encrypted or none is.
+    fn inherit_encryption(&mut self, older: &Dict) {
+        for key in [&b"Encrypt"[..], b"ID"] {
+            if let (None | Some(Obj::Null), Some(value)) = (self.trailer.get(key), older.get(key)) {
+                let value = value.clone();
+                self.trailer.0.retain(|(name, _)| name.as_ref() != key);
+                self.trailer.0.push((key.into(), value));
+            }
+        }
     }
 
     /// The encryption dictionary, whose own strings are not encrypted.
@@ -789,6 +821,17 @@ impl Contents {
     fn structure(&self, dict: &Dict, raw: &Raw, file: Option<&Contents>) -> Result<Vec<u8>> {
         use std::sync::atomic::Ordering;
         let most = MAX_STRUCTURE.min(MAX_STRUCTURES - self.unpacked.load(Ordering::Relaxed).min(MAX_STRUCTURES));
+        if raw.0.cipher.is_some() {
+            // Decrypting is work for all that is stored, whatever comes of
+            // it, and far slower than reading: it counts four times.
+            let stored = raw.len().saturating_mul(4);
+            if stored > MAX_STRUCTURES - self.unpacked.load(Ordering::Relaxed).min(MAX_STRUCTURES) {
+                let _ = self.meter.over.set(STRUCTURE_TOO_LONG);
+                return Err(STRUCTURE_TOO_LONG);
+            }
+            self.unpacked.fetch_add(stored, Ordering::Relaxed);
+        }
+        let most = most.min(MAX_STRUCTURES - self.unpacked.load(Ordering::Relaxed).min(MAX_STRUCTURES));
         let data = decode_within(dict, raw.data(), file, most).map_err(|error| if error == TOO_LONG { STRUCTURE_TOO_LONG } else { error });
         if data == Err(STRUCTURE_TOO_LONG) {
             let _ = self.meter.over.set(STRUCTURE_TOO_LONG);
@@ -852,10 +895,14 @@ impl Contents {
             if first {
                 self.trailer = trailer.clone();
                 first = false;
+            } else {
+                self.inherit_encryption(&trailer);
             }
             // A hybrid file's XRefStm comes before its own section's /Prev.
             if let Some(Obj::Int(stream)) = trailer.get(b"XRefStm") {
-                let _ = self.read_section(*stream as usize);
+                if let Ok(older) = self.read_section(*stream as usize) {
+                    self.inherit_encryption(&older);
+                }
             }
             match trailer.get(b"Prev") {
                 Some(Obj::Int(previous)) => offset = *previous,
@@ -1003,12 +1050,22 @@ impl Contents {
             position = end + 4;
         }
         self.meter.take(self.entries.len() * ENTRY)?;
-        if let Some(at) = rfind(&data, b"trailer") {
+        // The last trailer, with what the older ones say of encryption.
+        let read = std::mem::take(&mut self.trailer);
+        let mut end = data.len();
+        for index in 0..MAX_TRAILERS {
+            let Some(at) = rfind(&data[..end], b"trailer") else { break };
+            end = at;
             let mut parser = Parser { lexer: Lexer { data: &data, pos: at + 7 }, file: None, source: None, meter: &self.meter, crypt: None };
             if let Ok(Obj::Dict(dict)) = parser.object() {
-                self.trailer = (*dict).clone();
+                if index == 0 {
+                    self.trailer = (*dict).clone();
+                } else {
+                    self.inherit_encryption(&dict);
+                }
             }
         }
+        self.inherit_encryption(&read);
         if self.trailer.get(b"Root").is_none() {
             let mut numbers: Vec<u32> = self.entries.keys().copied().collect();
             numbers.sort_unstable();
@@ -1017,11 +1074,7 @@ impl Contents {
                 // A cross-reference stream is a trailer too.
                 if let Ok(Obj::Stream(dict, _)) = &object {
                     if matches!(dict.get(b"Type"), Some(Obj::Name(name)) if name.as_ref() == b"XRef") {
-                        for key in [&b"Encrypt"[..], b"ID"] {
-                            if let (None, Some(value)) = (self.trailer.get(key), dict.get(key)) {
-                                self.trailer.0.push((key.into(), value.clone()));
-                            }
-                        }
+                        self.inherit_encryption(dict);
                     }
                 }
                 if let Ok(Obj::Dict(dict)) = object {
@@ -1530,5 +1583,18 @@ mod tests {
         let mut own = Arc::try_unwrap(own.0).unwrap();
         own.entries.insert(3, Entry::Compressed { stream: 3, index: 0 });
         assert!(own.object(3).is_err());
+    }
+
+    /// Decrypting an object stream counts, and is refused before it is done.
+    #[test]
+    fn work_on_encrypted_object_streams_is_limited() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/encrypted/dpx-128.pdf");
+        for left in [100_000, 1_000] {
+            let file = PdfFile::parse(std::fs::read(path).unwrap().into()).unwrap();
+            let (&number, _) = file.entries.iter().find(|(_, entry)| matches!(entry, Entry::Compressed { .. })).unwrap();
+            file.unpacked.store(MAX_STRUCTURES - left, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(file.object(number).is_ok(), left > 1_000);
+            assert_eq!(file.within_limits().is_ok(), left > 1_000);
+        }
     }
 }
