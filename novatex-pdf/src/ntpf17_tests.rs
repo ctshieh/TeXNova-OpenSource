@@ -1052,11 +1052,14 @@ fn dictionaries_are_merged_once() {
     assert!(began.elapsed().as_secs() < 60, "{:?}", began.elapsed());
 }
 
-/// Helvetica Neue's ligatures by their glyphs, in a job; without the font
-/// of macOS there is nothing to test.
+/// Helvetica Neue's ligatures by their glyphs, in a job; skipped, and
+/// said so, without that font of macOS.
 #[test]
 fn helvetica_neue_ligatures_if_installed() {
-    let Ok(font) = std::fs::read("/System/Library/Fonts/HelveticaNeue.ttc") else { return };
+    let path = "/System/Library/Fonts/HelveticaNeue.ttc";
+    let Ok(font) = std::fs::read(path) else {
+        return crate::ntpf_tests::skipped("helvetica_neue_ligatures_if_installed", &format!("the font Helvetica Neue is not there ({path})"));
+    };
     let face = ttf_parser::Face::parse(&font, 0).unwrap();
     let codes = ['A', '\u{FB01}', '\u{FB00}', '\u{FB03}', '\u{FB04}'];
     let glyphs = codes.map(|code| face.glyph_index(code).unwrap().0);

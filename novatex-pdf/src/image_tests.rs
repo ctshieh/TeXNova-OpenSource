@@ -203,7 +203,7 @@ fn an_included_page_unpacks_within_limits() {
 #[test]
 fn large_files() {
     if std::env::var_os("NTPF_LARGE").is_none() {
-        return;
+        return crate::ntpf_tests::skipped("large_files", "NTPF_LARGE is not set");
     }
     let timed = |what: &str, job: Job| {
         job.record(what);
@@ -392,7 +392,9 @@ fn a_protected_pdf_is_an_error() {
 /// Files named in NTPF_PROTECTED, one a line.
 #[test]
 fn real_protected_pdfs() {
-    let Some(list) = std::env::var_os("NTPF_PROTECTED") else { return };
+    let Some(list) = std::env::var_os("NTPF_PROTECTED") else {
+        return crate::ntpf_tests::skipped("real_protected_pdfs", "NTPF_PROTECTED is not set");
+    };
     for path in std::fs::read_to_string(list).unwrap().lines() {
         println!("{path}: {:?}", image_job(false, &std::fs::read(path).unwrap(), "./a.pdf").run().pop().unwrap().map(|pdf| pdf.len()));
     }

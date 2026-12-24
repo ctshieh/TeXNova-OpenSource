@@ -192,19 +192,19 @@ pub(crate) mod tests {
     #[test]
     fn paper_as_xetex() {
         let Ok(dir) = std::env::var("NOVATEX_PAPER_TESTS") else {
-            eprintln!("paper_as_xetex: NOVATEX_PAPER_TESTS not set, skipped");
+            crate::ntpf_tests::skipped("paper_as_xetex", "NOVATEX_PAPER_TESTS is not set");
             return;
         };
         let dir = Path::new(&dir);
         if !dir.join("fixtures").is_dir() {
-            eprintln!("paper_as_xetex: {} not found, skipped", dir.display());
+            crate::ntpf_tests::skipped("paper_as_xetex", &format!("{} was not found", dir.display()));
             return;
         }
         let work = std::env::temp_dir().join(format!("novatex-paper-{}", std::process::id()));
         std::fs::create_dir_all(&work).unwrap();
         for job in ["sizes", "first-size", "papersize", "pagesize", "first-pagesize", "mag", "offsets"] {
             if !dir.join("fixtures").join(format!("{job}.tex")).is_file() {
-                eprintln!("paper_as_xetex: no {job}.tex, skipped");
+                crate::ntpf_tests::skipped("paper_as_xetex", &format!("there is no {job}.tex"));
                 continue;
             }
             let tex = dir.join("fixtures").join(format!("{job}.tex"));
@@ -214,7 +214,7 @@ pub(crate) mod tests {
                 .current_dir(&work)
                 .output();
             let Ok(xdv) = std::fs::read(work.join(format!("{job}.xdv"))) else {
-                eprintln!("paper_as_xetex: no xetex ({:?}), skipped", run.err());
+                crate::ntpf_tests::skipped("paper_as_xetex", &format!("xetex did not run ({:?})", run.err()));
                 return;
             };
             let interp = interp_of(&xdv);
@@ -235,7 +235,9 @@ pub(crate) mod tests {
     #[test]
     #[ignore]
     fn xdv_files_to_pdf() {
-        let Ok(files) = std::env::var("NOVATEX_XDV_FILES") else { return };
+        let Ok(files) = std::env::var("NOVATEX_XDV_FILES") else {
+            return crate::ntpf_tests::skipped("xdv_files_to_pdf", "NOVATEX_XDV_FILES is not set");
+        };
         for path in files.split(':') {
             let xdv = std::fs::read(path).unwrap();
             let pdf = xdv_to_pdf(&xdv);

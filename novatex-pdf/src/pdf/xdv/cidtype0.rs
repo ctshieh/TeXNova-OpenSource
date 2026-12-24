@@ -695,7 +695,7 @@ mod tests {
             None => std::path::PathBuf::from(fields["font"]),
         };
         let Ok(data) = std::fs::read(&path) else {
-            eprintln!("{key}: {} missing, skipped", fields["font"]);
+            crate::ntpf_tests::skipped("subsets_match_xdvipdfmx", &format!("{key}: the font {} is not there", fields["font"]));
             return false;
         };
         let name = fields["name"];
@@ -785,6 +785,8 @@ mod tests {
             let names = names.unwrap();
             assert_eq!(names[0], ".notdef");
             assert_eq!(names.len(), map.len());
+        } else {
+            crate::ntpf_tests::skipped("glyph_info_follows_otf_try_load_gid_to_cid_map", &format!("the font {lm} is not there"));
         }
         let noto = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Fonts/NotoSerifCJKtc-Regular.otf");
         if let Ok(data) = std::fs::read(&noto) {
@@ -797,6 +799,8 @@ mod tests {
             for gid in 1..map.len() as u16 {
                 assert_eq!(cff.charsets_lookup(map[usize::from(gid)]), Some(gid));
             }
+        } else {
+            crate::ntpf_tests::skipped("glyph_info_follows_otf_try_load_gid_to_cid_map", "the font NotoSerifCJKtc-Regular.otf is not in ~/Library/Fonts");
         }
     }
 

@@ -10,6 +10,13 @@ use crate::font::{Font, Size};
 use crate::server::{Server, Step};
 use crate::wire::{self, Reader, Writer};
 
+/// Says that a test, or a part of it, did not run for want of `what`. Not
+/// by eprintln!, whose output cargo hides when the test passes.
+pub(crate) fn skipped(test: &str, what: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{test}: skipped, {what}");
+}
+
 pub(crate) fn tex_file(name: &str) -> Option<Vec<u8>> {
     let output = std::process::Command::new("kpsewhich").arg(name).output().ok()?;
     let path = String::from_utf8(output.stdout).ok()?;
@@ -1575,6 +1582,7 @@ fn the_information_dictionary_as_pdftex() {
 /// (1.4.1): a XeTeX-mode job of 1.3 sends the 1.3 FONT tail with
 /// dictionary 0, PAGE with resources 0, contents 0 and no node.
 #[test]
+#[ignore = "needs TeX Live"]
 fn last_zero_numbers_nothing() {
     let r10 = tfm("cmr10", None);
     for minor in [1u16, 3] {
@@ -1647,6 +1655,7 @@ fn cmap_body(text: &str) -> &str {
 /// writes it, named as pdfTeX names it for a builtin encoding. CMaps
 /// measured with TeX Live 2026 (tests/fixtures/ntpf141).
 #[test]
+#[ignore = "needs TeX Live"]
 fn tounicode_as_pdftex() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ntpf141/");
     // The files keep pdfTeX's newline before `endstream`.
@@ -1817,11 +1826,11 @@ fn dict_keys(text: &str) -> (Vec<String>, bool) {
 #[test]
 fn font_attr_keys_as_pdftex() {
     let Ok(dir) = std::env::var("NOVATEX_FONT_ATTR_EXPECTED") else {
-        eprintln!("font_attr_keys_as_pdftex: NOVATEX_FONT_ATTR_EXPECTED not set, skipped");
+        skipped("font_attr_keys_as_pdftex", "NOVATEX_FONT_ATTR_EXPECTED is not set");
         return;
     };
     if !std::path::Path::new(&dir).is_dir() {
-        eprintln!("font_attr_keys_as_pdftex: {dir} not found, skipped");
+        skipped("font_attr_keys_as_pdftex", &format!("{dir} was not found"));
         return;
     }
     for case in ["basic", "empty", "fallback", "first-font", "last-wins", "syntax", "tounicode"] {
@@ -1917,6 +1926,7 @@ fn range_cost() {
 /// the user's home, never reaches the PDF: not in /FontName, /BaseFont,
 /// the font file, a comment or metadata, compressed or not.
 #[test]
+#[ignore = "needs TeX Live"]
 fn native_file_name_stays_out_of_the_pdf() {
     let path = b"/Users/secret-home-x/Library/Fonts/lmroman10-regular.otf";
     let mut job = Job::new(4);
