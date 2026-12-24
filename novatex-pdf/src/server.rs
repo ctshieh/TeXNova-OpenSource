@@ -294,7 +294,9 @@ impl Server {
                 let sink = r.opt(|r| r.str().map(str::to_owned))?;
                 // NTPF 1.2: a preview's fonts carry the range's glyphs only.
                 let range_glyphs = if r.is_empty() { false } else { r.bool()? };
-                let pdf = self.render(mode, start..end, range_glyphs)?;
+                // DONE holds a flag, a length and the PDF.
+                let most = sink.is_none().then_some(u64::from(u32::MAX) - 5);
+                let mut pdf = self.render(mode, start..end, range_glyphs, most)?;
                 // DONE holds a flag, a length and the PDF; XeTeX mode's
                 // cross-reference stream has 32-bit offsets.
                 let xetex = self.job.settings.as_ref().is_some_and(|settings| settings.first() == Some(&ENGINE_XETEX));
@@ -304,7 +306,10 @@ impl Server {
                 let mut w = Writer::default();
                 match sink {
                     None => {
-                        w.u8(0).bytes(&pdf);
+                        // In the PDF's own memory.
+                        w.u8(0).u32(pdf.len() as u32);
+                        pdf.splice(0..0, w.out.drain(..));
+                        w.out = pdf;
                     }
                     Some(path) => {
                         std::fs::write(&path, &pdf).map_err(|error| Failure::protocol(format!("{path}: {error}")))?;
@@ -319,7 +324,7 @@ impl Server {
         Ok(Step::Continue)
     }
 
-    fn render(&mut self, mode: u8, range: std::ops::Range<usize>, range_glyphs: bool) -> Result<Vec<u8>, Failure> {
+    fn render(&mut self, mode: u8, range: std::ops::Range<usize>, range_glyphs: bool, most: Option<u64>) -> Result<Vec<u8>, Failure> {
         let settings = self.job.settings.as_deref().ok_or_else(|| Failure::protocol("RENDER before SETTINGS"))?;
         let settings = decode_settings(settings, self)?;
         if self.glyph_lists.as_ref() != Some(&settings.glyph_lists) {
@@ -525,6 +530,7 @@ impl Server {
                     info_omit_date: settings.info_omit_date,
                     names: tables.font_names(),
                     form_page,
+                    most,
                     shared_descriptors: tables
                         .type1
                         .iter()

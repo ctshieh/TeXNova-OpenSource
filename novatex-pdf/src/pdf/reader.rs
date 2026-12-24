@@ -19,8 +19,36 @@ pub(crate) enum Obj {
     Name(Arc<[u8]>),
     Array(Arc<Vec<Obj>>),
     Dict(Arc<Dict>),
-    Stream(Arc<Dict>, Arc<[u8]>),
+    Stream(Arc<Dict>, Raw),
     Ref(u32, u16),
+}
+
+/// A stream's data as the file has it: a part of the file's own bytes, so
+/// that many objects at one place take no more memory than one.
+#[derive(Clone)]
+pub(crate) struct Raw {
+    data: Arc<[u8]>,
+    from: usize,
+    to: usize,
+}
+
+impl std::ops::Deref for Raw {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.data[self.from..self.to]
+    }
+}
+
+impl PartialEq for Raw {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl std::fmt::Debug for Raw {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes", self.len())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -291,11 +319,12 @@ const MAX_STRUCTURES: usize = 1 << 32;
 /// The bytes of unpacked object streams kept for their other objects.
 const KEPT_STREAMS: usize = 1 << 27;
 
-/// The most entries of a cross-reference table (ISO 32000-1, Annex C, has
-/// 2^23 objects).
-const MAX_ENTRIES: usize = 1 << 24;
+/// The most entries of a cross-reference table (ISO 32000-1, Annex C), and
+/// how many more than its bytes a file can have.
+const MAX_ENTRIES: usize = 1 << 23;
+const SPARE_ENTRIES: usize = 1 << 16;
 
-const TOO_LONG: ReadError = ReadError("a compressed stream unpacks to more than 2 GiB and 100 times its size");
+const TOO_LONG: ReadError = ReadError("a compressed stream unpacks to too much data");
 const STRUCTURE_TOO_LONG: ReadError = ReadError("the file's object or cross-reference streams unpack to too much data");
 
 /// An unpacked object stream: where each of its objects starts.
@@ -313,6 +342,8 @@ const MAX_NODES: usize = 1 << 20;
 struct Parser<'a, 'f> {
     lexer: Lexer<'a>,
     file: Option<&'f PdfFile>,
+    /// The file's bytes, when the lexer reads them.
+    source: Option<&'f Arc<[u8]>>,
 }
 
 impl Parser<'_, '_> {
@@ -411,7 +442,11 @@ impl Parser<'_, '_> {
                     if let Some(at) = find(&data[end..], b"endstream") {
                         self.lexer.pos = end + at + 9;
                     }
-                    return Ok(Obj::Stream(Arc::new(dict), data[start..end].into()));
+                    let raw = match self.source {
+                        Some(source) => Raw { data: source.clone(), from: start, to: end },
+                        None => Raw { data: data[start..end].into(), from: 0, to: end - start },
+                    };
+                    return Ok(Obj::Stream(Arc::new(dict), raw));
                 }
                 self.lexer.pos = save;
                 Ok(Obj::Dict(Arc::new(dict)))
@@ -609,14 +644,14 @@ impl PdfFile {
                     _ => return Err(ReadError("bad xref table")),
                 }
             }
-            let mut parser = Parser { lexer, file: None };
+            let mut parser = Parser { lexer, file: None, source: None };
             match parser.object()? {
                 Obj::Dict(dict) => Ok((*dict).clone()),
                 _ => Err(ReadError("bad trailer")),
             }
         } else {
             // An xref stream: "n g obj << ... >> stream".
-            let mut parser = Parser { lexer, file: None };
+            let mut parser = Parser { lexer, file: None, source: None };
             let _number = parser.lexer.token()?;
             let _generation = parser.lexer.token()?;
             let _obj = parser.lexer.token()?;
@@ -645,7 +680,7 @@ impl PdfFile {
                 let [start, count] = pair else { break };
                 for number in *start..start.saturating_add(*count) {
                     let Some(entry) = rows.next() else { break };
-                    if self.entries.len() >= MAX_ENTRIES {
+                    if self.entries.len() >= MAX_ENTRIES.min(data.len() + SPARE_ENTRIES) {
                         return Err(ReadError("too many objects"));
                     }
                     let field = |from: usize, width: usize, default: u64| {
@@ -704,7 +739,7 @@ impl PdfFile {
             position = end + 4;
         }
         if let Some(at) = rfind(&data, b"trailer") {
-            let mut parser = Parser { lexer: Lexer { data: &data, pos: at + 7 }, file: None };
+            let mut parser = Parser { lexer: Lexer { data: &data, pos: at + 7 }, file: None, source: None };
             if let Ok(Obj::Dict(dict)) = parser.object() {
                 self.trailer = (*dict).clone();
             }
@@ -732,7 +767,7 @@ impl PdfFile {
         let object = match self.entries.get(&number) {
             None | Some(Entry::Offset(0)) => Obj::Null,
             Some(&Entry::Offset(offset)) => {
-                let mut parser = Parser { lexer: Lexer { data: &self.data, pos: offset }, file: Some(self) };
+                let mut parser = Parser { lexer: Lexer { data: &self.data, pos: offset }, file: Some(self), source: Some(&self.data) };
                 let _number = parser.lexer.token()?;
                 let _generation = parser.lexer.token()?;
                 match parser.lexer.token()? {
@@ -744,7 +779,7 @@ impl PdfFile {
             Some(&Entry::Compressed { stream, index }) => {
                 let stream = self.object_stream(stream)?;
                 let start = *stream.starts.get(index as usize).ok_or(ReadError("object not in its stream"))?;
-                let mut parser = Parser { lexer: Lexer { data: &stream.data, pos: start.min(stream.data.len()) }, file: Some(self) };
+                let mut parser = Parser { lexer: Lexer { data: &stream.data, pos: start.min(stream.data.len()) }, file: Some(self), source: None };
                 parser.object()?
             }
         };
@@ -1041,36 +1076,47 @@ fn predict(data: Vec<u8>, parameters: &Dict) -> Result<Vec<u8>> {
 pub(crate) fn png_unfilter(mut data: Vec<u8>, row: usize, pixel: usize) -> Vec<u8> {
     let rows = data.len().div_ceil(row + 1);
     data.resize(rows * (row + 1), 0);
+    let zeros = vec![0; row];
     for index in 0..rows {
         let (from, to) = (index * (row + 1), index * row);
         let kind = data[from];
         data.copy_within(from + 1..from + 1 + row, to);
-        for at in to..to + row {
-            let left = if at - to >= pixel { data[at - pixel] } else { 0 };
-            let up = if index > 0 { data[at - row] } else { 0 };
-            let add = match kind {
-                1 => left,
-                2 => up,
-                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
-                4 => {
-                    let up_left = if index > 0 && at - to >= pixel { data[at - row - pixel] } else { 0 };
-                    let p = i16::from(left) + i16::from(up) - i16::from(up_left);
-                    let (pa, pb, pc) = ((p - i16::from(left)).abs(), (p - i16::from(up)).abs(), (p - i16::from(up_left)).abs());
-                    if pa <= pb && pa <= pc {
-                        left
-                    } else if pb <= pc {
-                        up
-                    } else {
-                        up_left
-                    }
-                }
-                _ => 0,
-            };
-            data[at] = data[at].wrapping_add(add);
+        if index > 0 {
+            let (above, line) = data.split_at_mut(to);
+            png_unfilter_row(kind, &mut line[..row], &above[to - row..], pixel);
+        } else {
+            png_unfilter_row(kind, &mut data[..row], &zeros, pixel);
         }
     }
     data.truncate(rows * row);
     data
+}
+
+/// One row's filter `kind` undone; `above` is the row before it, zeros for
+/// the first.
+pub(crate) fn png_unfilter_row(kind: u8, line: &mut [u8], above: &[u8], pixel: usize) {
+    for at in 0..line.len() {
+        let (left, up_left) = if at >= pixel { (line[at - pixel], above[at - pixel]) } else { (0, 0) };
+        let up = above[at];
+        let add = match kind {
+            1 => left,
+            2 => up,
+            3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+            4 => {
+                let p = i16::from(left) + i16::from(up) - i16::from(up_left);
+                let (pa, pb, pc) = ((p - i16::from(left)).abs(), (p - i16::from(up)).abs(), (p - i16::from(up_left)).abs());
+                if pa <= pb && pa <= pc {
+                    left
+                } else if pb <= pc {
+                    up
+                } else {
+                    up_left
+                }
+            }
+            _ => return,
+        };
+        line[at] = line[at].wrapping_add(add);
+    }
 }
 
 /// Writes a direct object as PDF syntax; references go through `refer`.

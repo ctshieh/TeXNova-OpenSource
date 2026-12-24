@@ -128,12 +128,14 @@ fn a_png_that_lies_about_its_size_is_refused() {
     // sRGB: not copied as it is.
     let srgb: &[(&[u8; 4], &[u8])] = &[(b"sRGB", b"\0")];
     for interlace in [0, 1] {
-        assert!(message(&png((60_000, 60_000), 8, 2, interlace, srgb, &data)).ends_with("more than 2 GiB and 100 times its size (image object 1)"));
-        assert!(message(&png((1_000_000, 1_000_000), 16, 6, interlace, srgb, &data)).contains("more than 2 GiB"));
+        assert!(message(&png((60_000, 60_000), 8, 2, interlace, srgb, &data)).contains("Not enough image data"));
+        assert!(message(&png((1_000_000, 1_000_000), 16, 6, interlace, srgb, &data)).contains("Not enough image data"));
         assert!(message(&png((20_000, 20_000), 8, 2, interlace, srgb, &data)).contains("Not enough image data"));
     }
+    let over = png((60_000, 60_000), 8, 2, 0, srgb, &vec![0; 11_000_000]);
+    assert!(message(&over).ends_with("unpacks to too much data (image object 1)"));
     // One bit a pixel becomes 16 with a transparent color.
-    assert!(message(&png((60_000, 60_000), 1, 0, 0, &[(b"tRNS", &[0, 1])], &data)).contains("more than 2 GiB"));
+    assert!(message(&png((60_000, 60_000), 1, 0, 0, &[(b"tRNS", &[0, 1])], &data)).contains("Not enough image data"));
     for (size, depth, color, interlace) in [((0, 1), 8, 0, 0), ((1, 1_000_001), 8, 0, 0), ((1 << 31, 1), 8, 0, 0), ((1, 1), 0, 0, 0), ((1, 1), 255, 0, 0), ((1, 1), 4, 2, 0), ((1, 1), 8, 5, 0), ((1, 1), 8, 3, 0), ((1, 1), 8, 0, 2)] {
         assert_eq!(message(&png(size, depth, color, interlace, srgb, &data)), "libpng: internal error");
     }
@@ -203,6 +205,7 @@ fn large_files() {
         return;
     }
     let timed = |what: &str, job: Job| {
+        job.record(what);
         let start = std::time::Instant::now();
         let reply = job.run().pop().unwrap();
         println!("{what}: {:?} in {:?}", reply.as_ref().map(Vec::len), start.elapsed());
@@ -237,7 +240,7 @@ fn large_files() {
     let file = page_file(stream("/Filter [/FlateDecode /FlateDecode]", &zlib(&miniz_oxide::deflate::compress_to_vec_zlib(&map, 1))), 1);
     println!("bomb: {} bytes", file.len());
     let (code, fields) = timed("bomb", image_job(false, &file, "./a.pdf")).unwrap_err();
-    assert!(code == 9 && fields[0].contains("2 GiB and 100 times") && fields[0].ends_with("(image object 1)"), "{fields:?}");
+    assert!(code == 9 && fields[0].contains("unpacks to too much data (image object 1)"), "{fields:?}");
     // 1 MiB of blanks, 3000 times.
     let file = page_file(stream("/Filter /FlateDecode", &zlib(&vec![b' '; 1 << 20])), 3000);
     let (code, fields) = timed("repeated", image_job(false, &file, "./a.pdf")).unwrap_err();

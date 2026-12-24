@@ -14,9 +14,16 @@ use InflateError::Damaged;
 
 /// The most a compressed stream of `packed` bytes in an included file may
 /// unpack to: 2 GiB, or 100 times its size up to 4 GiB, which is the most
-/// a PDF can have. A4 at 1200 dpi in RGB is 0.4 GB, A0 at 600 dpi 1.7 GB;
-/// Flate's own ratio goes to 1032, for a blank page.
+/// a PDF can have. A4 at 1200 dpi in RGB is 0.4 GB, A0 at 600 dpi 1.7 GB.
+/// Flate's own ratio goes to 1032, for a blank page; only a chain of
+/// filters gives more, and a small file must not take gigabytes.
 pub(crate) fn limit(packed: usize) -> usize {
+    size_limit(packed).min(packed.saturating_mul(RATIO).saturating_add(1 << 26))
+}
+
+/// `limit` without Flate's ratio, for samples written wider than the data
+/// has them.
+pub(crate) fn size_limit(packed: usize) -> usize {
     const FREE: u64 = 1 << 31;
     const MOST: u64 = (1 << 32) - 1;
     (packed as u64).saturating_mul(100).clamp(FREE, MOST) as usize
@@ -122,17 +129,51 @@ const DIST_EXTRA: [u8; 30] =
 /// More than `most` bytes are an error in both cases, found before memory
 /// is taken for them.
 pub(crate) fn inflate_raw(data: &[u8], lenient: bool, most: usize) -> Result<Vec<u8>, InflateError> {
-    let mut out = Vec::with_capacity(data.len().saturating_mul(4).min(most));
+    let mut out = Out { bytes: Vec::with_capacity(data.len().saturating_mul(4).min(most)), most, sent: 0, sink: None };
     let mut bits = Bits { data, pos: 0, bit: 0, bits: 0 };
-    let result = inflate_blocks(&mut bits, &mut out, most);
+    let result = inflate_blocks(&mut bits, &mut out);
     match result {
-        Ok(()) => Ok(out),
-        Err(Damaged) if lenient => Ok(out),
+        Ok(()) => Ok(out.bytes),
+        Err(Damaged) if lenient => Ok(out.bytes),
         Err(error) => Err(error),
     }
 }
 
-fn inflate_blocks(bits: &mut Bits<'_>, out: &mut Vec<u8>, most: usize) -> Result<(), InflateError> {
+/// The furthest a match reaches back.
+const WINDOW: usize = 1 << 15;
+
+/// The bytes unpacked, at most `most` more. With a sink they are handed on
+/// in parts, and only what a match can reach is kept.
+struct Out<'s> {
+    bytes: Vec<u8>,
+    most: usize,
+    /// How many of `bytes` the sink has had.
+    sent: usize,
+    sink: Option<&'s mut dyn FnMut(&[u8])>,
+}
+
+impl Out<'_> {
+    /// Takes `length` bytes, or as many as `most` leaves.
+    fn room(&mut self, length: usize) -> usize {
+        if self.sink.is_some() && self.bytes.len() >= 8 * WINDOW {
+            self.flush();
+        }
+        let fits = length.min(self.most);
+        self.most -= fits;
+        fits
+    }
+
+    fn flush(&mut self) {
+        if let Some(sink) = &mut self.sink {
+            sink(&self.bytes[self.sent..]);
+            let gone = self.bytes.len().saturating_sub(WINDOW);
+            self.bytes.drain(..gone);
+            self.sent = self.bytes.len();
+        }
+    }
+}
+
+fn inflate_blocks(bits: &mut Bits<'_>, out: &mut Out<'_>) -> Result<(), InflateError> {
     loop {
         let last = bits.take(1)?;
         match bits.take(2)? {
@@ -146,8 +187,8 @@ fn inflate_blocks(bits: &mut Bits<'_>, out: &mut Vec<u8>, most: usize) -> Result
                     return Err(Damaged);
                 }
                 let stored = bits.data.get(at + 4..at + 4 + length).ok_or(Damaged)?;
-                let fits = stored.len().min(most - out.len());
-                out.extend_from_slice(&stored[..fits]);
+                let fits = out.room(stored.len());
+                out.bytes.extend_from_slice(&stored[..fits]);
                 if fits < stored.len() {
                     return Err(InflateError::TooLong);
                 }
@@ -161,7 +202,7 @@ fn inflate_blocks(bits: &mut Bits<'_>, out: &mut Vec<u8>, most: usize) -> Result
                 lengths[280..].fill(8);
                 let literal = Huffman::new(&lengths)?;
                 let distance = Huffman::new(&[5u8; 30])?;
-                codes(bits, out, &literal, &distance, most)?;
+                codes(bits, out, &literal, &distance)?;
             }
             2 => {
                 let literals = bits.take(5)? as usize + 257;
@@ -199,7 +240,7 @@ fn inflate_blocks(bits: &mut Bits<'_>, out: &mut Vec<u8>, most: usize) -> Result
                 }
                 let literal = Huffman::new(&all[..literals])?;
                 let distance = Huffman::new(&all[literals..])?;
-                codes(bits, out, &literal, &distance, most)?;
+                codes(bits, out, &literal, &distance)?;
             }
             _ => return Err(Damaged),
         }
@@ -218,15 +259,15 @@ fn fill(all: &mut [u8], index: &mut usize, value: u8, repeat: usize) -> Result<(
     Ok(())
 }
 
-fn codes(bits: &mut Bits<'_>, out: &mut Vec<u8>, literal: &Huffman, distance: &Huffman, most: usize) -> Result<(), InflateError> {
+fn codes(bits: &mut Bits<'_>, out: &mut Out<'_>, literal: &Huffman, distance: &Huffman) -> Result<(), InflateError> {
     loop {
         let symbol = literal.decode(bits)?;
         match symbol {
             0..=255 => {
-                if out.len() == most {
+                if out.room(1) == 0 {
                     return Err(InflateError::TooLong);
                 }
-                out.push(symbol as u8);
+                out.bytes.push(symbol as u8);
             }
             256 => return Ok(()),
             _ => {
@@ -240,14 +281,14 @@ fn codes(bits: &mut Bits<'_>, out: &mut Vec<u8>, literal: &Huffman, distance: &H
                     return Err(Damaged);
                 }
                 let back = usize::from(DIST_BASE[code]) + bits.take(u32::from(DIST_EXTRA[code]))? as usize;
-                if back > out.len() {
+                if back > out.bytes.len() {
                     return Err(Damaged);
                 }
-                let start = out.len() - back;
-                let fits = length.min(most - out.len());
+                let fits = out.room(length);
+                let start = out.bytes.len() - back;
                 for offset in 0..fits {
-                    let byte = out[start + offset];
-                    out.push(byte);
+                    let byte = out.bytes[start + offset];
+                    out.bytes.push(byte);
                 }
                 if fits < length {
                     return Err(InflateError::TooLong);
@@ -276,12 +317,13 @@ pub(crate) fn inflate_zlib(data: &[u8], lenient: bool, most: usize) -> Result<Ve
 }
 
 /// inflate_zlib, lenient, of the first `most` bytes: a PNG's data may go
-/// on after its last row.
-pub(crate) fn inflate_prefix(data: &[u8], most: usize) -> Result<Vec<u8>, InflateError> {
+/// on after its last row. They go to `sink` in parts.
+pub(crate) fn inflate_prefix(data: &[u8], most: usize, sink: &mut dyn FnMut(&[u8])) -> Result<(), InflateError> {
     header(data)?;
-    let mut out = Vec::with_capacity(data.len().saturating_mul(4).min(most));
-    let _ = inflate_blocks(&mut Bits { data: &data[2..], pos: 0, bit: 0, bits: 0 }, &mut out, most);
-    Ok(out)
+    let mut out = Out { bytes: Vec::new(), most, sent: 0, sink: Some(sink) };
+    let _ = inflate_blocks(&mut Bits { data: &data[2..], pos: 0, bit: 0, bits: 0 }, &mut out);
+    out.flush();
+    Ok(())
 }
 
 /// Stored blocks around `data`, as a zlib stream (compression level 0).
@@ -329,10 +371,18 @@ mod tests {
             assert_eq!(inflate_zlib(&stored, lenient, 100_000).unwrap().len(), 100_000);
             assert_eq!(inflate_zlib(&zeros, lenient, 9_999_999), Err(InflateError::TooLong));
             assert_eq!(inflate_zlib(&zeros, lenient, 10_000_000).unwrap().len(), 10_000_000);
-            assert_eq!(inflate_prefix(&zeros, 9_999_999).unwrap().len(), 9_999_999);
-            assert_eq!(inflate_prefix(&stored, 70_000).unwrap().len(), 70_000);
+            let prefix = |data: &[u8], most: usize| {
+                let mut all = Vec::new();
+                inflate_prefix(data, most, &mut |part| all.extend_from_slice(part)).unwrap();
+                all
+            };
+            assert_eq!(prefix(&zeros, 9_999_999).len(), 9_999_999);
+            assert_eq!(prefix(&stored, 70_000).len(), 70_000);
+            // Matches that reach back over the parts handed on.
+            let text: Vec<u8> = (0..900_000u32).map(|n| (n.wrapping_mul(n) >> 7) as u8 ^ (n % 30_011) as u8).collect();
+            assert!(prefix(&super::super::deflate::zlib(&text), usize::MAX) == text);
         }
-        assert_eq!((limit(0), limit(30_000_000), limit(1 << 30)), (1 << 31, 3_000_000_000, (1 << 32) - 1));
+        assert_eq!((size_limit(0), limit(30_000_000), limit(1 << 30)), (1 << 31, 3_000_000_000, (1 << 32) - 1));
     }
 
     #[test]

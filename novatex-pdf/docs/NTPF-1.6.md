@@ -142,7 +142,11 @@ ERROR 2.
   whose text has the image's object number when it is found in RENDER.
   - A stream, a page's /Contents array, a PNG's rows: 2 GiB, or 100 times
     the compressed size up to 4 GiB. (A0 at 600 dpi in RGB is 1.7 GB.)
+    Never more than 1032 times the compressed size and 64 MiB, Flate's own
+    best ratio: this bounds a chain of filters.
   - An object or cross-reference stream: 256 MiB; a file's together 4 GiB.
+  - A cross-reference table: 2^23 objects, and 65536 more than the file has
+    bytes.
   - A PNG with more pixels than its data can give at Flate's best ratio,
     1032, a side of 0 or over 1,000,000, or a color type, bit depth or
     interlace method PNG does not have is an ERROR 9 too.

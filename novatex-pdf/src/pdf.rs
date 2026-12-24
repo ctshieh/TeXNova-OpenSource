@@ -191,6 +191,8 @@ pub struct Document {
     /// NTPF 1.3: the last page is not written; its marks are the
     /// immediate forms no page shows, written after the pages.
     pub(crate) form_page: bool,
+    /// The most bytes of the PDF the caller can take.
+    pub(crate) most: Option<u64>,
 }
 
 /// NTPF 1.3: each font's resource name /F⟨n⟩ and expansion, by the
@@ -477,6 +479,7 @@ fn write_pages(
         fonts_shown(page.marks(), &indices, &base, &mut needed, &mut seen_forms);
     }
     let mut pdf = Pdf::new();
+    pdf.most = document.most.map_or(MAX_PDF, |most| most.min(MAX_PDF));
     // The job's object numbers are pdfTeX's: objects 1..=n are its own.
     let settings = &document.settings;
     let numbering = document.numbering.as_ref();
@@ -1112,6 +1115,8 @@ pub(crate) fn xetex_records(
         return Ok(None);
     }
     let mut pdf = Pdf::with_header(xdv::obj::HEADER);
+    // Offsets of 32 bits.
+    pdf.most = u64::from(u32::MAX);
     for _ in &settings.objects {
         pdf.reserve();
     }
@@ -2517,6 +2522,8 @@ fn bp(sp: i64, digits: u32) -> Decimal {
 
 pub(crate) struct Pdf {
     data: Vec<u8>,
+    /// The most bytes `data` can have.
+    most: u64,
     offsets: Vec<Option<usize>>,
     /// Numbers the job assigned, taken by `reserve` before new ones.
     preset: std::collections::VecDeque<usize>,
@@ -2536,6 +2543,7 @@ impl Pdf {
     fn with_header(header: &[u8]) -> Self {
         Self {
             data: header.to_vec(),
+            most: MAX_PDF,
             offsets: Vec::new(),
             preset: std::collections::VecDeque::new(),
             free_gaps: false,
@@ -2572,7 +2580,7 @@ impl Pdf {
 
     /// Refuses `more` bytes before memory is taken for a PDF too large.
     fn room(&self, more: usize) -> Result<(), PdfError> {
-        if self.data.len() as u64 + more as u64 > MAX_PDF {
+        if self.data.len() as u64 + more as u64 > self.most {
             return Err(PdfError::SizeLimit);
         }
         Ok(())
@@ -2624,6 +2632,21 @@ impl Pdf {
         self.data.extend_from_slice(body);
         self.data.extend_from_slice(b"\nendstream\nendobj\n");
         Ok(())
+    }
+
+    /// raw_stream for `length` bytes the caller adds to the data given.
+    pub(crate) fn open_stream(&mut self, id: usize, head: &[u8], length: usize) -> Result<&mut Vec<u8>, PdfError> {
+        self.room(head.len().saturating_add(length))?;
+        self.start(id)?;
+        self.data.extend_from_slice(b"<<\n");
+        self.data.extend_from_slice(head);
+        writeln!(self.data, "/Length {length}\n>>\nstream").unwrap();
+        self.data.reserve(length);
+        Ok(&mut self.data)
+    }
+
+    pub(crate) fn close_stream(&mut self) {
+        self.data.extend_from_slice(b"\nendstream\nendobj\n");
     }
 
     fn finish(mut self, root: usize, info: Option<usize>, trailer: &str) -> Result<Vec<u8>, PdfError> {
