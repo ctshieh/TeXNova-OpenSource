@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 
+use crate::pdf::reader::Files;
 use crate::clock::JobClock;
 use crate::expand::pdf::{ColorStackInit, Outline, PdfObject};
 use crate::expand::PdfSettings;
@@ -304,7 +305,14 @@ impl Server {
                 let range_glyphs = if r.is_empty() { false } else { r.bool()? };
                 // DONE holds a flag, a length and the PDF.
                 let most = [self.max_pdf, sink.is_none().then_some(u64::from(u32::MAX) - 5)].into_iter().flatten().min();
-                let mut pdf = self.render(mode, start..end, range_glyphs, most)?;
+                // The caller's ceiling holds for what is parsed of included
+                // files too.
+                let files = Files::new(self.max_pdf.map_or(usize::MAX, |most| usize::try_from(most).unwrap_or(usize::MAX).max(MIN_PARSED)));
+                let rendered = self.render(mode, start..end, range_glyphs, most, &files);
+                if files.budget.is_passed() {
+                    return Err(PdfError::SizeLimit.into());
+                }
+                let mut pdf = rendered?;
                 // XeTeX mode's cross-reference stream has 32-bit offsets.
                 let xetex = self.job.settings.as_ref().is_some_and(|settings| settings.first() == Some(&ENGINE_XETEX));
                 let most = if xetex { most.unwrap_or(u64::MAX).min(u64::from(u32::MAX)) } else { most.unwrap_or(u64::MAX) };
@@ -332,7 +340,7 @@ impl Server {
         Ok(Step::Continue)
     }
 
-    fn render(&mut self, mode: u8, range: std::ops::Range<usize>, range_glyphs: bool, most: Option<u64>) -> Result<Vec<u8>, Failure> {
+    fn render(&mut self, mode: u8, range: std::ops::Range<usize>, range_glyphs: bool, most: Option<u64>, files: &Files) -> Result<Vec<u8>, Failure> {
         let settings = self.job.settings.as_deref().ok_or_else(|| Failure::protocol("RENDER before SETTINGS"))?;
         let settings = decode_settings(settings, self)?;
         if self.glyph_lists.as_ref() != Some(&settings.glyph_lists) {
@@ -385,7 +393,7 @@ impl Server {
             let number = index as i32 + 1;
             let object = match (self.job.objects.get(index).and_then(Option::as_deref), &mut numbering) {
                 (Some(payload), numbering) => {
-                    let (object, numbers, marks) = decode_object(payload, self)?;
+                    let (object, numbers, marks) = decode_object(payload, self, files)?;
                     if let Some((immediate, marks)) = marks {
                         form_marks.push((number, immediate, marks));
                     }
@@ -781,6 +789,9 @@ struct Tables {
     /// NTPF 1.6: what the expanded virtual fonts draw with.
     expanded_vfs: ExpandedVfs,
 }
+
+/// What a job may parse of included files whatever the caller's ceiling is.
+const MIN_PARSED: usize = 1 << 26;
 
 /// NTPF 1.6: the most local fonts a job's expanded virtual fonts get (the
 /// entries of their VF messages count). A virtual font whose local fonts no
@@ -1416,7 +1427,7 @@ fn with_form_marks<'t>(marks: &[Mark<'t>], forms: &OwnMarks<'t>) -> Vec<Mark<'t>
 
 /// An OBJECT, its 1.1 numbers, and (1.3) a form's immediacy and marks.
 #[allow(clippy::type_complexity)]
-fn decode_object<'p>(payload: &'p [u8], server: &Server) -> Result<(PdfObject, Vec<usize>, Option<(bool, &'p [u8])>), Failure> {
+fn decode_object<'p>(payload: &'p [u8], server: &Server, files: &Files) -> Result<(PdfObject, Vec<usize>, Option<(bool, &'p [u8])>), Failure> {
     let mut form_marks = None;
     let mut r = Reader::new(payload);
     r.u32()?;
@@ -1456,7 +1467,7 @@ fn decode_object<'p>(payload: &'p [u8], server: &Server) -> Result<(PdfObject, V
                 lookups.push((asked, found));
             }
             let lookup = |asked: &[u8]| lookups.iter().find(|(name, _)| *name == asked).and_then(|(_, found)| found.clone());
-            let mut image = pdf::image::read_image(name, data, page, named, colorspace, page_box, &lookup)
+            let mut image = pdf::image::read_image(name, data, page, named, colorspace, page_box, &lookup, files)
                 .map_err(|message| Failure { code: code::IMAGE, fields: vec![message] })?;
             if !r.is_empty() || server.minor >= 3 {
                 for _ in 0..r.count()? {

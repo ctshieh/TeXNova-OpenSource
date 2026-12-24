@@ -329,11 +329,119 @@ const STRUCTURE_TOO_LONG: ReadError = ReadError("the file's object or cross-refe
 
 const PROTECTED: ReadError = ReadError("this PDF is protected (encrypted)");
 
+/// The most memory the values parsed from one file take: about ten million
+/// numbers or names. Many object numbers can name one large array.
+const MAX_PARSED: usize = 1 << 30;
+/// What a value in an allocation of its own takes beside its bytes.
+const ALLOCATION: usize = 32;
+/// An entry of the cross-reference table, in a hash table.
+const ENTRY: usize = 48;
+
+const TOO_MANY: ReadError = ReadError("the file's objects take too much memory");
+
+/// The memory the included files of a job take together, as far as it is
+/// not their own bytes: parsed values, cross-reference tables, and the
+/// object streams kept.
+#[derive(Debug)]
+pub(crate) struct Budget {
+    most: usize,
+    used: std::sync::atomic::AtomicUsize,
+    passed: std::sync::atomic::AtomicBool,
+}
+
+impl Budget {
+    fn new(most: usize) -> Self {
+        Self { most, used: Default::default(), passed: Default::default() }
+    }
+
+    fn take(&self, bytes: usize) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        if self.used.fetch_add(bytes, Ordering::Relaxed) + bytes > self.most {
+            self.passed.store(true, Ordering::Relaxed);
+            return Err(TOO_MANY);
+        }
+        Ok(())
+    }
+
+    fn give_back(&self, bytes: usize) {
+        self.used.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The files took more than the job may.
+    pub(crate) fn is_passed(&self) -> bool {
+        self.passed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// One file's part of it.
+#[derive(Debug)]
+struct Meter {
+    budget: Arc<Budget>,
+    parsed: std::sync::atomic::AtomicUsize,
+    /// A limit was met: what was read since may lack objects.
+    over: std::sync::OnceLock<ReadError>,
+}
+
+impl Meter {
+    /// Before `bytes` more of memory are taken for parsed values.
+    fn take(&self, bytes: usize) -> Result<()> {
+        let parsed = self.parsed.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes;
+        let taken = if parsed > MAX_PARSED { Err(TOO_MANY) } else { self.budget.take(bytes) };
+        if taken.is_err() {
+            let _ = self.over.set(TOO_MANY);
+        }
+        taken
+    }
+
+    /// Pushes onto a growing array of parsed values.
+    fn push<T>(&self, items: &mut Vec<T>, item: T) -> Result<()> {
+        if items.len() == items.capacity() {
+            let more = items.capacity().max(4);
+            self.take(more * std::mem::size_of::<T>())?;
+            items.reserve_exact(more);
+        }
+        items.push(item);
+        Ok(())
+    }
+}
+
+/// The PDF files a job includes, each read once.
+pub(crate) struct Files {
+    pub(crate) budget: Arc<Budget>,
+    /// By the place of the file's bytes, which each keeps.
+    read: std::cell::RefCell<HashMap<usize, Arc<Contents>>>,
+}
+
+impl Files {
+    /// `most`: the bytes the files may take together.
+    pub(crate) fn new(most: usize) -> Self {
+        Self { budget: Arc::new(Budget::new(most)), read: Default::default() }
+    }
+
+    /// The file as one of its own: what is copied from it is not shared
+    /// with another PdfFile of the same bytes.
+    pub(crate) fn read(&self, data: &Arc<[u8]>) -> Result<PdfFile> {
+        let place = data.as_ptr() as usize;
+        if let Some(contents) = self.read.borrow().get(&place).filter(|contents| Arc::ptr_eq(&contents.data, data)) {
+            return Ok(PdfFile(contents.clone()));
+        }
+        let contents = Arc::new(Contents::parse(data.clone(), self.budget.clone())?);
+        self.read.borrow_mut().insert(place, contents.clone());
+        Ok(PdfFile(contents))
+    }
+}
+
 /// An unpacked object stream: where each of its objects starts.
 #[derive(Debug)]
 struct ObjectStream {
     data: Vec<u8>,
     starts: Vec<usize>,
+}
+
+impl ObjectStream {
+    fn size(&self) -> usize {
+        self.data.len() + self.starts.capacity() * std::mem::size_of::<usize>()
+    }
 }
 
 /// The most nodes of a page or name tree; one can name its kids again and
@@ -346,9 +454,10 @@ const MAX_NAMES: usize = 1 << 24;
 /// reference.
 struct Parser<'a, 'f> {
     lexer: Lexer<'a>,
-    file: Option<&'f PdfFile>,
+    file: Option<&'f Contents>,
     /// The file's bytes, when the lexer reads them.
     source: Option<&'f Arc<[u8]>>,
+    meter: &'f Meter,
 }
 
 impl Parser<'_, '_> {
@@ -375,18 +484,26 @@ impl Parser<'_, '_> {
                 self.lexer.pos = save;
                 Ok(Obj::Int(number))
             }
-            Token::Obj(obj) => Ok(obj),
+            Token::Obj(obj) => {
+                if let Obj::Str(bytes) | Obj::Name(bytes) | Obj::Real(_, bytes) = &obj {
+                    self.meter.take(bytes.len() + ALLOCATION)?;
+                }
+                Ok(obj)
+            }
             Token::ArrayStart => {
+                self.meter.take(ALLOCATION + std::mem::size_of::<Vec<Obj>>())?;
                 let mut items = Vec::new();
                 loop {
                     let token = self.lexer.token()?;
                     if token == Token::ArrayEnd {
                         return Ok(Obj::Array(Arc::new(items)));
                     }
-                    items.push(self.object_from(token)?);
+                    let item = self.object_from(token)?;
+                    self.meter.push(&mut items, item)?;
                 }
             }
             Token::DictStart => {
+                self.meter.take(ALLOCATION + std::mem::size_of::<Dict>())?;
                 let mut entries = Vec::new();
                 loop {
                     let token = self.lexer.token()?;
@@ -395,8 +512,9 @@ impl Parser<'_, '_> {
                         Token::Obj(Obj::Name(name)) => name,
                         _ => return Err(ReadError("dictionary key is not a name")),
                     };
+                    self.meter.take(key.len() + ALLOCATION)?;
                     let value = self.object()?;
-                    entries.push((key, value));
+                    self.meter.push(&mut entries, (key, value))?;
                 }
                 let dict = Dict(entries);
                 // A stream follows its dictionary.
@@ -449,7 +567,10 @@ impl Parser<'_, '_> {
                     }
                     let raw = match self.source {
                         Some(source) => Raw { data: source.clone(), from: start, to: end },
-                        None => Raw { data: data[start..end].into(), from: 0, to: end - start },
+                        None => {
+                            self.meter.take(end - start + ALLOCATION)?;
+                            Raw { data: data[start..end].into(), from: 0, to: end - start }
+                        }
                     };
                     return Ok(Obj::Stream(Arc::new(dict), raw));
                 }
@@ -476,9 +597,20 @@ enum Entry {
     Compressed { stream: u32, index: u32 },
 }
 
+/// An included PDF file. Two of the same bytes share what was parsed.
+#[derive(Debug)]
+pub(crate) struct PdfFile(Arc<Contents>);
+
+impl std::ops::Deref for PdfFile {
+    type Target = Contents;
+    fn deref(&self) -> &Contents {
+        &self.0
+    }
+}
+
 /// A parsed PDF file.
 #[derive(Debug)]
-pub(crate) struct PdfFile {
+pub(crate) struct Contents {
     data: Arc<[u8]>,
     entries: HashMap<u32, Entry>,
     trailer: Dict,
@@ -487,8 +619,9 @@ pub(crate) struct PdfFile {
     streams: std::sync::Mutex<(HashMap<u32, Arc<ObjectStream>>, usize)>,
     /// What the file's structure has unpacked to so far.
     unpacked: std::sync::atomic::AtomicUsize,
-    /// A limit was met: what was read since may lack objects.
-    over: std::sync::OnceLock<ReadError>,
+    /// The page tree's leaves, when they were asked for.
+    leaves: std::sync::OnceLock<Result<Arc<Vec<PdfPage>>>>,
+    meter: Meter,
 }
 
 /// A page with its inherited attributes resolved.
@@ -506,6 +639,13 @@ pub(crate) struct PdfPage {
 }
 
 impl PdfFile {
+    #[cfg(test)]
+    pub(crate) fn parse(data: Arc<[u8]>) -> Result<Self> {
+        Files::new(usize::MAX).read(&data)
+    }
+}
+
+impl Contents {
     /// The trailer's /Info, when it is an indirect object.
     pub(crate) fn info_ref(&self) -> Option<u32> {
         match self.trailer.get(b"Info") {
@@ -514,7 +654,7 @@ impl PdfFile {
         }
     }
 
-    pub(crate) fn parse(data: Arc<[u8]>) -> Result<Self> {
+    fn parse(data: Arc<[u8]>, budget: Arc<Budget>) -> Result<Self> {
         let mut file = Self {
             data,
             entries: HashMap::new(),
@@ -522,11 +662,12 @@ impl PdfFile {
             cache: Default::default(),
             streams: Default::default(),
             unpacked: Default::default(),
-            over: Default::default(),
+            leaves: Default::default(),
+            meter: Meter { budget, parsed: Default::default(), over: Default::default() },
         };
         if file.read_xref().is_err() || file.trailer.get(b"Root").is_none() {
             // Without what a cross-reference stream over the limits says.
-            file.over = Default::default();
+            file.meter.over = Default::default();
             file.reconstruct()?;
         }
         file.within_limits()?;
@@ -546,16 +687,16 @@ impl PdfFile {
     /// An error when a compressed stream of the file was not read for its
     /// size, perhaps behind something that then counted as missing.
     pub(crate) fn within_limits(&self) -> Result<()> {
-        self.over.get().map_or(Ok(()), |error| Err(error.clone()))
+        self.meter.over.get().map_or(Ok(()), |error| Err(error.clone()))
     }
 
     /// Unpacks a cross-reference or object stream.
-    fn structure(&self, dict: &Dict, raw: &[u8], file: Option<&PdfFile>) -> Result<Vec<u8>> {
+    fn structure(&self, dict: &Dict, raw: &[u8], file: Option<&Contents>) -> Result<Vec<u8>> {
         use std::sync::atomic::Ordering;
         let most = MAX_STRUCTURE.min(MAX_STRUCTURES - self.unpacked.load(Ordering::Relaxed).min(MAX_STRUCTURES));
         let data = decode_within(dict, raw, file, most).map_err(|error| if error == TOO_LONG { STRUCTURE_TOO_LONG } else { error });
         if data == Err(STRUCTURE_TOO_LONG) {
-            let _ = self.over.set(STRUCTURE_TOO_LONG);
+            let _ = self.meter.over.set(STRUCTURE_TOO_LONG);
         }
         let data = data?;
         self.unpacked.fetch_add(data.len(), Ordering::Relaxed);
@@ -584,10 +725,16 @@ impl PdfFile {
         }
         let stream = Arc::new(ObjectStream { data, starts });
         let mut kept = self.streams.lock().unwrap();
-        if kept.1 + stream.data.len() > KEPT_STREAMS {
+        let budget = &self.meter.budget;
+        if kept.1 + stream.size() > KEPT_STREAMS {
+            budget.give_back(kept.1);
             *kept = Default::default();
         }
-        kept.1 += stream.data.len();
+        kept.1 += stream.size();
+        if budget.take(stream.size()).is_err() {
+            let _ = self.meter.over.set(TOO_MANY);
+            return Err(TOO_MANY);
+        }
         kept.0.insert(number, stream.clone());
         Ok(stream)
     }
@@ -625,6 +772,13 @@ impl PdfFile {
     /// One cross-reference section; entries already read (from a later
     /// section) win.
     fn read_section(&mut self, offset: usize) -> Result<Dict> {
+        let before = self.entries.len();
+        let trailer = self.read_entries(offset);
+        self.meter.take((self.entries.len() - before) * ENTRY)?;
+        trailer
+    }
+
+    fn read_entries(&mut self, offset: usize) -> Result<Dict> {
         let data = self.data.clone();
         if offset >= data.len() {
             return Err(ReadError("bad xref offset"));
@@ -659,14 +813,14 @@ impl PdfFile {
                     _ => return Err(ReadError("bad xref table")),
                 }
             }
-            let mut parser = Parser { lexer, file: None, source: None };
+            let mut parser = Parser { lexer, file: None, source: None, meter: &self.meter };
             match parser.object()? {
                 Obj::Dict(dict) => Ok((*dict).clone()),
                 _ => Err(ReadError("bad trailer")),
             }
         } else {
             // An xref stream: "n g obj << ... >> stream".
-            let mut parser = Parser { lexer, file: None, source: None };
+            let mut parser = Parser { lexer, file: None, source: None, meter: &self.meter };
             let _number = parser.lexer.token()?;
             let _generation = parser.lexer.token()?;
             let _obj = parser.lexer.token()?;
@@ -753,8 +907,9 @@ impl PdfFile {
             }
             position = end + 4;
         }
+        self.meter.take(self.entries.len() * ENTRY)?;
         if let Some(at) = rfind(&data, b"trailer") {
-            let mut parser = Parser { lexer: Lexer { data: &data, pos: at + 7 }, file: None, source: None };
+            let mut parser = Parser { lexer: Lexer { data: &data, pos: at + 7 }, file: None, source: None, meter: &self.meter };
             if let Ok(Obj::Dict(dict)) = parser.object() {
                 self.trailer = (*dict).clone();
             }
@@ -792,7 +947,7 @@ impl PdfFile {
         let object = match self.entries.get(&number) {
             None | Some(Entry::Offset(0)) => Obj::Null,
             Some(&Entry::Offset(offset)) => {
-                let mut parser = Parser { lexer: Lexer { data: &self.data, pos: offset }, file: Some(self), source: Some(&self.data) };
+                let mut parser = Parser { lexer: Lexer { data: &self.data, pos: offset }, file: Some(self), source: Some(&self.data), meter: &self.meter };
                 let _number = parser.lexer.token()?;
                 let _generation = parser.lexer.token()?;
                 match parser.lexer.token()? {
@@ -804,10 +959,11 @@ impl PdfFile {
             Some(&Entry::Compressed { stream, index }) => {
                 let stream = self.object_stream(stream)?;
                 let start = *stream.starts.get(index as usize).ok_or(ReadError("object not in its stream"))?;
-                let mut parser = Parser { lexer: Lexer { data: &stream.data, pos: start.min(stream.data.len()) }, file: Some(self), source: None };
+                let mut parser = Parser { lexer: Lexer { data: &stream.data, pos: start.min(stream.data.len()) }, file: Some(self), source: None, meter: &self.meter };
                 parser.object()?
             }
         };
+        self.meter.take(ENTRY + std::mem::size_of::<Obj>())?;
         self.cache.lock().unwrap().insert(number, object.clone());
         Ok(object)
     }
@@ -829,7 +985,11 @@ impl PdfFile {
 
     /// The page tree's leaves in order, with Resources, MediaBox, CropBox
     /// and Rotate inherited as xpdf's PageAttrs inherits them.
-    pub(crate) fn pages(&self) -> Result<Vec<PdfPage>> {
+    pub(crate) fn pages(&self) -> Result<Arc<Vec<PdfPage>>> {
+        self.leaves.get_or_init(|| self.read_pages().map(Arc::new)).clone()
+    }
+
+    fn read_pages(&self) -> Result<Vec<PdfPage>> {
         let root = self.trailer.get(b"Root").ok_or(ReadError("no root"))?;
         let catalog = self.resolve(root)?;
         let catalog = catalog.dict().ok_or(ReadError("bad catalog"))?;
@@ -853,7 +1013,7 @@ impl PdfFile {
             _ => (0, 0),
         };
         let resolved = self.resolve(node)?;
-        let Some(dict) = resolved.dict() else { return Ok(()) };
+        let (Obj::Dict(dict) | Obj::Stream(dict, _)) = &resolved else { return Ok(()) };
         let rect = |key: &[u8]| -> Option<[f64; 4]> {
             match self.resolved(dict, key)? {
                 Obj::Array(items) if items.len() == 4 => {
@@ -899,9 +1059,9 @@ impl PdfFile {
         let clip = |r: [f64; 4]| [r[0].max(media[0]), r[1].max(media[1]), r[2].min(media[2]), r[3].min(media[3])];
         let crop = here.crop_box.map_or(media, clip);
         let other = |key: &[u8]| rect(key).map_or(crop, clip);
-        pages.push(PdfPage {
+        let page = PdfPage {
             reference,
-            dict: Arc::new(dict.clone()),
+            dict: dict.clone(),
             resources: here.resources,
             media_box: media,
             crop_box: crop,
@@ -909,8 +1069,8 @@ impl PdfFile {
             trim_box: other(b"TrimBox"),
             art_box: other(b"ArtBox"),
             rotate: here.rotate,
-        });
-        Ok(())
+        };
+        self.meter.push(pages, page)
     }
 
     /// A named destination's page (xpdf findDest, then findPage): the
@@ -947,7 +1107,7 @@ impl PdfFile {
     fn name_tree_lookup(&self, node: &Obj, name: &[u8], depth: u32, seen: &mut (usize, usize)) -> Option<Obj> {
         seen.0 += 1;
         if seen.0 > MAX_NODES || seen.1 > MAX_NAMES {
-            let _ = self.over.set(ReadError("name tree too large"));
+            let _ = self.meter.over.set(ReadError("name tree too large"));
             return None;
         }
         if depth > 32 {
@@ -986,21 +1146,21 @@ struct Inherited {
 /// A stream's data with its filters applied. Supports FlateDecode (with
 /// PNG and TIFF predictors), ASCIIHexDecode and ASCII85Decode.
 #[cfg(test)]
-pub(crate) fn decode_stream(dict: &Dict, raw: &[u8], file: Option<&PdfFile>) -> Result<Vec<u8>> {
+pub(crate) fn decode_stream(dict: &Dict, raw: &[u8], file: Option<&Contents>) -> Result<Vec<u8>> {
     decode_up_to(dict, raw, file, usize::MAX)
 }
 
 /// The same; an error for more than `most` bytes, or than inflate::limit.
-pub(crate) fn decode_up_to(dict: &Dict, raw: &[u8], file: Option<&PdfFile>, most: usize) -> Result<Vec<u8>> {
+pub(crate) fn decode_up_to(dict: &Dict, raw: &[u8], file: Option<&Contents>, most: usize) -> Result<Vec<u8>> {
     let data = decode_within(dict, raw, file, inflate::limit(raw.len()).min(most));
     if let (Some(file), Err(TOO_LONG)) = (file, &data) {
-        let _ = file.over.set(TOO_LONG);
+        let _ = file.meter.over.set(TOO_LONG);
     }
     data
 }
 
 /// Decodes a stream; no step may give more than `most` bytes.
-fn decode_within(dict: &Dict, raw: &[u8], file: Option<&PdfFile>, most: usize) -> Result<Vec<u8>> {
+fn decode_within(dict: &Dict, raw: &[u8], file: Option<&Contents>, most: usize) -> Result<Vec<u8>> {
     let resolve = |object: &Obj| match file {
         Some(file) => file.resolve(object).unwrap_or(Obj::Null),
         None => object.clone(),
@@ -1251,12 +1411,13 @@ mod tests {
         assert!(read.pages().is_err());
         // The levels are given back.
         let good = format!("{}7{}", "[".repeat(200), "]".repeat(200));
-        let mut own = file(&["<< /Pages 5 0 R >>", &good, "<< /Type /ObjStm /N 1 /First 4 /Length 9 >> stream\n4 0 [1 2]\nendstream"]);
+        let own = file(&["<< /Pages 5 0 R >>", &good, "<< /Type /ObjStm /N 1 /First 4 /Length 9 >> stream\n4 0 [1 2]\nendstream"]);
         for _ in 0..300 {
             assert!(own.object(2).is_ok());
             own.cache.lock().unwrap().clear();
         }
         // An object stream that is in itself.
+        let mut own = Arc::try_unwrap(own.0).unwrap();
         own.entries.insert(3, Entry::Compressed { stream: 3, index: 0 });
         assert!(own.object(3).is_err());
     }

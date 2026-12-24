@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::inflate;
-use super::reader::{self, Dict, Obj, PdfFile};
+use super::reader::{self, Dict, Files, Obj, PdfFile};
 use super::{Pdf, PdfError};
 
 /// pdftex.web's pdf_box_spec_media … pdf_box_spec_art.
@@ -117,6 +117,7 @@ pub(crate) fn read_image(
     colorspace: i32,
     page_box: u8,
     font_lookup: &dyn Fn(&[u8]) -> Option<Arc<super::epdf_font::MapFont>>,
+    files: &Files,
 ) -> Result<Image, String> {
     let lower = name.to_ascii_lowercase();
     let kind = if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
@@ -137,7 +138,7 @@ pub(crate) fn read_image(
     match kind {
         b'p' => read_png(data, colorspace),
         b'j' => read_jpeg(data, colorspace),
-        _ => read_pdf(data, page, page_name, colorspace, page_box, font_lookup),
+        _ => read_pdf(data, page, page_name, colorspace, page_box, font_lookup, files),
     }
 }
 
@@ -340,8 +341,9 @@ fn read_pdf(
     colorspace: i32,
     page_box: u8,
     font_lookup: &dyn Fn(&[u8]) -> Option<Arc<super::epdf_font::MapFont>>,
+    files: &Files,
 ) -> Result<Image, String> {
-    let file = PdfFile::parse(data.clone()).map_err(|error| format!("PDF inclusion: {}", error.0))?;
+    let file = files.read(&data).map_err(|error| format!("PDF inclusion: {}", error.0))?;
     let pages = file.pages().map_err(|error| format!("PDF inclusion: {}", file.within_limits().err().unwrap_or(error).0))?;
     let count = pages.len();
     let index = match page_name {

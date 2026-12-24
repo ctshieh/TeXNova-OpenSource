@@ -246,21 +246,14 @@ fn large_files() {
     let parms = "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 1000000000 >>";
     timed("columns", image_job(false, &page_file(stream(parms, &zlib(&[2; 100])), 1), "./a.pdf")).unwrap_err();
     // 5000 objects at the place of one stream of 1 MB: a PDF of 5 GB.
-    let mut file = b"%PDF-1.4\n".to_vec();
-    let names: String = (5..5005).map(|number| format!("/X{number} {number} 0 R ")).collect();
-    let page = format!("<< /Type /Page /MediaBox [0 0 10 10] /Contents 4 0 R /Resources << /XObject << {names} >> >> >>");
-    let mut offsets = Vec::new();
-    for body in [b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(), page.into_bytes(), stream("", b"0 g"), stream("", &vec![b' '; 1_000_000])] {
-        offsets.push(file.len());
-        file.extend([format!("{} 0 obj\n", offsets.len()).as_bytes(), &body, b"\nendobj\n"].concat());
-    }
-    let xref = file.len();
-    file.extend("xref\n0 5005\n0000000000 65535 f \n".bytes());
-    for number in 1..5005 {
-        file.extend(format!("{:010} 00000 n \n", offsets[number.min(5) - 1]).bytes());
-    }
-    file.extend(format!("trailer\n<< /Root 1 0 R /Size 5005 >>\nstartxref\n{xref}\n%%EOF\n").bytes());
+    let file = one_place(5000, &stream("", &vec![b' '; 1_000_000]));
     assert_eq!(timed("one place", image_job(false, &file, "./a.pdf")), Err((6, Vec::new())));
+    // 200 objects at the place of one array: 10 GB of parsed values.
+    let (code, fields) = timed("arrays", image_job(false, &one_place(200, &array(1_000_000)), "./a.pdf")).unwrap_err();
+    assert!(code == 9 && fields[0].contains("too much memory"), "{fields:?}");
+    // The same ends with ERROR 6 at a ceiling.
+    let job = image_job(false, &one_place(200, &array(1_000_000)), "./a.pdf");
+    assert_eq!(job.run_on(Server::with_max_pdf(Some(50_000_000))).pop().unwrap(), Err((6, Vec::new())));
     // 1 MiB of blanks, 3000 times.
     let file = page_file(stream("/Filter /FlateDecode", &zlib(&vec![b' '; 1 << 20])), 3000);
     let (code, fields) = timed("repeated", image_job(false, &file, "./a.pdf")).unwrap_err();
@@ -399,4 +392,48 @@ fn real_protected_pdfs() {
     for path in std::fs::read_to_string(list).unwrap().lines() {
         println!("{path}: {:?}", image_job(false, &std::fs::read(path).unwrap(), "./a.pdf").run().pop().unwrap().map(|pdf| pdf.len()));
     }
+}
+
+/// An array of `count` numbers.
+fn array(count: usize) -> Vec<u8> {
+    format!("[{}]", "1 ".repeat(count)).into_bytes()
+}
+
+/// A page whose resources name `count` objects, all at the place of one.
+fn one_place(count: usize, body: &[u8]) -> Vec<u8> {
+    let mut file = b"%PDF-1.4\n".to_vec();
+    let last = count + 5;
+    let names: String = (5..last).map(|number| format!("/X{number} {number} 0 R ")).collect();
+    let page = format!("<< /Type /Page /MediaBox [0 0 10 10] /Contents 4 0 R /Resources << /XObject << {names} >> >> >>");
+    let mut offsets = Vec::new();
+    for body in [b"<< /Type /Catalog /Pages 2 0 R >>", &b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"[..], page.as_bytes(), &stream("", b"0 g"), body] {
+        offsets.push(file.len());
+        file.extend([format!("{} 0 obj\n", offsets.len()).as_bytes(), body, b"\nendobj\n"].concat());
+    }
+    let xref = file.len();
+    file.extend(format!("xref\n0 {last}\n0000000000 65535 f \n").bytes());
+    for number in 1..last {
+        file.extend(format!("{:010} 00000 n \n", offsets[number.min(5) - 1]).bytes());
+    }
+    file.extend(format!("trailer\n<< /Root 1 0 R /Size {last} >>\nstartxref\n{xref}\n%%EOF\n").bytes());
+    file
+}
+
+/// What is parsed of included files is bounded by the caller's ceiling too,
+/// all files of a job together.
+#[test]
+fn parsed_objects_count_for_the_ceiling() {
+    // About 6 MB of values for each number, in a PDF of 0.2 MB each.
+    let file = |count| one_place(count, &array(100_000));
+    let run = |job: &Job, max: u64| job.run_on(Server::with_max_pdf(Some(max))).pop().unwrap();
+    let small = image_job(false, &file(4), "./a.pdf");
+    let whole = small.pdf();
+    assert!(run(&small, 1_000_000) == Ok(whole));
+    let large = image_job(false, &file(20), "./a.pdf");
+    assert!(large.pdf().len() < 6_000_000);
+    assert_eq!(run(&large, 20_000_000), Err((6, Vec::new())));
+    assert!(run(&large, 200_000_000).is_ok());
+    // Strings count as well.
+    let strings = image_job(false, &one_place(100, format!("({})", "a".repeat(1_000_000)).as_bytes()), "./a.pdf");
+    assert_eq!(run(&strings, 60_000_000), Err((6, Vec::new())));
 }

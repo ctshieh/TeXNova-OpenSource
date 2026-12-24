@@ -497,7 +497,7 @@ fn font_dictionaries(pdf: &[u8]) -> Vec<String> {
     }
     let file = PdfFile::parse(pdf.into()).unwrap();
     let mut all = std::collections::BTreeSet::new();
-    for page in file.pages().unwrap() {
+    for page in file.pages().unwrap().iter() {
         let resources = file.resolve(page.resources.as_ref().unwrap()).unwrap();
         let fonts = file.resolve(resources.dict().unwrap().get(b"Font").unwrap()).unwrap();
         for (_, font) in &fonts.dict().unwrap().0 {

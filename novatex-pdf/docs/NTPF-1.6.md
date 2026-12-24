@@ -155,6 +155,8 @@ ERROR 2.
   - A PNG with more pixels than its data can give at Flate's best ratio,
     1032, a side of 0 or over 1,000,000, or a color type, bit depth or
     interlace method PNG does not have is an ERROR 9 too.
+  - The values parsed from one included PDF: 1 GiB of memory, about ten
+    million numbers or names.
 - A PDF over 4 GiB in a DONE message, or in XeTeX mode, is ERROR 6; written
   to a file in pdfTeX mode it may have 10^10 - 1 bytes.
 - The caller can set a lower ceiling when it starts the server:
@@ -169,7 +171,11 @@ ERROR 2.
   - Without the option the limits above hold. n does not raise them.
   - Any other argument after `--serve` ends the process with status 2. A
     backend from before this option ignores it.
-  - n is a size, not a memory total: a job takes its messages and the
-    PDF; beside them at most the pixels of one picture again (an alpha
-    channel or interlaced rows; in XeTeX mode every decoded picture) or
-    one included page's contents.
+  - n is a size, not a memory total. A job takes its messages and the PDF,
+    and beside them:
+    - for included PDFs, the values parsed from them, their
+      cross-reference tables and the object streams kept: n together, or
+      64 MiB if n is less; beyond, ERROR 6 too;
+    - at most one unpacked object stream (256 MiB), one included page's
+      contents, or the pixels of one picture again (an alpha channel or
+      interlaced rows); in XeTeX mode every decoded picture.
