@@ -1391,6 +1391,26 @@ fn a_programs_notice_can_have_any_bytes() {
     }
 }
 
+/// As cmcyr7.pfb: codes that get their names by copies inside /Encoding,
+/// and the heights that the clear text gives.
+#[test]
+fn a_programs_encoding_copies_parts_of_itself() {
+    let (clear, private) = made_up_program();
+    let clear = String::from_utf8_lossy(&clear).replace('\u{fffd}', "c");
+    let copies = "dup 65 /A put\rdup dup 60 10 getinterval 0 exch putinterval dup dup 250 10 getinterval 0 exch putinterval dup dup 127 exch 65 get put ";
+    let clear = clear.replace("dup 65 /A put\r", copies).replace("/PaintType", "/Ascender 701 def\r/CapHeight 702.9 def\r/Descender -203 def\r/XHeight 404 def\r/PaintType");
+    let zeros = [&b"0".repeat(512)[..], b"\rcleartomark\r"].concat();
+    let program = pfb(&[(1, clear.as_bytes()), (2, &eexec(&private, 55665)), (1, &zeros)]);
+    for code in [5, 65, 127] {
+        let pdf = text(font_file_job(false, false, &program, None, &[code]).pdf());
+        assert!(pdf.contains("/CharSet (/A)"), "{code}: {pdf}");
+        assert!(pdf.contains("/Ascent 701 /Descent -203 /CapHeight 702 ") && pdf.contains("/XHeight 404 "), "{pdf}");
+    }
+    // Past the end of the array: nothing is copied.
+    let pdf = text(font_file_job(false, false, &program, None, &[0]).pdf());
+    assert!(!pdf.contains("/CharSet (/A)"), "{pdf}");
+}
+
 /// pdfTeX takes a .pfa file, parts split in two, bytes after the end's mark
 /// and a file without the mark: they give the same PDF.
 #[test]

@@ -140,6 +140,9 @@ fn names(file: &[u8]) -> Option<(Vec<String>, Vec<u8>)> {
     let clear: String = parts[0].iter().map(|&byte| char::from(byte)).collect();
     let codes = if clear.split_ascii_whitespace().any(|word| word == "StandardEncoding") {
         (0..=255).filter(|&code| crate::pdf::subset::standard_encoding(code).is_some_and(|name| glyphs.iter().any(|glyph| glyph == name))).collect()
+    } else if clear.contains("putinterval") {
+        // Characters by copies inside the array, and some without a name.
+        (0..=255).collect()
     } else {
         let mut codes: Vec<u8> = clear
             .replace('/', " /")

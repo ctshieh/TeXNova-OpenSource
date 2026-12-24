@@ -82,6 +82,8 @@ struct ParsedProgram {
     name: (u32, u32),
     bbox: [f64; 4],
     italic_angle: f64,
+    /// The program's own /Ascender, /CapHeight, /Descender and /XHeight.
+    heights: [Option<f64>; 4],
     stem_v: Option<f64>,
     names: [Option<NamePlace>; 256],
     encoding_name: Option<(u32, u32)>,
@@ -267,7 +269,7 @@ impl<'a> Type1Font<'a> {
     /// ItalicAngle come from the font program's clear text and StemV from
     /// /StdVW in its private dictionary; Ascent, CapHeight and Descent are
     /// the TFM's height of `h` and `H` and depth of `y`, XHeight its
-    /// x-height. Glyph names come from the map line's encoding file when it
+    /// x-height, where the clear text has no /Ascender and so on. Glyph names come from the map line's encoding file when it
     /// has one (`ReEncodeFont`), otherwise from the font's own /Encoding.
     pub fn from_font_file(font: &'a Font, pfb: &'a [u8], encoding: Option<&'a str>) -> Result<Self, FontResourceError> {
         Self::from_font_file_with(font, pfb, encoding, None)
@@ -311,14 +313,15 @@ impl<'a> Type1Font<'a> {
         let depth = |code: u8| font.glyph(code).map_or(0, |metrics| metrics.depth);
         // Without /StdVW a third of the period's width.
         let stem_v = parsed.stem_v.unwrap_or_else(|| thousandths(font.glyph(b'.').map_or(0, |metrics| metrics.width) / 3));
+        let [ascender, cap_height, descender, x_height] = parsed.heights;
         Ok(Self {
             font,
             name,
             bbox,
-            ascent: thousandths(height(b'h')),
-            descent: -thousandths(depth(b'y')),
-            cap_height: thousandths(height(b'H')),
-            x_height: Some(thousandths(font.parameter(5).unwrap_or(0))),
+            ascent: ascender.unwrap_or_else(|| thousandths(height(b'h'))),
+            descent: descender.unwrap_or_else(|| -thousandths(depth(b'y'))),
+            cap_height: cap_height.unwrap_or_else(|| thousandths(height(b'H'))),
+            x_height: Some(x_height.unwrap_or_else(|| thousandths(font.parameter(5).unwrap_or(0)))),
             italic_angle,
             stem_v,
             flags: 4,
@@ -362,6 +365,8 @@ impl<'a> Type1Font<'a> {
             })
             .ok_or(FontResourceError::InvalidPfb)?;
         let italic_angle = after("/ItalicAngle").and_then(|rest| number(rest.first()?)).map_or(0.0, whole);
+        // font_keys: numbers of the program come before the TFM's.
+        let heights = ["/Ascender", "/CapHeight", "/Descender", "/XHeight"].map(|key| after(key).and_then(|rest| number(rest.first()?)).map(whole));
         let mut names: [Option<&str>; 256] = [None; 256];
         let standard = encoding.is_none() && words.windows(3).any(|window| matches!(window, ["/Encoding", "StandardEncoding", "def"]));
         match encoding {
@@ -378,8 +383,25 @@ impl<'a> Type1Font<'a> {
                         _ => vec![*word],
                     })
                     .collect();
-                for window in tokens.windows(4) {
-                    if let ["dup", code, glyph, "put"] = window {
+                for at in 0..tokens.len() {
+                    // Parts copied inside the array, which PostScript and
+                    // t1_builtin_enc do in this order (cmcyr7.pfb):
+                    // dup dup <from> <count> getinterval <to> exch putinterval
+                    // dup dup <to> exch <from> get put
+                    let copied = match tokens[at..] {
+                        ["dup", "dup", from, count, "getinterval", to, "exch", "putinterval", ..] => Some((from, count, to)),
+                        ["dup", "dup", to, "exch", from, "get", "put", ..] => Some((from, "1", to)),
+                        _ => None,
+                    };
+                    if let Some((from, count, to)) = copied {
+                        let number = |word: &str| word.parse::<usize>().ok().filter(|&number| number <= 256);
+                        if let (Some(from), Some(count), Some(to)) = (number(from), number(count), number(to)) {
+                            if from + count <= 256 && to + count <= 256 {
+                                names.copy_within(from..from + count, to);
+                            }
+                        }
+                    }
+                    if let ["dup", code, glyph, "put", ..] = tokens[at..] {
                         if let (Ok(code), Some(glyph)) = (code.parse::<u8>(), glyph.strip_prefix('/')) {
                             if !valid_name(glyph) {
                                 return Err(FontResourceError::InvalidPfb);
@@ -424,7 +446,7 @@ impl<'a> Type1Font<'a> {
             let name = before.lines().filter(|line| !line.trim_start().starts_with('%')).flat_map(str::split_whitespace).filter_map(|token| token.strip_prefix('/')).last()?;
             Some(offset(name, text.as_bytes()))
         });
-        Ok(ParsedProgram { name: offset(name, clear), bbox, italic_angle, stem_v, names: places, encoding_name })
+        Ok(ParsedProgram { name: offset(name, clear), bbox, italic_angle, heights, stem_v, names: places, encoding_name })
     }
 }
 
