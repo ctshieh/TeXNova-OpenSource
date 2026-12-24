@@ -904,7 +904,9 @@ fn work_is_counted_when_it_is_done() {
             let output = child.wait_with_output().unwrap();
             panic!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         }
-        assert!(most < 400 << 10, "{most} KB");
+        // The files themselves are 150 MB, one of them makes it 300, and what
+        // was freed does not all go back to the system: about 400 in all.
+        assert!(most < 600 << 10, "{most} KB");
         return;
     }
     const MUCH: &str = "the file's streams unpack to too much data";
