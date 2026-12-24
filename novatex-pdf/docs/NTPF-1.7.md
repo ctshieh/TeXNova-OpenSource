@@ -157,7 +157,9 @@ filters of single streams, /EncryptMetadata false) and V 5 with R 5 and 6
   or there are two, that is the first of these errors.
 - What is decrypted of one file, counted each time it is read, may be 512
   MiB and eight times the file's length. More is an ERROR 9 whose text has
-  "encrypted data takes too long to read".
+  "encrypted data takes too long to read". The streams read last, up to 64
+  MiB and the file's length, are kept and not counted again, so that many
+  pages can share a long one.
 - A stream with more than 16 filters is an error, encrypted or not.
 - Only the empty user password counts: a file whose owner password is empty
   but whose user password is not is refused, as by pdfTeX.

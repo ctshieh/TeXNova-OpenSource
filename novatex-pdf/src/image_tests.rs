@@ -2,7 +2,7 @@
 //! What compressed streams of pictures and included PDFs may unpack to.
 
 use crate::ntpf16_tests::{error, fuzz};
-use crate::ntpf_tests::{image_job, md5_hex, one_image, stream_object, Job};
+use crate::ntpf_tests::{image_job, md5_hex, one_image, stream_object, Job, Marks, Settings, PT};
 use crate::pdf::epdf_font::{replaced_font, MapFont};
 use crate::pdf::reader::PdfFile;
 use crate::server::{Server, Step};
@@ -577,9 +577,9 @@ fn encrypted_data_read_again_and_again() {
     const TOO_MUCH: &str = "encrypted data takes too long to read";
     let long = |entries: &str| stream(entries, &vec![0; 1 << 18]);
     let names = |count: usize, from: usize| (0..count).map(|index| format!("/X{index} {} 0 R ", from + index)).collect::<String>();
-    // The contents of a page, an array of one stream.
-    let contents = page_with("", &format!("[{}]", "20 0 R ".repeat(100)));
-    refused(false, &updated("aes-128", &[contents, (20, 1, long(""))], ""), TOO_MUCH);
+    // The contents of a page, an array of one stream's numbers.
+    let contents = page_with("", &format!("[{}]", (0..100).map(|index| format!("{} 0 R ", 1000 + index)).collect::<String>()));
+    refused(false, &updated("aes-128", &[contents, (1000, 100, long(""))], ""), TOO_MUCH);
     // Streams that are copied.
     let copied = page_with(&format!("/XObject << {} >>", names(100, 1000)), "4 0 R");
     refused(false, &updated("aes-128", &[copied, (1000, 100, long("/Type /XObject"))], ""), TOO_MUCH);
@@ -607,6 +607,48 @@ fn encrypted_data_read_again_and_again() {
     };
     assert_eq!(read(1), Ok(()));
     assert!(read(100).unwrap_err().0.contains(TOO_MUCH));
+}
+
+/// Forty pages of an encrypted file on forty pages of a job, which share
+/// their long contents: they are copied for each and decrypted once.
+#[test]
+fn pages_of_an_encrypted_file_that_share_a_stream() {
+    let long: String = (0..30_000).map(|line| format!("{line} 0 m\n")).collect();
+    let file = |name: &str, own: bool| {
+        let kids: String = (0..40).map(|page| format!("{} 0 R ", 100 + page)).collect();
+        // The stream is not encrypted: what comes out is no drawing, but
+        // as long.
+        let mut objects = vec![(2, 1, format!("<< /Type /Pages /Kids [{kids}] /Count 40 /MediaBox [0 0 100 70] >>").into_bytes())];
+        for page in 0..40 {
+            let shared = if own { 1000 + page } else { 1000 };
+            objects.push((100 + page, 1, format!("<< /Type /Page /Parent 2 0 R /Contents {shared} 0 R >>").into_bytes()));
+        }
+        objects.push((1000, 40, stream("", long.as_bytes())));
+        updated(name, &objects, "")
+    };
+    let job = |file: &[u8]| {
+        let mut job = Job::new(4);
+        job.blob(4, file);
+        job.settings(Settings::default());
+        for page in 0..40u32 {
+            crate::ntpf_tests::image14(&mut job, page + 1, 4, "./a.pdf", &[], 0, 0);
+            let object = &mut job.messages.last_mut().unwrap().1;
+            let at = object.windows(7).position(|part| part == b"./a.pdf").unwrap() + 11;
+            object[at..at + 4].copy_from_slice(&(page + 1).to_le_bytes());
+            let mut marks = Marks::default();
+            marks.image(0, 100 * PT, page as i32 + 1, 6_578_176, 6_578_176);
+            job.page(page, &marks, None);
+        }
+        job.render(0, 0, 40);
+        job
+    };
+    for name in ["plain", "aes-128", "aes-256", "rc4-128"] {
+        let pdf = job(&file(name, false)).pdf();
+        assert!(pdf.len() > 40 * (long.len() - 100), "{name}: {}", pdf.len());
+    }
+    // Different numbers for the one place count each time.
+    let (code, message) = error(&job(&file("aes-128", true)));
+    assert!(code == 9 && message.contains("encrypted data takes too long to read"), "{code} {message}");
 }
 
 /// Filters are counted before they are looked at.

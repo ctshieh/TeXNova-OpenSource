@@ -6,6 +6,7 @@
 //! 180-4 (SHA-2), RFC 1321 (MD5) and RFC 6229 (RC4's test vectors). No code
 //! of qpdf, xpdf or poppler was read for it.
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use super::reader::{Dict, Obj, ReadError};
@@ -40,11 +41,64 @@ const TOO_MUCH: ReadError = ReadError("the file's encrypted data takes too long 
 /// once, and this many bytes. Tests have less, for the time they take.
 const ALWAYS: usize = if cfg!(test) { 1 << 21 } else { 1 << 29 };
 
+/// The most bytes of decrypted streams a file keeps; never more than its
+/// own length, for many small files can be in a job.
+const KEPT: usize = 1 << 26;
+
 /// How much of a file may be decrypted, and has been.
 #[derive(Debug)]
 struct Work {
     most: usize,
     done: std::sync::atomic::AtomicUsize,
+    kept: std::sync::Mutex<Kept>,
+}
+
+impl Work {
+    fn new(size: usize) -> Self {
+        let kept = Kept { most: size.min(KEPT), ..Kept::default() };
+        Self { most: size.saturating_mul(8).saturating_add(ALWAYS), done: Default::default(), kept: kept.into() }
+    }
+}
+
+/// The streams decrypted or asked for last, by their objects' numbers: the
+/// pages of a handout share a letterhead, which is copied for each.
+#[derive(Debug, Default)]
+struct Kept {
+    most: usize,
+    size: usize,
+    streams: HashMap<u32, (u64, Vec<u8>)>,
+    /// When each was asked for.
+    uses: BTreeMap<u64, u32>,
+    clock: u64,
+}
+
+impl Kept {
+    fn get(&mut self, number: u32) -> Option<Vec<u8>> {
+        let (used, data) = self.streams.get_mut(&number)?;
+        self.uses.remove(used);
+        self.clock += 1;
+        *used = self.clock;
+        self.uses.insert(self.clock, number);
+        Some(data.clone())
+    }
+
+    fn keep(&mut self, number: u32, data: &[u8]) {
+        // An entry is worth something by itself too.
+        let size = |length: usize| length + 256;
+        if size(data.len()) > self.most || self.streams.contains_key(&number) {
+            return;
+        }
+        self.size += size(data.len());
+        while self.size > self.most {
+            let Some((_, oldest)) = self.uses.pop_first() else { break };
+            if let Some((_, data)) = self.streams.remove(&oldest) {
+                self.size -= size(data.len());
+            }
+        }
+        self.clock += 1;
+        self.uses.insert(self.clock, number);
+        self.streams.insert(number, (self.clock, data.to_vec()));
+    }
 }
 
 /// How one object's strings or its stream are encrypted.
@@ -53,6 +107,8 @@ pub(super) struct Cipher {
     aes: bool,
     key: Vec<u8>,
     work: Arc<Work>,
+    /// The object's number, for its stream.
+    stream: Option<u32>,
 }
 
 impl PartialEq for Cipher {
@@ -66,13 +122,21 @@ impl Cipher {
     /// streams, fonts and page contents are all read, and counted, here.
     /// Never longer than `data`. An incomplete last block is left out, and
     /// a last byte that is no padding is kept, as readers do.
+    /// A stream that is kept does not count again.
     pub(super) fn decrypt(&self, data: &[u8]) -> Result<Vec<u8>> {
+        if let Some(kept) = self.stream.and_then(|number| self.work.kept.lock().unwrap().get(number)) {
+            return Ok(kept);
+        }
         // The key's own preparation is worth a few hundred bytes.
         let more = data.len() + 256;
         if self.work.done.fetch_add(more, std::sync::atomic::Ordering::Relaxed) + more > self.work.most {
             return Err(TOO_MUCH);
         }
-        Ok(self.plain(data))
+        let plain = self.plain(data);
+        if let Some(number) = self.stream {
+            self.work.kept.lock().unwrap().keep(number, &plain);
+        }
+        Ok(plain)
     }
 
     fn plain(&self, data: &[u8]) -> Vec<u8> {
@@ -142,7 +206,7 @@ impl Crypt {
             let metadata = dict.get(b"EncryptMetadata") != Some(&Obj::Bool(false));
             lengths.into_iter().flatten().find_map(|length| key_128(dict, id, permissions, revision, length, metadata))
         };
-        let mut crypt = Self { key: key.ok_or(PROTECTED)?, strings: Method::Rc4, streams: Method::Rc4, filters, work: Arc::new(Work { most: size.saturating_mul(8).saturating_add(ALWAYS), done: Default::default() }) };
+        let mut crypt = Self { key: key.ok_or(PROTECTED)?, strings: Method::Rc4, streams: Method::Rc4, filters, work: Arc::new(Work::new(size)) };
         if version >= 4 {
             crypt.strings = crypt.method(name(b"StrF").unwrap_or(b"Identity"))?;
             crypt.streams = crypt.method(name(b"StmF").unwrap_or(b"Identity"))?;
@@ -177,7 +241,7 @@ impl Crypt {
             Method::Aes => true,
         };
         if self.key.len() == 32 {
-            return Some(Cipher { aes, key: self.key.clone(), work: self.work.clone() });
+            return Some(Cipher { aes, key: self.key.clone(), work: self.work.clone(), stream: None });
         }
         let mut text = self.key.clone();
         text.extend_from_slice(&number.to_le_bytes()[..3]);
@@ -185,7 +249,7 @@ impl Crypt {
         if aes {
             text.extend_from_slice(b"sAlT");
         }
-        Some(Cipher { aes, key: md5(&text)[..(self.key.len() + 5).min(16)].to_vec(), work: self.work.clone() })
+        Some(Cipher { aes, key: md5(&text)[..(self.key.len() + 5).min(16)].to_vec(), work: self.work.clone(), stream: None })
     }
 
     /// An error once more was asked for than may be decrypted.
@@ -211,7 +275,7 @@ impl Crypt {
     /// `filter`: the name a /Crypt filter of the stream's own gives.
     pub(super) fn stream_cipher(&self, filter: Option<&[u8]>, number: u32, generation: u16) -> Result<Option<Cipher>> {
         let method = filter.map_or(Ok(self.streams), |name| self.method(name))?;
-        Ok(self.cipher(method, number, generation))
+        Ok(self.cipher(method, number, generation).map(|cipher| Cipher { stream: Some(number), ..cipher }))
     }
 }
 
