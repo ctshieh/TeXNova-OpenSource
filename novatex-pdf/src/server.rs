@@ -503,8 +503,13 @@ impl Server {
         let form_page = xetex_forms || (mode == MODE_DOCUMENT && !settings.xetex && !immediate.is_empty());
         if xetex_forms {
             check_nesting(&own_forms)?;
+            check_names(&objects)?;
             if let Some(numbering) = &numbering {
-                let mut own = std::collections::HashSet::new();
+                // What the job numbers without an OBJECT of its own. (An alpha
+                // group is of pdfTeX mode only.)
+                let mut own: std::collections::HashSet<usize> = numbering.image_objects.values().flatten().copied().collect();
+                own.extend(self.job.font_files.values().flat_map(|&(descriptor, name)| [descriptor, name]));
+                own.extend(objects.iter().flat_map(|object| included_fonts(object)).filter_map(|font| font.numbers).flat_map(|font| [font.dict, font.encoding, font.descriptor, font.name]));
                 for (form, &number) in &numbering.form_resources {
                     let free = number <= objects.len() && self.job.objects.get(number - 1).is_none_or(Option::is_none);
                     if !free || !own.insert(number) {
@@ -1377,6 +1382,27 @@ const MAX_XETEX_FORMS: usize = 32;
 /// The forms each form shows.
 type FormKids = BTreeMap<i32, std::collections::BTreeSet<i32>>;
 
+/// Refuses two forms, or a form and an image, of one name /Fm*n*: a page
+/// with both would show one of them twice.
+fn check_names(objects: &[PdfObject]) -> Result<(), Failure> {
+    let mut forms = std::collections::HashSet::new();
+    for object in objects {
+        if let PdfObject::Form { index, .. } = object {
+            if !forms.insert(*index) {
+                return Err(Failure::protocol(format!("two forms have the index {index}")));
+            }
+        }
+    }
+    for object in objects {
+        if let PdfObject::Image { image, index, .. } = object {
+            if image.form_name && forms.contains(index) {
+                return Err(Failure::protocol(format!("a form and an image have the index {index}")));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refuses forms that nest too deep, or in themselves.
 fn check_nesting(forms: &[Mark<'_>]) -> Result<(), Failure> {
     let shows = |marks: &[Mark<'_>]| marks.iter().filter_map(|mark| if let Mark::Form { object, .. } = mark { Some(*object) } else { None }).collect();
@@ -1580,12 +1606,17 @@ fn decode_object<'p>(payload: &'p [u8], server: &Server, files: &Files) -> Resul
 
 /// Whether an image's replaced fonts carry the job's numbers (NTPF 1.3).
 fn replaced_numbers(object: &PdfObject) -> bool {
+    included_fonts(object).iter().any(|font| font.numbers.is_some())
+}
+
+/// The fonts of an included PDF that the job replaces.
+fn included_fonts(object: &PdfObject) -> &[pdf::epdf_font::ReplacedFont] {
     match object {
         PdfObject::Image { image, .. } => match &image.kind {
-            pdf::image::ImageKind::Pdf(included) => included.fonts.iter().any(|font| font.numbers.is_some()),
-            _ => false,
+            pdf::image::ImageKind::Pdf(included) => &included.fonts,
+            _ => &[],
         },
-        _ => false,
+        _ => &[],
     }
 }
 

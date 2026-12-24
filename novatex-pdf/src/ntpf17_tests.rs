@@ -974,3 +974,80 @@ fn special_forms_that_are_wrong_are_left_out() {
     assert_eq!((page, inner.len(), shown), (2, 1, 1));
     fuzz(&build(&[begin, b"pdf:uxobj @f width 5bp", b"pdf:exobj << /A 1 >>", b"pdf:uxobj @f scale 2"]), 300);
 }
+
+/// A form's /Resources take no number that an image brings for a part of
+/// it: written over it, the image's /ExtGState would be the form's
+/// resources.
+#[test]
+fn a_forms_resources_and_an_images_parts() {
+    use crate::image_tests::stream;
+    let file = crate::image_tests::pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /MediaBox [0 0 10 10] /Contents 4 0 R /Resources << /ExtGState 5 0 R >> >>".to_vec(),
+        stream("", b"/A gs 0 0 6 6 re f"),
+        b"<< /A << /CA 0.5 >> >>".to_vec(),
+    ]);
+    let run = |number: u32| {
+        let mut job = job(7, b"", Some(LAST));
+        job.blob(3, &file);
+        crate::ntpf_tests::image14(&mut job, 1, 3, "./a.pdf", &[17], 0, 0);
+        job.messages.last_mut().unwrap().1.extend([0, 0]);
+        send_form(&mut job, 2, &FormObject { number, ..FormObject::default() }, &rules(&[(0, 0, 1, 1)]));
+        job.page_object(5, 0);
+        let mut marks = show(0, 0, 2);
+        marks.image(0, 50 * PT, 1, PT, PT);
+        page(&mut job, 0, &marks, true);
+        job.render(0, 0, 1);
+        job.run().pop().unwrap()
+    };
+    let all = objects(&run(16).unwrap());
+    assert!(all[&17].0.contains("/CA 0.5") && words(&all[&2].0).contains("/Resources 16 0 R"), "{all:?}");
+    assert_eq!(run(17).unwrap_err().0, 14);
+}
+
+/// Forms and images of the prefix /Fm share its numbers.
+#[test]
+fn an_index_is_of_one_form() {
+    let run = |second: u32, image: Option<(u32, u8)>| {
+        let mut job = job(7, b"", None);
+        for (number, index) in [(1, 1), (2, second)] {
+            send_form(&mut job, number, &FormObject { index, ..FormObject::default() }, &rules(&[(0, 0, 1, 1)]));
+        }
+        if let Some((index, prefix)) = image {
+            job.blob(3, &crate::image_tests::page_file(crate::image_tests::stream("", b""), 1));
+            crate::ntpf_tests::image14(&mut job, 3, 3, "./a.pdf", &[], 0, 0);
+            let payload = &mut job.messages.last_mut().unwrap().1;
+            // After number, kind and the empty attr.
+            payload[9..13].copy_from_slice(&index.to_le_bytes());
+            payload.extend([prefix, 0]);
+        }
+        page(&mut job, 0, &show(0, 0, 1), false);
+        job.render(0, 0, 1);
+        job.run().pop().unwrap().map_err(|error| error.0).map(|_| ())
+    };
+    assert_eq!([run(2, None), run(1, None)], [Ok(()), Err(14)]);
+    assert_eq!([run(2, Some((3, 1))), run(2, Some((2, 0))), run(2, Some((2, 1)))], [Ok(()), Ok(()), Err(14)]);
+}
+
+/// Two large dictionaries of the job put in turn, by many specials.
+#[test]
+fn dictionaries_are_merged_once() {
+    let mut job = job(7, b"", Some(LAST));
+    for number in [1, 2] {
+        let entries: String = (0..20_000).map(|i| format!("/K{number}x{i} 0 ")).collect();
+        send_raw(&mut job, number, format!("<< {entries} >>").as_bytes());
+    }
+    job.page_object(5, 0);
+    let mut marks = Marks::default();
+    for _ in 0..2_000 {
+        marks.special(b"pdf:put @resources << /ExtGState 1 0 R >>").special(b"pdf:put @resources << /ExtGState 2 0 R >>");
+    }
+    page(&mut job, 0, &marks, true);
+    job.render(0, 0, 1);
+    let began = std::time::Instant::now();
+    let all = objects(&job.pdf());
+    assert!(all.values().any(|(text, _)| text.contains("/K1x19999") && text.contains("/K2x0 ") && text.contains("/K2x19999")));
+    // 2000 merges of 40000 entries take minutes.
+    assert!(began.elapsed().as_secs() < 60, "{:?}", began.elapsed());
+}

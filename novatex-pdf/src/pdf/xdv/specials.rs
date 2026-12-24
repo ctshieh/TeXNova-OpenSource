@@ -71,6 +71,9 @@ pub(crate) struct Specials {
     pub job: Option<std::sync::Arc<crate::expand::PdfSettings>>,
     /// Its objects that are dictionaries, as `job_dict` read them.
     dicts: std::collections::HashMap<u32, Option<Dict>>,
+    /// Which of them are merged into which category of the resources of the
+    /// page or form being made.
+    merged: std::collections::HashSet<(Vec<u8>, u32)>,
 }
 
 /// What a special that makes or shows a form asks for.
@@ -172,12 +175,30 @@ impl Dimensions {
     }
 }
 
-/// The colors and coordinates of what a form is in.
-pub(crate) type OuterState = (Vec<(Color, Color)>, Vec<(f64, f64)>);
+/// The colors, the coordinates and `merged` of what a form is in.
+pub(crate) type OuterState = (Vec<(Color, Color)>, Vec<(f64, f64)>, std::collections::HashSet<(Vec<u8>, u32)>);
+
+/// Adds the entries whose names `target` does not have.
+fn merge_missing(target: &mut Dict, entries: Dict) {
+    if entries.0.len() < 16 {
+        for (name, value) in entries.0 {
+            if target.0.iter().all(|(known, _)| *known != name) {
+                target.0.push((name, value));
+            }
+        }
+        return;
+    }
+    let mut names: std::collections::HashSet<Vec<u8>> = target.0.iter().map(|(name, _)| name.to_vec()).collect();
+    for (name, value) in entries.0 {
+        if names.insert(name.to_vec()) {
+            target.0.push((name, value));
+        }
+    }
+}
 
 impl Default for Specials {
     fn default() -> Self {
-        Self { colors: vec![(BLACK, BLACK)], coords: Vec::new(), names: Vec::new(), objects: Vec::new(), streams: Vec::new(), job: None, dicts: Default::default() }
+        Self { colors: vec![(BLACK, BLACK)], coords: Vec::new(), names: Vec::new(), objects: Vec::new(), streams: Vec::new(), job: None, dicts: Default::default(), merged: Default::default() }
     }
 }
 
@@ -704,15 +725,21 @@ impl Specials {
     /// A form's content starts in black, without the colors and
     /// coordinates around it; `leave_form` gets them back.
     pub fn enter_form(&mut self) -> OuterState {
-        (std::mem::replace(&mut self.colors, vec![(BLACK, BLACK)]), std::mem::take(&mut self.coords))
+        (std::mem::replace(&mut self.colors, vec![(BLACK, BLACK)]), std::mem::take(&mut self.coords), std::mem::take(&mut self.merged))
+    }
+
+    /// A page's resources start empty.
+    pub fn start_page(&mut self) {
+        self.merged.clear();
     }
 
     /// The form of a pdf:bxobj keeps the colors.
     pub fn enter_special_form(&mut self) -> OuterState {
-        (self.colors.clone(), std::mem::take(&mut self.coords))
+        (self.colors.clone(), std::mem::take(&mut self.coords), std::mem::take(&mut self.merged))
     }
 
-    pub fn leave_form(&mut self, (colors, coords): OuterState) {
+    pub fn leave_form(&mut self, (colors, coords, merged): OuterState) {
+        self.merged = merged;
         self.colors = colors;
         self.coords = coords;
     }
@@ -954,7 +981,7 @@ impl Specials {
                 resources.set_bytes(key, value);
                 return;
             };
-            if resources.0[index].1 == value {
+            if resources.0[index].1 == value || !self.merged.insert((key.to_vec(), number)) {
                 return;
             }
             let Some(dict) = self.job_dict(number) else { return };
@@ -972,14 +999,12 @@ impl Specials {
                     }
                     if let Obj::Dict(old) = resources.0[index].1.clone() {
                         if let Obj::Dict(target) = &mut self.objects[id as usize] {
-                            for (k, v) in old.0 {
-                                if target.0.iter().all(|(t, _)| *t != k) {
-                                    target.0.push((k, v));
-                                }
-                            }
+                            merge_missing(target, old);
                         }
                     }
                 }
+                // What was merged can be gone with the old value.
+                self.merged.retain(|(category, _)| category != key);
                 resources.set_bytes(key, Obj::User(id));
             }
             Obj::Dict(entries) => match existing {
@@ -992,11 +1017,7 @@ impl Specials {
                         },
                         _ => return,
                     };
-                    for (k, v) in entries.0 {
-                        if target.0.iter().all(|(t, _)| *t != k) {
-                            target.0.push((k, v));
-                        }
-                    }
+                    merge_missing(target, entries);
                 }
                 None => resources.set_bytes(key, Obj::Dict(entries)),
             },

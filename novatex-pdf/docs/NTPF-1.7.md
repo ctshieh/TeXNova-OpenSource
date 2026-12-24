@@ -44,7 +44,14 @@ before 1.7 they were ignored there. The fields are those of 1.3:
   A tag 6 of an object that is no form, or was not sent, shows nothing.
 - ERROR 14: a form that shows itself, also through others; forms more than
   32 deep; an `attr` or `resources` that are not dictionary entries; a
-  resources number that is not free.
+  resources number that is not free: over the job's highest, that of an
+  object, of another form's resources, of a part or font of an image, or of
+  a font file; two forms, or a form and an image of prefix 1,
+  with one `index`.
+- The specials of all forms and pages are executed, also those of a form
+  that is not written and of a page outside the range: their `pdf:obj` and
+  `pdf:stream` are written, their `pdf:put @name` works, and what they name
+  as `n 0 R` counts as named.
 
 ## 2. ActualText in XeTeX mode
 

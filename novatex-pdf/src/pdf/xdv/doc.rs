@@ -428,6 +428,7 @@ impl Interp {
         let colors = self.specials.color_ops();
         self.dev.bop(&m, &colors);
         let mut shown = Shown::default();
+        self.specials.start_page();
         self.run(ops, tfm, native, forms, &mut shown, (-offsets.0, offsets.1 - size.1));
         self.dev.eop();
         self.dev.raw(b"\n");
