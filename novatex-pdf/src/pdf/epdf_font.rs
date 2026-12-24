@@ -212,6 +212,9 @@ pub(crate) fn replaced_font(
         return None;
     }
     let mapped = lookup(&base_font)?;
+    // Many fonts can name one long descriptor; each keeps its encoding.
+    file.take_entries(&descriptor).ok()?;
+    file.work.take(reader::REPLACED_WORK).ok()?;
     let stem_v = match descriptor.get(b"StemV").and_then(|value| file.resolve(value).ok()) {
         Some(Obj::Int(value)) => value as i32,
         Some(Obj::Real(value, _)) => value.round() as i32,

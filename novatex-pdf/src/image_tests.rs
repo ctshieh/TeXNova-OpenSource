@@ -808,7 +808,7 @@ fn fonts_that_unpack_to_too_much() {
     // 4 GiB are nearly used up; a font of 1 MB counts for 8.
     let within = fonts_at_one_place(300, 300, &packed(b"a ", 1_000_000), "", "");
     let file = PdfFile::parse(within.into()).unwrap();
-    file.take_work((1 << 32) - 100_000_000).unwrap();
+    file.work.take((1 << 32) - 100_000_000).unwrap();
     let mapped = std::sync::Arc::new(MapFont { ps_name: b"CMR10".to_vec(), program: b"".as_slice().into(), flags: None, subset: true });
     let read = (1000..1300).take_while(|&number| {
         replaced_font(&file, number, &|_| Some(mapped.clone()));
@@ -847,4 +847,191 @@ fn a_long_font_program() {
     let pfb = crate::ntpf_tests::need("GaramondLibre-BoldItalic.pfb");
     let file = fonts_at_one_place(100, 100, &stream("/Filter /FlateDecode", &zlib(&pfb)), "", "");
     crate::ntpf_tests::mapped_image_job(&file, &crate::ntpf_tests::need("cmr10.pfb")).pdf();
+}
+
+/// A file of these objects: the first number, how many numbers name the
+/// place, and the body. `packed` numbers from 20000 on are the first object
+/// of a stream each, numbered from 10000 on; `trailer`: more entries.
+fn numbered(objects: &[(usize, usize, Vec<u8>)], packed: usize, trailer: &str) -> Vec<u8> {
+    let mut file = b"%PDF-1.5\n".to_vec();
+    let (mut index, mut rows) = (String::new(), Vec::new());
+    for (number, count, body) in objects {
+        index += &format!("{number} {count} ");
+        let row = [&[1u8][..], &(file.len() as u32).to_be_bytes(), &[0]].concat();
+        rows.extend(row.repeat(*count));
+        file.extend([format!("{number} 0 obj\n").as_bytes(), body, b"\nendobj\n"].concat());
+    }
+    index += &format!("20000 {packed}");
+    for number in 0..packed {
+        rows.extend([&[2u8][..], &(10_000 + number as u32).to_be_bytes(), &[0]].concat());
+    }
+    let start = file.len();
+    file.extend([b"9 0 obj\n", &stream(&format!("/Type /XRef /Root 1 0 R /Size 99999 /W [1 4 1] /Index [{index}] {trailer}"), &rows)[..], b"\nendobj\n"].concat());
+    file.extend(format!("startxref\n{start}\n%%EOF\n").bytes());
+    file
+}
+
+/// A page tree of one page with these entries, and more objects.
+fn one_page(entries: &str, more: Vec<(usize, usize, Vec<u8>)>) -> Vec<(usize, usize, Vec<u8>)> {
+    let mut objects = vec![
+        (1, 1, b"<< /Type /Catalog /Pages 2 0 R /Names << /Dests 8 0 R >> >>".to_vec()),
+        (2, 1, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+        (3, 1, format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] {entries} >>").into_bytes()),
+        (4, 1, stream("", b"0 g")),
+    ];
+    objects.extend(more);
+    objects
+}
+
+/// The rows of the hand-over's table of work in reader.rs. Each file names
+/// something long many times; with less work than MAX_WORK allowed, each is
+/// an error or a page after little time and memory, also where a later step
+/// refuses what was done. They run in a process of their own, whose memory
+/// is looked at as the app does.
+#[test]
+fn work_is_counted_when_it_is_done() {
+    if std::env::var_os("NTPF_WORK").is_none() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "image_tests::work_is_counted_when_it_is_done", "--nocapture"])
+            .env("NTPF_WORK", "1")
+            .spawn()
+            .unwrap();
+        let mut most = 0;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            let ps = std::process::Command::new("ps").args(["-o", "rss=", "-p", &child.id().to_string()]).output();
+            let now = ps.ok().and_then(|out| String::from_utf8_lossy(&out.stdout).trim().parse::<usize>().ok()).unwrap_or(0);
+            if now > most {
+                most = now;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(status.success());
+        assert!(most < 400 << 10, "{most} KB");
+        return;
+    }
+    const MUCH: &str = "the file's streams unpack to too much data";
+    // All of the page's fonts were read; the map's program is none.
+    const READ: &str = "invalid Type 1 font file";
+    const LONG: usize = 1_000_000;
+    let refs = |count: usize, from: usize| (0..count).map(|index| format!("/X{index} {} 0 R ", from + index)).collect::<String>();
+    let fonts = |program: &[u8]| fonts_at_one_place(300, 300, program, "", "");
+    let properties = |count: usize, body: Vec<u8>| {
+        numbered(&one_page(&format!("/Contents 4 0 R /Resources << /Properties << {} >> >>", refs(count, 10_000)), vec![(10_000, count, body)]), 0, "")
+    };
+    // Objects of object streams, each of a stream with a number of its own.
+    let packed = |entries: &str, data: &[u8]| {
+        let page = format!("/Contents 4 0 R /Resources << /Properties << {} >> >>", refs(300, 20_000));
+        numbered(&one_page(&page, vec![(10_000, 300, stream(&format!("/Type /ObjStm {entries}"), data))]), 300, "")
+    };
+    let entries = |count: usize| "/A 1 ".repeat(count);
+    let zeros = zlib(&vec![0; LONG]);
+    let refusing = "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 9999999999 >>";
+    // A small section for each /Prev, all with one long section as /XRefStm.
+    let chain = |long: &[u8]| {
+        let mut file = numbered(&one_page("/Contents 4 0 R", vec![]), 0, "");
+        let text = String::from_utf8_lossy(&file).into_owned();
+        let mut last: usize = text.lines().rev().nth(1).unwrap().parse().unwrap();
+        let place = file.len();
+        file.extend(long);
+        for _ in 0..1000 {
+            let start = file.len();
+            file.extend(format!("\nxref\n0 0\ntrailer << /Root 1 0 R /Prev {last} /XRefStm {place} >>\n").bytes());
+            last = start;
+        }
+        file.extend(format!("startxref\n{last}\n%%EOF\n").bytes());
+        file
+    };
+    let rows = b"0000000000 00000 n \n".repeat(LONG / 20);
+    let table = [format!("xref\n30000 {}\n", LONG / 20).as_bytes(), &rows, b"trailer << >>\n"].concat();
+    let index = "50000 1000 ".repeat(1000);
+    let cases: Vec<(&str, Vec<u8>, Result<(), &str>)> = vec![
+        ("inflated", fonts(&stream("/Filter /FlateDecode", &zeros)), Err(MUCH)),
+        ("refused by the predictor", fonts(&stream(refusing, &zeros)), Err(MUCH)),
+        ("PNG predictor", fonts(&stream("/Filter /FlateDecode /DecodeParms << /Predictor 15 >>", &zeros)), Err(MUCH)),
+        ("TIFF predictor", fonts(&stream("/Filter /FlateDecode /DecodeParms << /Predictor 2 >>", &zeros)), Err(MUCH)),
+        ("cut off", fonts(&stream("/Filter /FlateDecode", &zeros[..zeros.len() / 2])), Err(MUCH)),
+        ("LZW", fonts(&stream("/Filter /LZWDecode", &vec![0; LONG])), Err(MUCH)),
+        ("after another filter", fonts(&stream("/Filter [/FlateDecode /LZWDecode]", &zeros)), Err(MUCH)),
+        ("ASCII85", fonts(&stream("/Filter /ASCII85Decode", &vec![b'z'; LONG])), Err(MUCH)),
+        ("hexadecimal", fonts(&stream("/Filter /ASCIIHexDecode", &vec![b'0'; LONG])), Err(MUCH)),
+        ("no filter", fonts(&stream("", &vec![b' '; LONG])), Err(MUCH)),
+        // Object 6 is an array of 100,000 names.
+        ("list of filters", fonts(&stream("/Filter 6 0 R", &zeros)), Err(READ)),
+        ("list of parameters", fonts(&stream("/Filter /FlateDecode /DecodeParms 6 0 R", &zlib(b"a"))), Err(READ)),
+        ("long descriptor", fonts_at_one_place(300, 1, &stream("", b"eexec"), "", &entries(20_000)), Err(MUCH)),
+        ("parameters", fonts(&stream(&format!("/Filter /FlateDecode /DecodeParms << {} >>", entries(20_000)), &zlib(b"a"))), Err(MUCH)),
+        (
+            "contents with a long dictionary",
+            numbered(&one_page(&format!("/Contents [{}]", "5 0 R ".repeat(1000)), vec![(5, 1, stream(&entries(20_000), b""))]), 0, ""),
+            Err(MUCH),
+        ),
+        ("object streams", packed("/N 1 /First 4 /Filter /FlateDecode", &zeros), Err(MUCH)),
+        ("object streams refused", packed(&format!("/N 1 /First 4 {refusing}"), &zeros), Err(MUCH)),
+        ("object streams' offsets", packed("/N 999999999 /First 4", &b"1 ".repeat(LONG / 2)), Err(MUCH)),
+        ("object streams' objects", packed("/N 1 /First 4 /Extends 10000 0 R", &[&b"1 0 ["[..], &b"1 ".repeat(LONG / 2)].concat()), Err(MUCH)),
+        ("streams in object streams", packed("/N 1 /First 4", &[&b"1 0 <<>>stream\n"[..], &vec![0; LONG], b"endstream"].concat()), Err(MUCH)),
+        ("arrays", properties(300, [&b"["[..], &b"1 ".repeat(LONG / 2), b"]"].concat()), Err(MUCH)),
+        ("arrays without an end", properties(300, [&b"["[..], &b"1 ".repeat(LONG / 2)].concat()), Err(MUCH)),
+        ("names", properties(300, [&b"/"[..], &vec![b'a'; LONG]].concat()), Err(MUCH)),
+        ("strings", properties(300, [&b"("[..], &vec![b'a'; LONG], b")"].concat()), Err(MUCH)),
+        ("hexadecimal strings without an end", properties(300, [&b"<"[..], &vec![b'0'; LONG], b"("].concat()), Err(MUCH)),
+        ("numbers", properties(300, vec![b'1'; LONG]), Err(MUCH)),
+        ("comments", properties(300, [&b"%"[..], &vec![b'a'; LONG], b"\n1"].concat()), Err(MUCH)),
+        ("dictionaries", properties(300, format!("<< {} >>", entries(LONG / 5)).into_bytes()), Err(MUCH)),
+        // Searched to the file's end, and to the next `endstream`.
+        ("a wrong /Length", properties(300, [&b"<< /Length 5 >>\nstream\n"[..], &vec![0; LONG], b"\nendstream"].concat()), Err(MUCH)),
+        ("a long /Length", properties(300, [&b"<< /Length 99999999 >>\nstream\n"[..], &vec![0; LONG]].concat()), Err(MUCH)),
+        ("sections", chain(&table), Err(MUCH)),
+        ("sections cut off", chain(&table[..table.len() - 30]), Err(MUCH)),
+        ("section streams", chain(&[b"9 0 obj\n", &stream("/Type /XRef /W [0 0 0] /Filter /FlateDecode", &zeros)[..], b"endobj\n"].concat()), Err(MUCH)),
+        (
+            "section streams' rows",
+            chain(&[b"9 0 obj\n", &stream(&format!("/Type /XRef /W [1 0 0] /Index [{index}] /Filter /FlateDecode"), &zeros)[..], b"endobj\n"].concat()),
+            Err(MUCH),
+        ),
+        (
+            "objects without a table",
+            [&b"%PDF-1.4\n"[..], &(1..2000).map(|number| format!("{number} 0 obj (((")).collect::<String>().into_bytes(), &vec![b'a'; LONG]].concat(),
+            Err(MUCH),
+        ),
+        ("references", properties(100_000, b"1".to_vec()), Ok(())),
+        (
+            "a page tree's long pages",
+            {
+                let mut objects = one_page("", vec![(5, 1, format!("<< /Type /Page {} >>", entries(5000)).into_bytes())]);
+                objects[1].2 = format!("<< /Type /Pages /Kids [{}] >>", "5 0 R ".repeat(10_000)).into_bytes();
+                numbered(&objects, 0, "")
+            },
+            Err(MUCH),
+        ),
+    ];
+    let bounded = |what: &str, job: Job, expected: Result<(), &str>| {
+        let start = std::time::Instant::now();
+        let reply = job.run().pop().unwrap();
+        let time = start.elapsed();
+        println!("{what}: {time:?}");
+        match (reply, expected) {
+            (Ok(_), Ok(())) => {}
+            (Err((9, fields)), Err(text)) if fields[0].contains(text) => {}
+            (reply, _) => panic!("{what}: {:?}", reply.map(|pdf| pdf.len())),
+        }
+        assert!(time.as_secs() < 20, "{what}: {time:?}");
+    };
+    crate::pdf::reader::TEST_WORK.with(|work| work.set(1 << 26));
+    // A node of a name tree that names itself, and a long one named often.
+    let names = format!("<< /Names [{}] >>", "(a) 0 ".repeat(100_000));
+    for (tree, leaf) in [("<< /Kids [8 0 R 8 0 R] >>", "null"), (&*format!("<< /Kids [{}] >>", "5 0 R ".repeat(10_000)), &*names)] {
+        let file = numbered(&one_page("", vec![(8, 1, tree.into()), (5, 1, leaf.into())]), 0, "");
+        let file = PdfFile::parse(file.into()).unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(file.find_dest_page(b"b"), None);
+        assert!(file.within_limits().unwrap_err().0.contains(MUCH));
+        assert!(start.elapsed().as_secs() < 20);
+    }
+    for (what, file, expected) in cases {
+        bounded(what, crate::ntpf_tests::mapped_image_job(&file, b""), expected);
+    }
 }

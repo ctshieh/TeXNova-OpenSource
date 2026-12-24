@@ -158,8 +158,12 @@ ERROR 2.
     best ratio: this bounds a chain of filters.
   - An object or cross-reference stream: 256 MiB. A Type 1 font program in
     an included PDF, of a font that is replaced: 64 MiB.
-  - All of one included file together, each time it is unpacked: 4 GiB and
-    16 times the file's length. A font program's bytes count eight times.
+  - All work for one included file together: 4 GiB and 16 times the file's
+    length. A byte unpacked counts as one, in an object or cross-reference
+    stream as 2, in a font program as 8; a byte read as PDF syntax as 4, a
+    value read as 256. What is read again counts again, and what turns out
+    to be wrong counts as well.
+  - A stream that is unpacked has at most 16 filters.
   - A cross-reference table: 2^23 objects, and 65536 more than the file has
     bytes.
   - A PNG with more pixels than its data can give at Flate's best ratio,

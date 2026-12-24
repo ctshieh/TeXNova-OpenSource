@@ -257,6 +257,11 @@ impl Crypt {
         if self.work.done.load(std::sync::atomic::Ordering::Relaxed) > self.work.most { Err(TOO_MUCH) } else { Ok(()) }
     }
 
+    /// How many crypt filters a name is looked for in.
+    pub(super) fn filter_count(&self) -> usize {
+        self.filters.as_ref().map_or(0, |filters| filters.0.len())
+    }
+
     /// A crypt filter that streams have anyway.
     pub(super) fn is_default(&self, filter: &[u8]) -> bool {
         self.method(filter) == Ok(self.streams)

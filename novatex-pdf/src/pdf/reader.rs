@@ -107,9 +107,11 @@ fn is_delimiter(byte: u8) -> bool {
     matches!(byte, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
 }
 
+/// Every byte it reads is counted, whatever comes of it.
 struct Lexer<'a> {
     data: &'a [u8],
     pos: usize,
+    work: &'a Work,
 }
 
 #[derive(Debug, PartialEq)]
@@ -140,7 +142,28 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// White space and comments, which the next token skips again.
+    fn skip(&mut self) -> Result<()> {
+        let from = self.pos;
+        self.skip_white();
+        self.work.take((self.pos - from).saturating_mul(LEXED_WORK)).map(|_| ())
+    }
+
     fn token(&mut self) -> Result<Token> {
+        let from = self.pos;
+        let token = self.read_token();
+        self.work.take((self.pos - from).saturating_mul(LEXED_WORK))?;
+        token
+    }
+
+    /// Where the next `endstream` is.
+    fn endstream(&self, from: usize) -> Result<Option<usize>> {
+        let at = find(&self.data[from..], b"endstream");
+        self.work.take(at.unwrap_or(self.data.len() - from).saturating_mul(LEXED_WORK))?;
+        Ok(at)
+    }
+
+    fn read_token(&mut self) -> Result<Token> {
         self.skip_white();
         let Some(&byte) = self.data.get(self.pos) else {
             return Err(ReadError("unexpected end of file"));
@@ -333,14 +356,28 @@ impl Drop for Level {
 const MAX_STRUCTURE: usize = 1 << 28;
 /// The same for a font program. The largest of TeX Live has 2.6 MB.
 const MAX_FONT: usize = 1 << 26;
-/// What a file may have unpacked, all together, and how often its own
-/// length may be more: its objects can name one stream again and again.
+/// The work one file may be, all together, in bytes unpacked; and how often
+/// its own length may be more: its objects can name one place again and
+/// again. Work is counted when it is done, whatever becomes of it.
 const MAX_WORK: usize = 1 << 32;
 const WORK_RATIO: usize = 16;
-/// A byte of a font program is also read, word by word; a glyph's name
-/// read from a font's dictionaries is kept.
+/// What a byte counts that is read as PDF syntax, or searched for the end
+/// of a stream; one of a cross-reference or object stream, which can be
+/// unpacked for each of many objects; one of a font program, which is also
+/// read word by word; one that is kept.
+const LEXED_WORK: usize = 4;
+const STRUCTURE_WORK: usize = 2;
 const FONT_WORK: usize = 8;
+const KEPT_WORK: usize = 8;
+/// What a parsed value counts, for its memory, and a row of a
+/// cross-reference table (20 bytes, so a table read once is far within
+/// WORK_RATIO); an entry of a dictionary
+/// that is looked through, or of a cross-reference stream; a glyph's name
+/// read from a font's dictionaries; a font that is replaced.
+const VALUE_WORK: usize = 256;
+const ENTRY_WORK: usize = 32;
 const NAME_WORK: usize = 512;
+pub(crate) const REPLACED_WORK: usize = 1 << 15;
 /// How many trailers of a damaged file are looked at.
 const MAX_TRAILERS: usize = 64;
 /// How many places with the name /Encrypt are looked at, and how much of
@@ -464,6 +501,60 @@ impl Files {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// MAX_WORK, or less for tests of what goes beyond it.
+    pub(crate) static TEST_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_WORK) };
+}
+
+/// The work done for a file, and the first limit it met. Where it is
+/// counted, always before a later step can fail:
+///
+/// - PDF syntax (names, strings, numbers, white space, comments; tables,
+///   trailers, offsets of object streams): Lexer::token and skip, when the
+///   token is read, whether it is a right one or not. Values, also before
+///   an array or dictionary turns out to have no end: Parser::object_from.
+/// - The search for `endstream`: Lexer::endstream, found or not.
+/// - Rows of cross-reference tables and streams: read_section, each. That
+///   ends chains of /Prev and /XRefStm too; /Extends is not followed.
+/// - A stream's bytes: decode_within, those read before the first filter,
+///   those of each filter before the next one or the predictor, and the
+///   whole allowance when it is exceeded. Its dictionary and /DecodeParms:
+///   decode_within, before they are looked through. At most 16 filters.
+/// - Object and cross-reference streams: structure, through decode_within.
+/// - Font programs: builtin, through decode_within. Names of /CharSet and
+///   /Differences, descriptors and replaced fonts: epdf_font.rs, before.
+/// - Nodes of the page tree and of a name tree: before they are read.
+/// - Decryption: Cipher::decrypt, with a total of its own, before; a kept
+///   stream's copy in decode_within. The /CF and the parameters of a /Crypt
+///   filter: taken_cipher, before. Trailers looked through for /Encrypt:
+///   see_trailer, before.
+/// - A file without a table: reconstruct, before it is searched; then its
+///   objects as above.
+#[derive(Debug, Default)]
+pub(crate) struct Work {
+    most: usize,
+    done: std::sync::atomic::AtomicUsize,
+    /// What was read since may lack objects.
+    over: std::sync::OnceLock<ReadError>,
+}
+
+impl Work {
+    /// Counts work: gives how much more there may be.
+    pub(crate) fn take(&self, bytes: usize) -> Result<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Not past the end of the numbers, however often it is asked.
+        let add = |done: usize| done.saturating_add(bytes).min(self.most.saturating_add(1));
+        let done = add(self.done.fetch_update(Relaxed, Relaxed, |done| Some(add(done))).unwrap_or(0));
+        self.most.checked_sub(done).ok_or_else(|| self.fail(TOO_MUCH_WORK))
+    }
+
+    fn fail(&self, error: ReadError) -> ReadError {
+        let _ = self.over.set(error);
+        error
+    }
+}
+
 /// An unpacked object stream: where each of its objects starts.
 #[derive(Debug)]
 struct ObjectStream {
@@ -531,6 +622,7 @@ impl Parser<'_, '_> {
             Token::Obj(mut obj) => {
                 if let Obj::Str(bytes) | Obj::Name(bytes) | Obj::Real(_, bytes) = &obj {
                     self.meter.take(bytes.len() + ALLOCATION)?;
+                    self.lexer.work.take(bytes.len().saturating_mul(KEPT_WORK))?;
                 }
                 if let (Obj::Str(text), Some(Encrypted { strings: Some(cipher), .. })) = (&mut obj, &self.crypt) {
                     *text = cipher.decrypt(text)?.into();
@@ -542,6 +634,7 @@ impl Parser<'_, '_> {
                 let mut items = Vec::new();
                 loop {
                     let token = self.lexer.token()?;
+                    self.lexer.work.take(VALUE_WORK)?;
                     if token == Token::ArrayEnd {
                         return Ok(Obj::Array(Arc::new(items)));
                     }
@@ -560,13 +653,14 @@ impl Parser<'_, '_> {
                         _ => return Err(ReadError("dictionary key is not a name")),
                     };
                     self.meter.take(key.len() + ALLOCATION)?;
+                    self.lexer.work.take(2 * VALUE_WORK)?;
                     let value = self.object()?;
                     self.meter.push(&mut entries, (key, value))?;
                 }
                 let mut dict = Dict(entries);
                 // A stream follows its dictionary.
                 let save = self.lexer.pos;
-                self.lexer.skip_white();
+                self.lexer.skip()?;
                 if self.lexer.data[self.lexer.pos..].starts_with(b"stream") {
                     let mut start = self.lexer.pos + 6;
                     if self.lexer.data.get(start) == Some(&b'\r') {
@@ -586,18 +680,18 @@ impl Parser<'_, '_> {
                         _ => None,
                     };
                     let data = self.lexer.data;
+                    let start = start.min(data.len());
                     let end = match declared {
                         Some(length)
                             if length >= 0
                                 && length as usize <= data.len().saturating_sub(start)
-                                && find(&data[start + length as usize..], b"endstream")
-                                    .is_some_and(|at| at < 64) =>
+                                && find(&data[start + length as usize..data.len().min(start + length as usize + 72)], b"endstream").is_some() =>
                         {
                             start + length as usize
                         }
                         _ => {
                             // xpdf recovers a wrong /Length by searching.
-                            let at = find(&data[start..], b"endstream").ok_or(ReadError("missing endstream"))?;
+                            let at = self.lexer.endstream(start)?.ok_or(ReadError("missing endstream"))?;
                             let mut end = start + at;
                             if end > start && data[end - 1] == b'\n' {
                                 end -= 1;
@@ -609,7 +703,7 @@ impl Parser<'_, '_> {
                         }
                     };
                     self.lexer.pos = end;
-                    if let Some(at) = find(&data[end..], b"endstream") {
+                    if let Some(at) = self.lexer.endstream(end)? {
                         self.lexer.pos = end + at + 9;
                     }
                     self.meter.take(ALLOCATION + std::mem::size_of::<Part>())?;
@@ -618,6 +712,7 @@ impl Parser<'_, '_> {
                         Some(source) => Part { data: source.clone(), from: start, to: end, cipher },
                         None => {
                             self.meter.take(end - start + ALLOCATION)?;
+                            self.lexer.work.take((end - start).saturating_mul(KEPT_WORK))?;
                             Part { data: data[start..end].into(), from: 0, to: end - start, cipher }
                         }
                     };
@@ -660,8 +755,15 @@ impl Parser<'_, '_> {
         let mut places = (0..filters.len()).filter(|&at| matches!(resolve(&filters[at]), Obj::Name(name) if name.as_ref() == b"Crypt"));
         let (place, more) = (places.next(), places.next());
         let Some(place) = place else { return crypt.stream_cipher(None, *number, *generation) };
+        // Both the encryption dictionary's /CF and the parameters can be
+        // long, and belong to many streams.
+        self.lexer.work.take(crypt.filter_count().saturating_add(8).saturating_mul(2 * ENTRY_WORK))?;
         let mut parameters = list(b"DecodeParms")?;
-        let name = match parameters.get(place).map(resolve) {
+        let own = parameters.get(place).map(resolve);
+        if let Some(Obj::Dict(own)) = &own {
+            self.lexer.work.take(own.0.len().saturating_mul(ENTRY_WORK))?;
+        }
+        let name = match own {
             Some(Obj::Dict(own)) => match own.get(b"Name").map(resolve) {
                 Some(Obj::Name(name)) => Some(name),
                 _ => None,
@@ -735,8 +837,7 @@ pub(crate) struct Contents {
     cache: std::sync::Mutex<HashMap<u32, Obj>>,
     /// The object streams unpacked last, and their size.
     streams: std::sync::Mutex<(HashMap<u32, Arc<ObjectStream>>, usize)>,
-    /// Everything unpacked so far: object streams, page contents, fonts.
-    work: std::sync::atomic::AtomicUsize,
+    pub(crate) work: Arc<Work>,
     /// The file is encrypted; its password is empty.
     crypt: Option<Crypt>,
     /// The built-in encodings of Type 1 programs, by the object number of
@@ -783,13 +884,18 @@ impl Contents {
     }
 
     fn parse(data: Arc<[u8]>, budget: Arc<Budget>) -> Result<Self> {
+        #[cfg(not(test))]
+        let most = MAX_WORK;
+        #[cfg(test)]
+        let most = TEST_WORK.with(std::cell::Cell::get);
+        let most = data.len().saturating_mul(WORK_RATIO).saturating_add(most);
         let mut file = Self {
             data,
             entries: HashMap::new(),
             trailer: Dict::default(),
             cache: Default::default(),
             streams: Default::default(),
-            work: Default::default(),
+            work: Arc::new(Work { most, ..Work::default() }),
             crypt: None,
             builtins: Default::default(),
             leaves: Default::default(),
@@ -799,7 +905,9 @@ impl Contents {
         if damaged {
             // Without what a cross-reference stream over the limits says.
             file.meter.over = Default::default();
-            file.reconstruct()?;
+            let done = file.work.done.load(std::sync::atomic::Ordering::Relaxed).into();
+            file.work = Arc::new(Work { most, done, over: Default::default() });
+            file.reconstruct().map_err(|error| file.within_limits().err().unwrap_or(error))?;
         }
         file.within_limits()?;
         file.decide_encryption(damaged)?;
@@ -817,6 +925,12 @@ impl Contents {
     /// /Encrypt and /ID count from any, the newest first. A file's objects
     /// are all encrypted or none is.
     fn see_trailer(&mut self, older: &Dict) {
+        // Looked through for each of many sections; beyond the limit the
+        // file is refused.
+        let entries = self.trailer.0.len().saturating_add(older.0.len());
+        if self.work.take(entries.saturating_mul(ENTRY_WORK)).is_err() {
+            return;
+        }
         for key in [&b"Encrypt"[..], b"ID"] {
             if let (None | Some(Obj::Null), Some(value)) = (self.trailer.get(key), older.get(key)) {
                 let value = value.clone();
@@ -850,7 +964,7 @@ impl Contents {
             if count == MAX_WORDS {
                 return damaged;
             }
-            let lexer = Lexer { data: &self.data[..self.data.len().min(at + MAX_DIRECT)], pos: at };
+            let lexer = Lexer { data: &self.data[..self.data.len().min(at + MAX_DIRECT)], pos: at, work: &self.work };
             let value = Parser { lexer, file: None, source: None, meter: &self.meter, crypt: None }.object();
             let counts = match &value {
                 Ok(Obj::Ref(..) | Obj::Dict(_)) if damaged => true,
@@ -899,34 +1013,25 @@ impl Contents {
     /// An error when a compressed stream of the file was not read for its
     /// size, perhaps behind something that then counted as missing.
     pub(crate) fn within_limits(&self) -> Result<()> {
-        self.meter.over.get().map_or(Ok(()), |error| Err(error.clone()))?;
+        self.work.over.get().or(self.meter.over.get()).map_or(Ok(()), |error| Err(error.clone()))?;
         self.crypt.as_ref().map_or(Ok(()), Crypt::within_limits)
     }
 
     /// Unpacks a cross-reference or object stream.
     fn structure(&self, dict: &Dict, raw: &Raw, file: Option<&Contents>) -> Result<Vec<u8>> {
-        let work = &|bytes| self.take_work(bytes);
-        let data = decode_within(dict, raw.data()?, file, MAX_STRUCTURE, work).map_err(|error| if error == TOO_LONG { STRUCTURE_TOO_LONG } else { error });
-        if data == Err(STRUCTURE_TOO_LONG) {
-            let _ = self.meter.over.set(STRUCTURE_TOO_LONG);
-        }
-        data
+        let data = decode_within(dict, raw.data()?, file, MAX_STRUCTURE, Some((&self.work, STRUCTURE_WORK)));
+        data.map_err(|error| if error == TOO_LONG { self.work.fail(STRUCTURE_TOO_LONG) } else { error })
     }
 
-    /// Counts bytes that are unpacked, before and after: gives how many
-    /// more there may be.
-    pub(crate) fn take_work(&self, bytes: usize) -> Result<usize> {
-        let most = self.data.len().saturating_mul(WORK_RATIO).saturating_add(MAX_WORK);
-        let done = self.work.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed).saturating_add(bytes);
-        most.checked_sub(done).ok_or_else(|| {
-            let _ = self.meter.over.set(TOO_MUCH_WORK);
-            TOO_MUCH_WORK
-        })
+    /// Before a dictionary is looked through, which can be a long one that
+    /// many objects name.
+    pub(crate) fn take_entries(&self, dict: &Dict) -> Result<()> {
+        self.work.take(dict.0.len().saturating_add(8).saturating_mul(ENTRY_WORK)).map(|_| ())
     }
 
     /// Before this many glyph names of a font's dictionaries are read.
     pub(crate) fn take_names(&self, count: usize) -> Result<()> {
-        self.take_work(count.saturating_mul(NAME_WORK)).map(|_| ())
+        self.work.take(count.saturating_mul(NAME_WORK)).map(|_| ())
     }
 
     /// The encoding that `read` finds in a font program, read once for all
@@ -936,10 +1041,9 @@ impl Contents {
         if let Some(known) = number.and_then(|number| self.builtins.lock().unwrap().get(&number).cloned()) {
             return known;
         }
-        let work = &|bytes: usize| self.take_work(bytes.saturating_mul(FONT_WORK)).map(|left| left / FONT_WORK);
-        let program = decode_within(dict, raw.data().ok()?, Some(self), inflate::limit(raw.len()).min(MAX_FONT), work);
+        let program = decode_within(dict, raw.data().ok()?, Some(self), inflate::limit(raw.len()).min(MAX_FONT), Some((&self.work, FONT_WORK)));
         if program == Err(TOO_LONG) {
-            let _ = self.meter.over.set(TOO_LONG);
+            self.work.fail(TOO_LONG);
         }
         let encoding = program.ok().map(|program| Arc::new(read(&program)));
         let names = encoding.as_deref().map_or(0, |names| names.iter().map(|name| 16 + name.as_ref().map_or(0, |name| name.len() + ALLOCATION)).sum());
@@ -963,13 +1067,14 @@ impl Contents {
             _ => 0,
         };
         let (count, first) = (integer(b"N"), integer(b"First"));
-        let mut lexer = Lexer { data: &data, pos: 0 };
+        let mut lexer = Lexer { data: &data, pos: 0, work: &self.work };
         let mut starts = Vec::new();
         while starts.len() < count {
             let Ok(Token::Obj(Obj::Int(_))) = lexer.token() else { break };
             let Ok(Token::Obj(Obj::Int(relative))) = lexer.token() else { break };
             starts.push(first.saturating_add(usize::try_from(relative).unwrap_or(usize::MAX)));
         }
+        let size = data.len() + starts.capacity() * std::mem::size_of::<usize>();
         let stream = Arc::new(ObjectStream { data, starts });
         let mut kept = self.streams.lock().unwrap();
         let budget = &self.meter.budget;
@@ -987,10 +1092,10 @@ impl Contents {
     }
 
     fn read_xref(&mut self) -> Result<()> {
-        let data = self.data.clone();
+        let (data, work) = (self.data.clone(), self.work.clone());
         let tail_start = data.len().saturating_sub(1024);
         let at = rfind(&data[tail_start..], b"startxref").ok_or(ReadError("no startxref"))? + tail_start;
-        let mut lexer = Lexer { data: &data, pos: at + 9 };
+        let mut lexer = Lexer { data: &data, pos: at + 9, work: &work };
         let Token::Obj(Obj::Int(mut offset)) = lexer.token()? else {
             return Err(ReadError("bad startxref"));
         };
@@ -1030,12 +1135,12 @@ impl Contents {
     }
 
     fn read_entries(&mut self, offset: usize) -> Result<Dict> {
-        let data = self.data.clone();
+        let (data, work) = (self.data.clone(), self.work.clone());
         if offset >= data.len() {
             return Err(ReadError("bad xref offset"));
         }
-        let mut lexer = Lexer { data: &data, pos: offset };
-        lexer.skip_white();
+        let mut lexer = Lexer { data: &data, pos: offset, work: &work };
+        lexer.skip()?;
         if data[lexer.pos..].starts_with(b"xref") {
             lexer.pos += 4;
             loop {
@@ -1047,6 +1152,7 @@ impl Contents {
                             return Err(ReadError("bad xref subsection"));
                         };
                         for number in start..start.saturating_add(count) {
+                            work.take(VALUE_WORK)?;
                             let Token::Obj(Obj::Int(position)) = lexer.token()? else {
                                 return Err(ReadError("bad xref entry"));
                             };
@@ -1100,6 +1206,7 @@ impl Contents {
                 let [start, count] = pair else { break };
                 for number in *start..start.saturating_add(*count) {
                     let Some(entry) = rows.next() else { break };
+                    work.take(ENTRY_WORK)?;
                     if self.entries.len() >= MAX_ENTRIES.min(data.len() + SPARE_ENTRIES) {
                         return Err(ReadError("too many objects"));
                     }
@@ -1128,8 +1235,10 @@ impl Contents {
     /// xpdf's constructXRef: every "n g obj" in the file, and the last
     /// trailer dictionary or the catalog found.
     fn reconstruct(&mut self) -> Result<()> {
-        let data = self.data.clone();
+        let (data, work) = (self.data.clone(), self.work.clone());
         self.entries.clear();
+        // Two searches through the file.
+        work.take(data.len().saturating_mul(2))?;
         let mut position = 0;
         let mut root = None;
         while let Some(at) = find(&data[position..], b" obj") {
@@ -1165,7 +1274,7 @@ impl Contents {
         for index in 0..MAX_TRAILERS {
             let Some(at) = rfind(&data[..end], b"trailer") else { break };
             end = at;
-            let mut parser = Parser { lexer: Lexer { data: &data, pos: at + 7 }, file: None, source: None, meter: &self.meter, crypt: None };
+            let mut parser = Parser { lexer: Lexer { data: &data, pos: at + 7, work: &work }, file: None, source: None, meter: &self.meter, crypt: None };
             if let Ok(Obj::Dict(dict)) = parser.object() {
                 if index == 0 {
                     self.trailer = (*dict).clone();
@@ -1211,11 +1320,13 @@ impl Contents {
         if let Some(cached) = self.cache.lock().unwrap().get(&number) {
             return Ok(cached.clone());
         }
+        // Not one more token for each object of a file that is refused.
+        self.within_limits()?;
         let _level = Level::enter()?;
         let object = match self.entries.get(&number) {
             None | Some(Entry::Offset(0)) => Obj::Null,
             Some(&Entry::Offset(offset)) => {
-                let mut parser = Parser { lexer: Lexer { data: &self.data, pos: offset }, file: Some(self), source: Some(&self.data), meter: &self.meter, crypt: None };
+                let mut parser = Parser { lexer: Lexer { data: &self.data, pos: offset, work: &self.work }, file: Some(self), source: Some(&self.data), meter: &self.meter, crypt: None };
                 let _number = parser.lexer.token()?;
                 let generation = match parser.lexer.token()? {
                     Token::Obj(Obj::Int(generation)) => generation as u16,
@@ -1231,7 +1342,7 @@ impl Contents {
             Some(&Entry::Compressed { stream, index }) => {
                 let stream = self.object_stream(stream)?;
                 let start = *stream.starts.get(index as usize).ok_or(ReadError("object not in its stream"))?;
-                let mut parser = Parser { lexer: Lexer { data: &stream.data, pos: start.min(stream.data.len()) }, file: Some(self), source: None, meter: &self.meter, crypt: None };
+                let mut parser = Parser { lexer: Lexer { data: &stream.data, pos: start.min(stream.data.len()), work: &self.work }, file: Some(self), source: None, meter: &self.meter, crypt: None };
                 parser.object()?
             }
         };
@@ -1286,6 +1397,7 @@ impl Contents {
         };
         let resolved = self.resolve(node)?;
         let (Obj::Dict(dict) | Obj::Stream(dict, _)) = &resolved else { return Ok(()) };
+        self.take_entries(dict)?;
         let rect = |key: &[u8]| -> Option<[f64; 4]> {
             match self.resolved(dict, key)? {
                 Obj::Array(items) if items.len() == 4 => {
@@ -1387,8 +1499,11 @@ impl Contents {
         }
         let node = self.resolve(node).ok()?;
         let dict = node.dict()?;
+        // A node can name itself, and a long array many times.
+        self.take_entries(dict).ok()?;
         if let Some(Obj::Array(names)) = self.resolved(dict, b"Names") {
             seen.1 += names.len() / 2;
+            self.work.take(names.len().saturating_mul(ENTRY_WORK)).ok()?;
             for pair in names.chunks(2) {
                 if let [Obj::Str(key), value] = pair {
                     if key.as_ref() == name {
@@ -1419,30 +1534,29 @@ struct Inherited {
 /// PNG and TIFF predictors), ASCIIHexDecode and ASCII85Decode.
 #[cfg(test)]
 pub(crate) fn decode_stream(dict: &Dict, raw: &[u8], file: Option<&Contents>) -> Result<Vec<u8>> {
-    decode_within(dict, raw.into(), file, inflate::limit(raw.len()), &|_| Ok(usize::MAX))
+    decode_within(dict, raw.into(), file, inflate::limit(raw.len()), None)
 }
 
 /// The same; an error for more than `most` bytes, or than inflate::limit.
 /// The bytes count for the file's total.
 pub(crate) fn decode_up_to(dict: &Dict, raw: &Raw, file: Option<&Contents>, most: usize) -> Result<Vec<u8>> {
-    let work = &|bytes| file.map_or(Ok(usize::MAX), |file| file.take_work(bytes));
-    let data = decode_within(dict, raw.data()?, file, inflate::limit(raw.len()).min(most), work);
+    let data = decode_within(dict, raw.data()?, file, inflate::limit(raw.len()).min(most), file.map(|file| (&*file.work, 1)));
     if let (Some(file), Err(TOO_LONG)) = (file, &data) {
-        let _ = file.meter.over.set(TOO_LONG);
+        file.work.fail(TOO_LONG);
     }
     data
 }
 
-/// Decodes a stream; no step may give more than `most` bytes. `work` is
-/// told of the bytes read and of those each step gives, and gives how many
-/// more there may be.
-fn decode_within(
-    dict: &Dict,
-    raw: std::borrow::Cow<'_, [u8]>,
-    file: Option<&Contents>,
-    most: usize,
-    work: &dyn Fn(usize) -> Result<usize>,
-) -> Result<Vec<u8>> {
+/// Decodes a stream; no step may give more than `most` bytes. `count`: the
+/// file's work, and what a byte counts for it.
+fn decode_within(dict: &Dict, raw: std::borrow::Cow<'_, [u8]>, file: Option<&Contents>, most: usize, count: Option<(&Work, usize)>) -> Result<Vec<u8>> {
+    // How many bytes more there may be.
+    let take = |bytes: usize| count.map_or(Ok(usize::MAX), |(work, factor)| work.take(bytes.saturating_mul(factor)).map(|left| left / factor));
+    let entries = |dict: &Dict| count.map_or(Ok(0), |(work, _)| work.take(dict.0.len().saturating_add(8).saturating_mul(ENTRY_WORK)));
+    // The bytes read, copied if they were encrypted; then those of each
+    // step, before the next one.
+    let mut left = take(raw.len())?;
+    entries(dict)?;
     let resolve = |object: &Obj| match file {
         Some(file) => file.resolve(object).unwrap_or(Obj::Null),
         None => object.clone(),
@@ -1458,7 +1572,6 @@ fn decode_within(
         Some(Obj::Array(items)) => items.iter().take(filters.len()).map(resolve).collect(),
         Some(other) => vec![other],
     };
-    let mut left = work(raw.len())?;
     let mut data = raw.into_owned();
     for (index, filter) in filters.iter().enumerate() {
         let Obj::Name(name) = filter else {
@@ -1469,11 +1582,16 @@ fn decode_within(
                 let inflated = inflate::inflate_zlib(&data, true, most.min(left)).map_err(|error| match error {
                     // More than the file may still have: counted, that is
                     // the error.
-                    inflate::InflateError::TooLong => work(most.min(left).saturating_add(1)).err().unwrap_or(TOO_LONG),
+                    inflate::InflateError::TooLong => take(most.min(left).saturating_add(1)).err().unwrap_or(TOO_LONG),
                     inflate::InflateError::Damaged => ReadError("bad flate data"),
                 })?;
                 match parameters.get(index) {
-                    Some(Obj::Dict(parameters)) => predict(inflated, parameters)?,
+                    Some(Obj::Dict(parameters)) => {
+                        // The predictor can refuse them.
+                        take(inflated.len())?;
+                        entries(parameters)?;
+                        predict(inflated, parameters)?
+                    }
                     _ => inflated,
                 }
             }
@@ -1489,10 +1607,10 @@ fn decode_within(
             b"ASCII85Decode" | b"A85" => ascii85(&data),
             _ => return Err(ReadError("unsupported filter")),
         };
+        left = take(data.len())?;
         if data.len() > most {
             return Err(TOO_LONG);
         }
-        left = work(data.len())?;
     }
     Ok(data)
 }

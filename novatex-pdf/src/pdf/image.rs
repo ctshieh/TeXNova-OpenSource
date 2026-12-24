@@ -348,9 +348,12 @@ fn read_pdf(
     let count = pages.len();
     let index = match page_name {
         Some(name) => {
-            let reference = file.find_dest_page(name);
-            file.within_limits().map_err(|error| format!("PDF inclusion: {}", error.0))?;
-            let reference = reference.ok_or_else(|| format!("PDF inclusion: invalid destination <{}>", String::from_utf8_lossy(name)))?;
+            let reference = file
+                .find_dest_page(name)
+                .ok_or_else(|| match file.within_limits() {
+                    Err(error) => format!("PDF inclusion: {}", error.0),
+                    Ok(()) => format!("PDF inclusion: invalid destination <{}>", String::from_utf8_lossy(name)),
+                })?;
             pages.iter().position(|page| page.reference == reference).ok_or_else(|| {
                 format!("PDF inclusion: destination is not a page <{}>", String::from_utf8_lossy(name))
             })?
@@ -374,9 +377,10 @@ fn read_pdf(
     let mut fonts: Vec<super::epdf_font::ReplacedFont> = Vec::new();
     if let Some(Ok(Obj::Dict(resources))) = selected.resources.as_ref().map(|resources| file.resolve(resources)) {
         if let Some(Ok(Obj::Dict(entries))) = resources.get(b"Font").map(|fonts| file.resolve(fonts)) {
+            let mut seen = std::collections::HashSet::new();
             for (_, value) in &entries.0 {
                 let &Obj::Ref(number, _) = value else { continue };
-                if fonts.iter().any(|font| font.object == number) {
+                if !seen.insert(number) {
                     continue;
                 }
                 if let Some(font) = super::epdf_font::replaced_font(&file, number, font_lookup) {
@@ -1058,7 +1062,7 @@ fn write_pdf_page(
     head.extend_from_slice(
         format!("/BBox [{} {} {} {}]\n", real(rect[0]), real(rect[1]), real(rect[2]), real(rect[3])).as_bytes(),
     );
-    let mut refer_numbers: Vec<(u32, usize)> = Vec::new();
+    let mut refer_numbers: HashMap<u32, usize> = HashMap::new();
     let mut write = |object: &Obj, out: &mut Vec<u8>, pdf: &mut Pdf, imports: &mut Imports| {
         let mut refs = Vec::new();
         reader::write_object(object, &mut Vec::new(), &mut |number, _| {
@@ -1067,10 +1071,10 @@ fn write_pdf_page(
         });
         for number in refs {
             let new = imports.refer(pdf, file, number);
-            refer_numbers.push((number, new));
+            refer_numbers.insert(number, new);
         }
         reader::write_object(object, out, &mut |number, _| {
-            refer_numbers.iter().find(|(old, _)| *old == number).map_or(0, |(_, new)| *new)
+            refer_numbers.get(&number).copied().unwrap_or(0)
         });
     };
     if let Some(group) = page.dict.get(b"Group") {
