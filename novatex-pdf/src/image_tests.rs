@@ -136,7 +136,7 @@ fn a_png_that_lies_about_its_size_is_refused() {
         assert!(message(&png((20_000, 20_000), 8, 2, interlace, srgb, &data)).contains("Not enough image data"));
     }
     let over = png((60_000, 60_000), 8, 2, 0, srgb, &vec![0; 11_000_000]);
-    assert!(message(&over).ends_with("unpacks to too much data (image object 1)"));
+    assert!(message(&over).ends_with("unpacks to too much data: ./a.png (image object 1)"));
     // One bit a pixel becomes 16 with a transparent color.
     assert!(message(&png((60_000, 60_000), 1, 0, 0, &[(b"tRNS", &[0, 1])], &data)).contains("Not enough image data"));
     for (size, depth, color, interlace) in [((0, 1), 8, 0, 0), ((1, 1_000_001), 8, 0, 0), ((1 << 31, 1), 8, 0, 0), ((1, 1), 0, 0, 0), ((1, 1), 255, 0, 0), ((1, 1), 4, 2, 0), ((1, 1), 8, 5, 0), ((1, 1), 8, 3, 0), ((1, 1), 8, 0, 2)] {
@@ -243,7 +243,7 @@ fn large_files() {
     let file = page_file(stream("/Filter [/FlateDecode /FlateDecode]", &zlib(&miniz_oxide::deflate::compress_to_vec_zlib(&map, 1))), 1);
     println!("bomb: {} bytes", file.len());
     let (code, fields) = timed("bomb", image_job(false, &file, "./a.pdf")).unwrap_err();
-    assert!(code == 9 && fields[0].contains("unpacks to too much data (image object 1)"), "{fields:?}");
+    assert!(code == 9 && fields[0].contains("unpacks to too much data: ./a.pdf (image object 1)"), "{fields:?}");
     // A predictor's row of 10^9 bytes.
     let parms = "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 1000000000 >>";
     timed("columns", image_job(false, &page_file(stream(parms, &zlib(&[2; 100])), 1), "./a.pdf")).unwrap_err();
@@ -636,6 +636,21 @@ fn pages_of_an_encrypted_file_that_share_a_stream() {
         let pdf = job(&file(name, false)).pdf();
         assert!(pdf.len() > 40 * (long.len() - 100), "{name}: {}", pdf.len());
     }
+    // An array of contents is unpacked for each page: with more of them
+    // than the total allows, the error names the file and the picture.
+    crate::pdf::reader::TEST_WORK.with(|work| work.set(1 << 20));
+    let mut arrays = file("plain", false);
+    let (one, array) = (b"/Type /Page /Parent 2 0 R /Contents 1000 0 R", b"/Type /Page/Parent 2 0 R /Contents[1000 0 R]");
+    for at in 0..arrays.len() - one.len() {
+        if arrays[at..].starts_with(one) {
+            // The offsets stay.
+            arrays[at..at + one.len()].copy_from_slice(array);
+        }
+    }
+    let (code, message) = error(&job(&arrays));
+    let place = message.strip_prefix("PDF inclusion: the file's streams unpack to too much data: ./a.pdf (image object ").and_then(|rest| rest.strip_suffix(')'));
+    assert!(code == 9 && place.is_some_and(|object| (2..=40).contains(&object.parse().unwrap())), "{code} {message}");
+    crate::pdf::reader::TEST_WORK.with(|work| work.set(1 << 32));
     // Different numbers for the one place count each time.
     let (code, message) = error(&job(&file("aes-128", true)));
     assert!(code == 9 && message.contains("encrypted data takes too long to read"), "{code} {message}");
@@ -1045,6 +1060,9 @@ fn work_is_counted_when_it_is_done() {
         let reply = job.run().pop().unwrap();
         let time = start.elapsed();
         println!("{what}: {time:?}");
+        if let Err((_, fields)) = &reply {
+            assert!(!fields[0].contains(" too ") || fields[0].contains("data: "), "{what}: {fields:?}");
+        }
         match (reply, expected) {
             (Ok(_), Ok(())) => {}
             (Err((9, fields)), Err(text)) if fields[0].contains(text) => {}

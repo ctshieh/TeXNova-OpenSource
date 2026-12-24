@@ -163,3 +163,16 @@ filters of single streams, /EncryptMetadata false) and V 5 with R 5 and 6
 - A stream with more than 16 filters is an error, encrypted or not.
 - Only the empty user password counts: a file whose owner password is empty
   but whose user password is not is refused, as by pdfTeX.
+
+## 6. Errors of pictures that are over a limit
+
+In every minor version. An ERROR 9 for a limit of this back end, of which
+pdfTeX has no message, names the file as OBJECT 3 gave it. Its text is
+
+    <what>: <file name>                       in OBJECT 3
+    <what>: <file name> (image object <n>)    in RENDER
+
+`<what>` has the word "too" ("too much data", "too many filters", "too much
+memory", "too long to read", "page tree too large"). Control characters in
+the name are spaces, and bytes that are not UTF-8 are U+FFFD. The texts of
+other errors are what they were.

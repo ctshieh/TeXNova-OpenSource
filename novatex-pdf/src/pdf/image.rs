@@ -40,6 +40,8 @@ pub(crate) struct Image {
     pub(crate) form_name: bool,
     /// NTPF 1.5: a PDF page's form has a /Matrix also without /Rotate.
     pub(crate) always_matrix: bool,
+    /// The file name OBJECT 3 gives, for errors.
+    pub(crate) path: Vec<u8>,
 }
 
 impl PartialEq for Image {
@@ -135,10 +137,36 @@ pub(crate) fn read_image(
     } else {
         return Err("unknown type of image".to_owned());
     };
-    match kind {
+    let image = match kind {
         b'p' => read_png(data, colorspace),
         b'j' => read_jpeg(data, colorspace),
         _ => read_pdf(data, page, page_name, colorspace, page_box, font_lookup, files),
+    };
+    match image {
+        Ok(image) => Ok(Image { path: name.to_vec(), ..image }),
+        Err(text) if is_limit(&text) => Err(with_path(&text, name)),
+        Err(text) => Err(text),
+    }
+}
+
+/// Whether an image's error is a limit of this program, of which pdfTeX has
+/// no message: all of them say that something is too much, many, long, ....
+fn is_limit(text: &str) -> bool {
+    text.contains(" too ")
+}
+
+/// NTPF 1.7: the producer can say which file it is.
+fn with_path(text: &str, path: &[u8]) -> String {
+    let path: String = String::from_utf8_lossy(path).chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    format!("{text}: {path}")
+}
+
+/// An error in writing the image, in RENDER; a limit with the file and the
+/// object's number.
+pub(crate) fn located(error: PdfError, image: &Image, object: impl std::fmt::Display) -> PdfError {
+    match error {
+        PdfError::Image(text) if is_limit(&text) => PdfError::Image(format!("{} (image object {object})", with_path(&text, &image.path))),
+        error => error,
     }
 }
 
@@ -206,6 +234,7 @@ fn read_png(data: Arc<[u8]>, colorspace: i32) -> Result<Image, String> {
         suppress: None,
         form_name: false,
         always_matrix: false,
+        path: Vec::new(),
         kind: ImageKind::Png(info),
         data,
     })
@@ -281,6 +310,7 @@ fn read_jpeg(data: Arc<[u8]>, colorspace: i32) -> Result<Image, String> {
                     suppress: None,
                     form_name: false,
                     always_matrix: false,
+                    path: Vec::new(),
                     kind: ImageKind::Jpeg { bits, components },
                     data,
                 });
@@ -407,6 +437,7 @@ fn read_pdf(
         suppress: None,
         form_name: false,
         always_matrix: false,
+        path: Vec::new(),
         kind: ImageKind::Pdf(PdfImage {
             file: Arc::new(file),
             page: index + 1,

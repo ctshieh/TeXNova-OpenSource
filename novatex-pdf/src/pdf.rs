@@ -740,7 +740,7 @@ fn write_pages(
                 }
                 Some((group, source)) if source != 0 && !pdf.is_written(group) => {
                     if let Some(PdfObject::Image { image, .. }) = settings.object(source as i32) {
-                        image::write_page_group(&mut pdf, &mut imports, group, image)?;
+                        image::write_page_group(&mut pdf, &mut imports, group, image).map_err(|error| image::located(error, image, source))?;
                     }
                 }
                 _ => {}
@@ -1443,11 +1443,8 @@ impl XObjects<'_> {
                     if let Some(numbers) = document.numbering.as_ref().and_then(|numbering| numbering.image_objects.get(&object)) {
                         pdf.preset.extend(numbers);
                     }
-                    image::write_image(pdf, self.imports, object as usize, image, attr, document.image_options).map_err(|error| match error {
-                        // A limit: the producer can show which picture.
-                        PdfError::Image(text) if text.contains("unpack") => PdfError::Image(format!("{text} (image object {object})")),
-                        error => error,
-                    })?;
+                    image::write_image(pdf, self.imports, object as usize, image, attr, document.image_options)
+                        .map_err(|error| image::located(error, image, object))?;
                     let spare: Vec<usize> = pdf.preset.drain(..).collect();
                     pdf.spare.extend(spare);
                 }
