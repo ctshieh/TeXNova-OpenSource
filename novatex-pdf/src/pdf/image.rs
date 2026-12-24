@@ -96,8 +96,8 @@ pub(crate) struct PngInfo {
     /// copy test).
     blocks_copy: bool,
     idat: Vec<(usize, usize)>,
-    /// An IEND chunk ends the file.
-    ended: bool,
+    /// Where the IEND chunk is, if there is one.
+    end: Option<usize>,
 }
 
 impl ImageKind {
@@ -205,7 +205,7 @@ fn read_png(data: Arc<[u8]>, colorspace: i32) -> Result<Image, String> {
             }
             b"IDAT" => info.idat.push((at + 8, length)),
             b"IEND" => {
-                info.ended = true;
+                info.end = Some(at);
                 break;
             }
             _ => {}
@@ -657,6 +657,11 @@ fn write_png(
         }
     };
     head.extend_from_slice(b"/Type /XObject\n/Subtype /Image\n");
+    // What the program reads of the file to its end: libpng the last IDAT
+    // with its CRC, XeTeX's driver IEND with its own as well. Whether a CRC
+    // is right is not looked at.
+    let read = if options.compress { info.end.map(|at| at + 12) } else { info.idat.last().map(|&(at, length)| at + length + 4) };
+    let whole = read.is_some_and(|end| end <= image.data.len());
     let has_trns = info.transparency.is_some();
     let mut copy = !has_trns;
     if info.bit_depth == 16 && !options.hicolor {
@@ -679,8 +684,11 @@ fn write_png(
         && !info.blocks_copy
     {
         // copy_png: the IDAT data with a PNG predictor. It reads chunks up to
-        // IEND, which XeTeX's driver does not.
-        if !info.ended && !options.compress {
+        // the name of IEND.
+        if options.compress && !whole {
+            return Err(PdfError::Image("libpng: internal error".to_owned()));
+        }
+        if info.end.is_none() {
             return Err(PdfError::Image("writepng: reading chunk type failed".to_owned()));
         }
         head.extend_from_slice(
@@ -709,6 +717,9 @@ fn write_png(
     // Decode with libpng's transformations: tRNS to alpha, 16 bits to 8
     // without \pdfimagehicolor, interlace handling. Gamma is applied only
     // with \pdfimageapplygamma.
+    if !whole {
+        return Err(PdfError::Image("libpng: internal error".to_owned()));
+    }
     let mut idat = Vec::new();
     for &(start, length) in &info.idat {
         idat.extend_from_slice(&image.data[start..start + length]);

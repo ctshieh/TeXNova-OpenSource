@@ -1105,7 +1105,7 @@ fn an_error_names_the_damaged_picture_of_two() {
     // Found when the picture is written.
     let cut = page(b"<< /Length 3 >>\nstream\n0 g".to_vec());
     let pixel = png((1, 1), 8, 2, 0, &[], &zlib(&[0; 4]));
-    // pdfTeX copies chunks up to IEND, XeTeX's driver needs none.
+    // pdfTeX's text where it copies chunks up to IEND.
     const UNENDED: &str = "writepng: reading chunk type failed";
     let damaged: [(&[u8], &str, &str); 6] = [
         (&cut, "b\u{7}\u{fc}.pdf", "missing endstream"),
@@ -1117,9 +1117,7 @@ fn an_error_names_the_damaged_picture_of_two() {
     ];
     for xetex in [false, true] {
         for (data, name, what) in damaged {
-            if xetex && what == UNENDED {
-                continue;
-            }
+            let what = if xetex && what == UNENDED { "libpng: internal error" } else { what };
             for bad in [1, 2] {
                 let mut job = Job::new(4);
                 job.blob(4, &whole).blob(5, data);
@@ -1148,4 +1146,71 @@ fn an_error_names_the_damaged_picture_of_two() {
     let font = crate::ntpf_tests::mapped_image_job(&fonts_at_one_place(1, 1, &stream("", b"a"), "", ""), b"");
     let (code, text) = error(&font);
     assert_eq!((code, text.as_str()), (9, "invalid Type 1 font file: included.pdf (image object 1)"));
+}
+
+/// A PNG without its last part, for each program as the program itself: what
+/// is cut off the end, and whether pdfTeX and XeTeX's driver still take it.
+/// A chunk is 4 bytes of length, 4 of name, its data and 4 of CRC.
+fn cut_pngs() -> [(usize, [bool; 2], [bool; 2]); 6] {
+    // (bytes cut, [copied, decoded] in pdfTeX mode, the same in XeTeX mode)
+    [
+        (0, [true, true], [true, true]),
+        // The CRC of IEND, or a part of it.
+        (1, [true, true], [false, false]),
+        (4, [true, true], [false, false]),
+        // IEND, and then the CRC of IDAT.
+        (12, [false, true], [false, false]),
+        (13, [false, false], [false, false]),
+        (16, [false, false], [false, false]),
+    ]
+}
+
+#[test]
+fn a_png_that_is_cut_off_is_refused() {
+    let srgb: &[(&[u8; 4], &[u8])] = &[(b"sRGB", b"\0")];
+    let kinds = [png((1, 1), 8, 2, 0, &[], &zlib(&[0; 4])), png((1, 1), 8, 2, 0, srgb, &zlib(&[0; 4]))];
+    for (cut, pdftex, xetex) in cut_pngs() {
+        for (is_xetex, taken) in [(false, pdftex), (true, xetex)] {
+            for (file, taken) in kinds.iter().zip(taken) {
+                let reply = image_job(is_xetex, &file[..file.len() - cut], "./a.png").run().pop().unwrap();
+                assert_eq!(reply.is_ok(), taken, "{cut} {is_xetex}: {reply:?}");
+            }
+        }
+    }
+}
+
+/// The table of the test above is what the programs do.
+#[test]
+#[ignore = "needs TeX Live"]
+fn a_png_that_is_cut_off_as_tex_live() {
+    let crc = |data: &[u8]| {
+        !data.iter().fold(!0u32, |crc, byte| (0..8).fold(crc ^ u32::from(*byte), |crc, _| if crc & 1 == 1 { crc >> 1 ^ 0xEDB8_8320 } else { crc >> 1 }))
+    };
+    // `png` leaves the CRCs empty.
+    let checked = |mut file: Vec<u8>| {
+        let mut at = 8;
+        while at < file.len() {
+            let end = at + 8 + u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+            let sum = crc(&file[at + 4..end]);
+            file[end..end + 4].copy_from_slice(&sum.to_be_bytes());
+            at = end + 4;
+        }
+        file
+    };
+    let srgb: &[(&[u8; 4], &[u8])] = &[(b"sRGB", b"\0")];
+    let kinds = [png((1, 1), 8, 2, 0, &[], &zlib(&[0; 4])), png((1, 1), 8, 2, 0, srgb, &zlib(&[0; 4]))].map(checked);
+    let dir = std::env::temp_dir().join(format!("novatex-pdf-cut-png-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("p.tex"), "\\pdfximage{a.png}\\shipout\\hbox{\\pdfrefximage\\pdflastximage}\\end").unwrap();
+    std::fs::write(dir.join("x.tex"), "\\shipout\\hbox{\\XeTeXpicfile \"a.png\" }\\end").unwrap();
+    let run = |program: &str, args: &[&str]| std::process::Command::new(program).args(args).current_dir(&dir).output().unwrap().status.success();
+    for (cut, pdftex, xetex) in cut_pngs() {
+        for (index, file) in kinds.iter().enumerate() {
+            std::fs::write(dir.join("a.png"), &file[..file.len() - cut]).unwrap();
+            assert_eq!(run("pdftex", &["-interaction=batchmode", "p.tex"]), pdftex[index], "pdftex {cut} {index}");
+            assert!(run("xetex", &["-no-pdf", "-interaction=batchmode", "x.tex"]), "xetex {cut} {index}");
+            assert_eq!(run("xdvipdfmx", &["-q", "x.xdv"]), xetex[index], "xdvipdfmx {cut} {index}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

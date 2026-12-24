@@ -177,8 +177,11 @@ by the file name and the number of its OBJECT 3:
   are U+FFFD. A name can have ": " or "(image object" in it: read the number
   from the end, and the name from the producer's own list.
 - `<what>` has the word "too" for a limit of this back end, of which pdfTeX
-  has no message, and for no other error: "too much data", "too many
-  filters", "too much memory", "too long to read", "page tree too large".
+  has no message: "too much data", "too many filters", "too much memory",
+  "too long to read", "page tree too large". No other text has the word,
+  but two quote the page name that OBJECT 3 asked for, as it was sent, so
+  with any word or control character: "PDF inclusion: invalid destination
+  <...>" and "PDF inclusion: destination is not a page <...>".
 
 ## 7. Type 1 fonts
 
