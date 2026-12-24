@@ -129,6 +129,8 @@ struct Job {
 #[derive(Default)]
 pub struct Server {
     blobs: HashMap<u32, Arc<[u8]>>,
+    /// What `font_blob` made of a blob, for all the fonts that name it.
+    font_blobs: std::cell::RefCell<HashMap<(u32, FontBlob), Arc<[u8]>>>,
     job: Job,
     /// The blob ids of the glyph lists last installed.
     glyph_lists: Option<Vec<u32>>,
@@ -145,6 +147,13 @@ pub struct Server {
 /// sends the same fonts on every keystroke, and parsing them took most of
 /// a CJK page's render. The blobs are held, so their addresses name them.
 type Programs = HashMap<(usize, usize), (Arc<[u8]>, Option<Arc<[u8]>>, Arc<pdf::Type1Program>)>;
+
+/// What a font's blob is.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum FontBlob {
+    Program,
+    Encoding,
+}
 
 /// What a message asks the caller to do next.
 pub enum Step {
@@ -174,6 +183,28 @@ impl Server {
 
     fn blob(&self, id: u32) -> Result<Arc<[u8]>, Failure> {
         self.blobs.get(&id).cloned().ok_or_else(|| Failure::protocol(format!("unknown blob {id}")))
+    }
+
+    /// A font program as one regular .pfb, or an encoding file as UTF-8:
+    /// made once for a blob, however many fonts name it.
+    fn font_blob(&self, id: u32, kind: FontBlob) -> Result<Arc<[u8]>, Failure> {
+        if let Some(made) = self.font_blobs.borrow().get(&(id, kind)) {
+            return Ok(made.clone());
+        }
+        let blob = self.blob(id)?;
+        let made = match kind {
+            FontBlob::Program => pdf::regular_program(blob),
+            FontBlob::Encoding => encoding_text(blob),
+        };
+        self.font_blobs.borrow_mut().insert((id, kind), made.clone());
+        Ok(made)
+    }
+
+    /// The blob is another now, or none.
+    fn forget_font_blob(&mut self, id: u32) {
+        for kind in [FontBlob::Program, FontBlob::Encoding] {
+            self.font_blobs.get_mut().remove(&(id, kind));
+        }
     }
 
     /// Handles one message.
@@ -206,10 +237,13 @@ impl Server {
                 let id = r.u32()?;
                 let data = r.bytes()?;
                 self.blobs.insert(id, Arc::from(data));
+                self.forget_font_blob(id);
             }
             wire::FORGET => {
                 for _ in 0..r.count()? {
-                    self.blobs.remove(&r.u32()?);
+                    let id = r.u32()?;
+                    self.blobs.remove(&id);
+                    self.forget_font_blob(id);
                 }
             }
             wire::JOB => {
@@ -1039,9 +1073,8 @@ impl Tables {
             let mut r = Reader::new(payload);
             let font = r.u32()?;
             let afm = r.bool()?;
-            let program = pdf::regular_program(server.blob(r.u32()?)?);
-            let text = r.opt(Reader::u32)?.map(|id| server.blob(id)).transpose()?;
-            let text = if afm { text } else { text.map(encoding_text) };
+            let program = server.font_blob(r.u32()?, FontBlob::Program)?;
+            let text = r.opt(Reader::u32)?.map(|id| if afm { server.blob(id) } else { server.font_blob(id, FontBlob::Encoding) }).transpose()?;
             let tfm_name = r.opt(|r| r.str().map(str::to_owned))?;
             let whole = r.bool()?;
             let (no_tounicode, file) = if server.minor >= 3 {
@@ -1060,7 +1093,7 @@ impl Tables {
             let font = r.u32()?;
             let ps_name = r.str()?.to_owned();
             let flags = r.opt(Reader::i32)?;
-            let encoding = r.opt(Reader::u32)?.map(|id| server.blob(id)).transpose()?.map(encoding_text);
+            let encoding = r.opt(Reader::u32)?.map(|id| server.font_blob(id, FontBlob::Encoding)).transpose()?;
             let tfm_name = r.opt(|r| r.str().map(str::to_owned))?;
             let no_tounicode = r.bool()?;
             if !fonts.contains_key(&font) || expands.contains_key(&font) {
@@ -1494,7 +1527,7 @@ fn decode_object<'p>(payload: &'p [u8], server: &Server, files: &Files) -> Resul
                         Ok((ps_name, program, flags, subset))
                     })?
                     .map(|(ps_name, program, flags, subset)| {
-                        Ok::<_, Failure>(Arc::new(pdf::image::MapFont { ps_name, program: pdf::regular_program(server.blob(program)?), flags, subset }))
+                        Ok::<_, Failure>(Arc::new(pdf::image::MapFont { ps_name, program: server.font_blob(program, FontBlob::Program)?, flags, subset }))
                     })
                     .transpose()?;
                 lookups.push((asked, found));
@@ -1814,6 +1847,36 @@ mod tests {
             Step::Reply(..) => Vec::new(),
             Step::Quit => unreachable!(),
         }
+    }
+
+    /// What is made of an irregular font file is made once, not for each
+    /// font, and forgotten with the blob.
+    #[test]
+    fn fonts_share_what_is_made_of_a_file() {
+        let mut server = Server::new();
+        for (kind, payload) in crate::ntpf16_tests::fonts_of_one_pfa().messages {
+            send(&mut server, kind, payload);
+        }
+        let files = |server: &Server| {
+            let Ok(tables) = Tables::decode(server) else { panic!("the job was refused") };
+            let first = &tables.type1[0];
+            assert_eq!(tables.type1.len(), 100);
+            for record in &tables.type1 {
+                assert!(Arc::ptr_eq(&record.program, &first.program) && Arc::ptr_eq(record.text.as_ref().unwrap(), first.text.as_ref().unwrap()));
+            }
+            (first.program.clone(), first.text.clone().unwrap())
+        };
+        let (program, text) = files(&server);
+        assert!(program[0] == 0x80 && std::str::from_utf8(&text).is_ok());
+        assert!(Arc::ptr_eq(&files(&server).0, &program));
+        let mut w = Writer::default();
+        w.u32(10).bytes(b"/E [ /B ] def");
+        send(&mut server, wire::BLOB, w.out);
+        assert_eq!(&files(&server).1[..], b"/E [ /B ] def");
+        let mut w = Writer::default();
+        w.u32(1).u32(9);
+        send(&mut server, wire::FORGET, w.out);
+        assert!(Tables::decode(&server).is_err() && server.font_blobs.borrow().len() == 1);
     }
 
     fn object_text<'a>(pdf: &'a str, number: usize) -> &'a str {

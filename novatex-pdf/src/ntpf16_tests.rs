@@ -1430,6 +1430,20 @@ fn a_program_in_other_parts_is_the_same() {
     }
 }
 
+/// 100 fonts of one .pfa with one encoding in Latin-1: messages up to the
+/// page, for the server's own test that they share what is made of the two.
+pub(crate) fn fonts_of_one_pfa() -> Job {
+    let (clear, private) = made_up_program();
+    let hex: String = eexec(&private, 55665).iter().map(|byte| format!("{byte:02X}")).collect();
+    let mut job = Job::new(6);
+    job.settings(Settings::default());
+    job.blob(9, &[&clear[..], hex.as_bytes(), &b"0".repeat(512), b"\rcleartomark\r"].concat()).blob(10, b"% \xa9\n/E [ /A ] def");
+    for id in 1..=100 {
+        job.font(id, &plain_font(5 * PT), &[0, id]).type1(id, 9, Some(10), Some("made"), false, TYPE1_12);
+    }
+    job
+}
+
 /// A TFM can have characters that the encoding lacks: pdfTeX shows .notdef.
 /// An encoding file can be short and in Latin-1; a glyph's name can have any
 /// character that needs no escape.
