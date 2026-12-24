@@ -416,7 +416,7 @@ mod tests {
 
     /// Converts one reference font and compares it byte for byte;
     /// Ok(false) when the PFB is not installed.
-    fn check(fixture: &str) -> Result<bool, String> {
+    fn check(test: &str, fixture: &str) -> Result<bool, String> {
         let dir = fixture_dir();
         let text = std::fs::read_to_string(dir.join(format!("{fixture}.txt"))).map_err(|e| e.to_string())?;
         let lines: Vec<&str> = text.lines().collect();
@@ -432,7 +432,7 @@ mod tests {
 
         let Some(path) = kpsewhich(&format!("{name}.pfb")).or_else(|| kpsewhich(&format!("{}.pfb", name.to_lowercase())))
         else {
-            crate::ntpf_tests::skipped("t1::matches_xdvipdfmx", &format!("{fixture}: {name}.pfb was not found"));
+            crate::ntpf_tests::skipped(test, &format!("{fixture}: {name}.pfb was not found"));
             return Ok(false);
         };
         let pfb = std::fs::read(path).map_err(|e| e.to_string())?;
@@ -441,7 +441,7 @@ mod tests {
         let encoding = match lines.get(6) {
             Some(enc) => {
                 let Some(path) = kpsewhich(enc) else {
-                    crate::ntpf_tests::skipped("t1::matches_xdvipdfmx", &format!("{fixture}: {enc} was not found"));
+                    crate::ntpf_tests::skipped(test, &format!("{fixture}: {enc} was not found"));
                     return Ok(false);
                 };
                 Some(read_enc(&std::fs::read(path).map_err(|e| e.to_string())?))
@@ -493,7 +493,7 @@ mod tests {
         names
     }
 
-    fn check_all(prefix: &str) {
+    fn check_all(test: &str, prefix: &str) {
         let mut names: Vec<String> = std::fs::read_dir(fixture_dir())
             .unwrap()
             .filter_map(|entry| {
@@ -506,7 +506,7 @@ mod tests {
         assert!(!names.is_empty());
         let mut failures = Vec::new();
         for name in &names {
-            match check(name) {
+            match check(test, name) {
                 Ok(_) => {}
                 Err(err) => failures.push(err),
             }
@@ -517,19 +517,19 @@ mod tests {
     #[test]
     #[ignore = "needs TeX Live PFBs"]
     fn matches_xdvipdfmx_fam() {
-        check_all("fam-");
+        check_all("matches_xdvipdfmx_fam", "fam-");
     }
 
     #[test]
     #[ignore = "needs TeX Live PFBs"]
     fn matches_xdvipdfmx_lipschitz() {
-        check_all("lip-");
+        check_all("matches_xdvipdfmx_lipschitz", "lip-");
     }
 
     #[test]
     #[ignore = "needs TeX Live PFBs"]
     fn matches_xdvipdfmx_shen() {
-        check_all("shen-");
+        check_all("matches_xdvipdfmx_shen", "shen-");
     }
 
     /// Codes mapped to .notdef or to glyphs the font lacks are dropped
@@ -564,6 +564,6 @@ mod tests {
     #[test]
     #[ignore = "needs TeX Live PFBs"]
     fn matches_xdvipdfmx_seac_map_encoding() {
-        check_all("seac-");
+        check_all("matches_xdvipdfmx_seac_map_encoding", "seac-");
     }
 }
