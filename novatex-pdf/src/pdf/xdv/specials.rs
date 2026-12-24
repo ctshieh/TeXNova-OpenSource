@@ -73,6 +73,105 @@ pub(crate) struct Specials {
     dicts: std::collections::HashMap<u32, Option<Dict>>,
 }
 
+/// What a special that makes or shows a form asks for.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum FormSpecial<'t> {
+    /// pdf:bxobj @name and its bounding box, in bp.
+    Begin(String, [f64; 4]),
+    /// pdf:exobj and a dictionary for the form's.
+    End(&'t [u8]),
+    /// pdf:uxobj @name and its size and matrix.
+    Use(String, Dimensions),
+}
+
+/// The special as one of these; None for any other, and for one xdvipdfmx
+/// reports as wrong.
+pub(crate) fn form_special(text: &[u8]) -> Option<FormSpecial<'_>> {
+    let mut at = 0;
+    skip_white(text, &mut at);
+    if !text[at..].starts_with(b"pdf:") {
+        return None;
+    }
+    at += 4;
+    skip_white(text, &mut at);
+    let command = c_ident(text, &mut at)?;
+    skip_white(text, &mut at);
+    let rest = &text[at..];
+    let mut at = 0;
+    match command.as_str() {
+        "bxobj" | "beginxobj" => {
+            let name = opt_ident(rest, &mut at)?;
+            let size = Dimensions::read(&rest[at..])?;
+            let [width, height, depth] = [size.width, size.height, size.depth].map(|length| length.unwrap_or(0.0));
+            let bbox = match size.bbox {
+                Some(bbox) => bbox,
+                None if width == 0.0 || height + depth == 0.0 => return None,
+                None => [0.0, -depth, width, height],
+            };
+            bbox.iter().all(|value| value.is_finite()).then_some(FormSpecial::Begin(name, bbox))
+        }
+        "exobj" | "endxobj" => Some(FormSpecial::End(rest)),
+        "uxobj" | "usexobj" => Some(FormSpecial::Use(opt_ident(rest, &mut at)?, Dimensions::read(&rest[at..])?)),
+        _ => None,
+    }
+}
+
+/// spc_util_read_dimtrns: a size and a transformation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Dimensions {
+    width: Option<f64>,
+    height: Option<f64>,
+    depth: Option<f64>,
+    bbox: Option<[f64; 4]>,
+    matrix: Option<[f64; 6]>,
+}
+
+impl Dimensions {
+    fn read(p: &[u8]) -> Option<Self> {
+        let mut out = Self::default();
+        let mut at = 0;
+        loop {
+            skip_white(p, &mut at);
+            let start = at;
+            let Some(key) = c_ident(p, &mut at) else { break };
+            match key.as_str() {
+                "width" => out.width = Some(length(p, &mut at, 1.0)?),
+                "height" => out.height = Some(length(p, &mut at, 1.0)?),
+                "depth" => out.depth = Some(length(p, &mut at, 1.0)?),
+                "bbox" => {
+                    let mut bbox = [0.0; 4];
+                    for value in &mut bbox {
+                        *value = number(p, &mut at)?;
+                    }
+                    out.bbox = Some(bbox);
+                }
+                // The transformation's keys come last.
+                _ => {
+                    out.matrix = Some(dimtrns(&p[start..])?);
+                    break;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// The matrix that shows a form of this width and height at (x, y).
+    /// (xdvipdfmx divides a wanted size by one that can depend on where on
+    /// its page the form was made.)
+    pub fn placing(&self, [width, height]: [f64; 2], x: f64, y: f64) -> [f64; 6] {
+        let scale = |wanted: Option<f64>, size: f64| wanted.map(|wanted| if size == 0.0 { 1.0 } else { wanted / size });
+        let (across, up) = (scale(self.width, width), scale(self.vertical(), height));
+        let (sx, sy) = (across.or(up).unwrap_or(1.0), up.or(across).unwrap_or(1.0));
+        let m = self.matrix.unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let depth = self.depth.unwrap_or(0.0);
+        [sx * m[0], sx * m[1], sy * m[2], sy * m[3], m[4] + x - depth * m[2], m[5] + y - depth * m[3]]
+    }
+
+    fn vertical(&self) -> Option<f64> {
+        (self.height.is_some() || self.depth.is_some()).then(|| self.height.unwrap_or(0.0) + self.depth.unwrap_or(0.0))
+    }
+}
+
 /// The colors and coordinates of what a form is in.
 pub(crate) type OuterState = (Vec<(Color, Color)>, Vec<(f64, f64)>);
 
@@ -608,6 +707,11 @@ impl Specials {
         (std::mem::replace(&mut self.colors, vec![(BLACK, BLACK)]), std::mem::take(&mut self.coords))
     }
 
+    /// The form of a pdf:bxobj keeps the colors.
+    pub fn enter_special_form(&mut self) -> OuterState {
+        (self.colors.clone(), std::mem::take(&mut self.coords))
+    }
+
     pub fn leave_form(&mut self, (colors, coords): OuterState) {
         self.colors = colors;
         self.coords = coords;
@@ -618,7 +722,20 @@ impl Specials {
         self.coords.last().copied().unwrap_or((0.0, 0.0))
     }
 
-    fn define(&mut self, name: &str, value: Obj, stream: Option<Vec<u8>>) {
+    /// The object a name stands for now.
+    pub fn named(&self, name: &str) -> Option<u32> {
+        self.names.iter().find(|(known, _)| known == name).map(|&(_, id)| id)
+    }
+
+    /// A dictionary in a special, or an empty one.
+    pub fn dictionary(&self, text: &[u8]) -> Dict {
+        match object(text, &mut 0, &self.known()) {
+            Some(Obj::Dict(dict)) => dict,
+            _ => Dict::new(),
+        }
+    }
+
+    pub fn define(&mut self, name: &str, value: Obj, stream: Option<Vec<u8>>) {
         let id = self.objects.len() as u32;
         self.objects.push(value);
         self.streams.push(stream);

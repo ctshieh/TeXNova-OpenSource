@@ -188,6 +188,10 @@ fn named_objects(interp: &mut Interp, pages: &[Page<'_>], range: std::ops::Range
         }
     }
     interp.specials.objects.iter().for_each(|value| object_references(value, &mut name));
+    for form in interp.special_forms.values() {
+        form.shown.forms.iter().for_each(|&object| name(object as usize));
+        form.shown.resources.0.iter().for_each(|(_, value)| object_references(value, &mut name));
+    }
     for page in &interp.pages[range] {
         page.shown.forms.iter().for_each(|&object| name(object as usize));
         page.shown.resources.0.iter().for_each(|(_, value)| object_references(value, &mut name));

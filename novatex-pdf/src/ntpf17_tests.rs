@@ -794,3 +794,183 @@ fn a_space_font_of_its_own() {
     assert_eq!(error(&run(7, &|marks| whatsit(marks, 0, 0, |w| { w.u8(6).u32(1); }), &none)).0, 14);
     fuzz(&run(7, &on, &inner), 300);
 }
+
+// The specials pdf:bxobj, pdf:exobj and pdf:uxobj, in any minor version.
+
+const SHADING: &[u8] = b"pdf:put @resources << /Shading << /Sh << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 60 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >> >> >>";
+const MASK: &[u8] = b"pdf:put @resources << /ExtGState << /M << /SMask << /S /Luminosity /G @mask >> >> /N << /SMask /None >> >> >>";
+
+/// The marks of a document of two pages: a fading as TikZ sets it, and a
+/// form with text, a form in it and a color, shown scaled and on both.
+fn special_marks(font: &crate::font::Font) -> [Marks; 2] {
+    let text = |marks: &mut Marks, h: i32, v: i32, text: &[u8]| {
+        let mut h = h * PT;
+        for &code in text {
+            marks.glyph(h, v * PT, 1, code);
+            h += font.glyph(code).unwrap().width;
+        }
+    };
+    let mut first = Marks::default();
+    first.special(PAPER);
+    first.special_at(50 * PT, 60 * PT, b"pdf:bxobj @mask width 60bp height 40bp");
+    first.special_at(50 * PT, 60 * PT, SHADING);
+    first.special_at(50 * PT, 60 * PT, b"pdf:literal direct /Sh sh");
+    first.special_at(50 * PT, 60 * PT, b"pdf:exobj << /Group << /S /Transparency /CS /DeviceGray >> >>");
+    first.special_at(100 * PT, 100 * PT, MASK);
+    first.special_at(100 * PT, 100 * PT, b"pdf:literal /M gs 0 0 60 40 re f /N gs");
+    first.special_at(20 * PT, 50 * PT, b"color push rgb 1 0 0");
+    first.special_at(20 * PT, 50 * PT, b"pdf:bxobj @t width 60pt height 20pt depth 3pt");
+    text(&mut first, 20, 50, b"Mask");
+    first.special_at(50 * PT, 50 * PT, b"pdf:bxobj @in bbox -5 -5 12 12");
+    text(&mut first, 50, 50, b"in");
+    first.special_at(60 * PT, 50 * PT, b"pdf:exobj");
+    first.special_at(45 * PT, 45 * PT, b"pdf:uxobj @in rotate 30");
+    first.rule(20 * PT, 53 * PT, 60 * PT, PT);
+    first.special_at(80 * PT, 50 * PT, b"pdf:exobj");
+    first.special_at(20 * PT, 50 * PT, b"color pop");
+    first.special_at(20 * PT, 160 * PT, b"pdf:uxobj @t");
+    first.special_at(20 * PT, 220 * PT, b"pdf:uxobj @t width 120pt");
+    first.special_at(20 * PT, 300 * PT, b"pdf:uxobj @t matrix 1 .2 .3 1 5 7");
+    text(&mut first, 0, 0, b"End");
+    let mut second = Marks::default();
+    second.special(PAPER);
+    second.special_at(20 * PT, 160 * PT, b"pdf:uxobj @t");
+    second.special_at(100 * PT, 100 * PT, MASK);
+    second.special_at(100 * PT, 100 * PT, b"pdf:literal /M gs 0 0 60 40 re f /N gs");
+    [first, second]
+}
+
+const SPECIAL_FORMS: &str = "\\font\\r=cmr10 \\r \\batchmode
+\\def\\at#1#2#3{\\hbox to0pt{\\kern#1pt\\raise-#2pt\\hbox to0pt{#3\\hss}\\hss}}\\def\\s#1{\\special{#1}}
+\\def\\page#1{\\setbox1\\hbox{\\s{pdf:pagesize width 420bp height 595bp}#1}\\ht1=0pt\\dp1=0pt\\shipout\\box1 }
+\\def\\fade{\\at{100}{100}{\\s{MASK}\\s{pdf:literal /M gs 0 0 60 40 re f /N gs}}}
+\\page{\\at{50}{60}{\\s{pdf:bxobj @mask width 60bp height 40bp}\\s{SHADING}\\s{pdf:literal direct /Sh sh}\\s{pdf:exobj << /Group << /S /Transparency /CS /DeviceGray >> >>}}\\fade
+\\at{20}{50}{\\s{color push rgb 1 0 0}\\s{pdf:bxobj @t width 60pt height 20pt depth 3pt}\\at00{Mask}\\at{30}0{\\s{pdf:bxobj @in bbox -5 -5 12 12}in\\s{pdf:exobj}}\\at{25}{-5}{\\s{pdf:uxobj @in rotate 30}}\\at03{\\vrule width60pt height1pt}\\s{pdf:exobj}\\s{color pop}}%
+\\at{20}{160}{\\s{pdf:uxobj @t}}\\at{20}{220}{\\s{pdf:uxobj @t width 120pt}}\\at{20}{300}{\\s{pdf:uxobj @t matrix 1 .2 .3 1 5 7}}\\at00{End}}
+\\page{\\at{20}{160}{\\s{pdf:uxobj @t}}\\fade}
+";
+
+#[test]
+#[ignore = "needs TeX Live"]
+fn special_forms_as_xdvipdfmx() {
+    let dir = work_dir("special-forms");
+    let tex = SPECIAL_FORMS.replace("MASK", std::str::from_utf8(MASK).unwrap()).replace("SHADING", std::str::from_utf8(SHADING).unwrap());
+    std::fs::write(dir.join("t.tex"), format!("\\catcode`\\{{=1 \\catcode`\\}}=2 \\catcode`\\#=6 {tex}\\end\n")).unwrap();
+    run(&dir, "xetex", &["-ini", "-etex", "-no-pdf", "-interaction=batchmode", "t.tex"]);
+    run(&dir, "xdvipdfmx", &["-q", "-o", "t.pdf", "t.xdv"]);
+    let want = drawn(&dir, "want", &std::fs::read(dir.join("t.pdf")).unwrap());
+    let r10 = tfm("cmr10", None);
+    for minor in [5, 7] {
+        let mut job = job(minor, b"", None);
+        job.blob(2, &tex_file("cmr10.pfb").unwrap());
+        job.font(1, &r10, &[0, 1]);
+        job.type1(1, 2, None, Some("cmr10"), false, b"\0\0");
+        for (index, marks) in special_marks(&r10).iter().enumerate() {
+            page(&mut job, index as u32, marks, false);
+        }
+        job.render(0, 0, 2);
+        job.record(&format!("special-forms-{minor}"));
+        let got = drawn(&dir, "got", &job.pdf());
+        assert!(got.0.iter().filter(|&&byte| byte < 200).count() > 40_000, "nothing drawn");
+        assert_eq!(String::from_utf8_lossy(&got.1), String::from_utf8_lossy(&want.1));
+        assert!(got.0 == want.0, "the pages differ at 600 dpi");
+        // The second page alone, its forms from the first.
+        job.messages.pop();
+        job.render(0, 1, 2);
+        let second = drawn(&dir, "second", &job.pdf());
+        assert!(want.0.ends_with(&second.0), "the second page alone differs");
+    }
+}
+
+/// Every kind of mark in such a form looks as it does on the page.
+#[test]
+#[ignore = "needs TeX Live"]
+fn a_special_form_holds_every_mark() {
+    let dir = work_dir("special-marks");
+    let draw = |name: &str, in_form: bool| {
+        let mut job = job(7, b"", None);
+        job.blob(1, &tex_file("lmroman10-regular.otf").unwrap());
+        job.blob(2, &tex_file("cmr10.pfb").unwrap());
+        job.font(1, &tfm("cmr10", None), &[0, 1]);
+        job.type1(1, 2, None, Some("cmr10"), false, b"\0\0");
+        send_native(&mut job);
+        job.blob(3, &crate::image_tests::page_file(crate::image_tests::stream("", b".5 g 0 0 6 6 re f"), 1));
+        crate::ntpf_tests::image14(&mut job, 2, 3, "./a.pdf", &[], 0, 0);
+        // 1.5: no resource prefix, no matrix.
+        job.messages.last_mut().unwrap().1.extend([0, 0]);
+        send_form(&mut job, 1, &FormObject::default(), &rules(&[(0, 0, 10, 5)]));
+        let mut marks = Marks::default();
+        marks.special(PAPER);
+        if in_form {
+            marks.special_at(30 * PT, 90 * PT, b"pdf:bxobj @f bbox -100 -300 300 300");
+        }
+        marks.glyph(40 * PT, 80 * PT, 1, b'a').native(50 * PT, 80 * PT, 7, &[(34, 0)]).rule(60 * PT, 80 * PT, 5 * PT, 5 * PT);
+        marks.image(80 * PT, 80 * PT, 2, 20 * PT, 20 * PT).form(110 * PT, 80 * PT, 1, &Marks::default());
+        marks.special_at(40 * PT, 120 * PT, b"pdf:content 0 0 10 10 re f");
+        marks.literal(60 * PT, 120 * PT, b"0 0 10 5 re f");
+        whatsit(&mut marks, 80 * PT, 120 * PT, |w| {
+            w.u8(4);
+        });
+        whatsit(&mut marks, 80 * PT, 120 * PT, |w| {
+            w.u8(3).bytes(b"0 1 -1 0");
+        });
+        marks.glyph(80 * PT, 120 * PT, 1, b'R');
+        whatsit(&mut marks, 80 * PT, 120 * PT, |w| {
+            w.u8(5);
+        });
+        if in_form {
+            marks.special(b"pdf:exobj").special_at(30 * PT, 90 * PT, b"pdf:uxobj @f");
+        }
+        page(&mut job, 0, &marks, false);
+        job.render(0, 0, 1);
+        let pdf = job.pdf();
+        let forms = objects(&pdf).values().filter(|(text, _)| text.contains("/Form")).count();
+        (forms, drawn(&dir, name, &pdf))
+    };
+    let ((forms, a), (one_more, b)) = (draw("page", false), draw("form", true));
+    assert_eq!(one_more, forms + 1);
+    assert!(a.0.iter().filter(|&&byte| byte == 0).count() > 5_000, "nothing drawn");
+    assert_eq!(a.1, b.1);
+    assert!(a.0 == b.0, "the pages differ at 600 dpi");
+}
+
+/// Forms that are not closed, not known, made twice or nest too deep.
+#[test]
+fn special_forms_that_are_wrong_are_left_out() {
+    let build = |specials: &[&[u8]]| {
+        let mut job = job(5, b"", None);
+        let mut marks = Marks::default();
+        marks.special(PAPER);
+        for (index, special) in specials.iter().enumerate() {
+            marks.special(special).rule(0, (index as i32 + 1) * PT, PT, PT);
+        }
+        page(&mut job, 0, &marks, false);
+        job.render(0, 0, 1);
+        job
+    };
+    let begin: &[u8] = b"pdf:bxobj @f width 10bp height 10bp";
+    let forms = |pdf: &[u8]| -> Vec<String> { objects(pdf).values().filter(|(text, _)| text.contains("/Form")).map(|(_, data)| words(data)).collect() };
+    let lines = |content: &str| content.matches(" l S").count();
+    let run = |specials: &[&[u8]]| {
+        let pdf = build(specials).pdf();
+        (lines(&contents(&pdf)[0]), forms(&pdf).iter().map(|form| lines(form)).collect::<Vec<usize>>(), contents(&pdf)[0].matches(" Do").count())
+    };
+    assert_eq!(run(&[b"pdf:code", begin, b"pdf:code", b"pdf:exobj", b"pdf:uxobj @f", b"pdf:uxobj @f"]), (4, vec![2], 2));
+    // No exobj: lost with what is in it. No bxobj: nothing happens.
+    assert_eq!(run(&[b"pdf:code", begin, b"pdf:code"]), (1, vec![], 0));
+    assert_eq!(run(&[b"pdf:exobj", b"pdf:uxobj @f"]), (2, vec![], 0));
+    // Without a size, or a name: no form.
+    for wrong in [&b"pdf:bxobj @f"[..], b"pdf:bxobj @f width 0bp height 5bp", b"pdf:bxobj width 5bp height 5bp", b"pdf:bxobj @f bbox 1 2 3"] {
+        assert_eq!(run(&[wrong, b"pdf:exobj", b"pdf:uxobj @f"]), (3, vec![], 0));
+    }
+    // The first of a name stays.
+    assert_eq!(run(&[begin, b"pdf:exobj", begin, b"pdf:code", b"pdf:exobj", b"pdf:uxobj @f"]), (3, vec![1], 1));
+    // 40 deep: 32 forms, each with one line; the outermost has the name
+    // its insides took first, so it is lost, with all but the innermost.
+    let mut deep = vec![begin; 40];
+    deep.extend([&b"pdf:exobj"[..]; 40]);
+    deep.push(b"pdf:uxobj @f");
+    let (page, inner, shown) = run(&deep);
+    assert_eq!((page, inner.len(), shown), (2, 1, 1));
+    fuzz(&build(&[begin, b"pdf:uxobj @f width 5bp", b"pdf:exobj << /A 1 >>", b"pdf:uxobj @f scale 2"]), 300);
+}

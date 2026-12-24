@@ -1163,6 +1163,10 @@ pub(crate) fn xetex_records(
         });
     }
     write_images(&mut pdf, &mut records, &mut imports, &interp.written_images)?;
+    let mut special_images = std::collections::BTreeMap::new();
+    for (&id, form) in interp.special_forms.iter().filter(|(_, form)| !form.shown.images.is_empty()) {
+        special_images.insert(id, write_images(&mut pdf, &mut records, &mut imports, &form.shown.images)?);
+    }
     let mut forms = Vec::new();
     for &object in &interp.written_forms {
         // By write_document, with the fonts.
@@ -1186,6 +1190,7 @@ pub(crate) fn xetex_records(
         offsets: pdf.offsets,
         pages: written_pages,
         forms,
+        special_images,
         catalog: catalog.into_bytes(),
         info: settings.info.clone(),
         info_omit_date: document.info_omit_date,

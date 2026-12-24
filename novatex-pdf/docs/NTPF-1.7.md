@@ -1,7 +1,8 @@
 # NTPF 1.7
 
 NTPF 1.7 is NTPF 1.6 (NTPF-1.6.md) plus the parts below. A job of minor
-version 6 or earlier gets the bytes it got from a 1.6 backend.
+version 6 or earlier gets the bytes it got from a 1.6 backend, but for the
+form specials of part 3, which work in every minor version.
 
 ## 1. Forms in XeTeX mode
 
@@ -74,6 +75,17 @@ A mark of tag 11 is a tag 10 with its text:
 - `pdf:content ops` writes `q 1 0 0 1 x y cm ops Q`, (x, y) the
   current point; no `cm` at (0, 0).
 - `@name` is as in 1.6: known from its `pdf:obj` or `pdf:stream` on.
+- `pdf:bxobj @name width w height h depth d` (or `bbox llx lly urx ury`, in
+  bp), `pdf:exobj <<...>>` and `pdf:uxobj @name ...` make and show a form as
+  in xdvipdfmx, in every minor version and in .xdv files. All marks between
+  the two are the form's. Differences to xdvipdfmx:
+  - a form can be shown only after its `pdf:exobj`;
+  - one that its page or form does not close is lost, with what is in it
+    (xdvipdfmx writes no PDF);
+  - past 32 forms in each other, the inner ones show nothing;
+  - a height or depth at `pdf:uxobj` is divided by the bounding box's
+    height (xdvipdfmx's result can depend on where on its page the form was
+    made).
 
 ## 4. Spaces between words in pdfTeX mode
 

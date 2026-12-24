@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::specials::FormSpecial;
 use super::dev::{sqxfw, DevFont, Device};
 use super::obj::{Dict, Obj, Writer};
 use super::sfnt::{u16_at, Sfnt};
@@ -90,6 +91,29 @@ pub(crate) struct Shown {
     pub forms: Vec<i32>,
 }
 
+/// A form between pdf:bxobj and pdf:exobj: what is around it.
+struct Capture {
+    name: String,
+    bbox: [f64; 4],
+    /// Its origin on the page, in bp.
+    at: (f64, f64),
+    dev: super::dev::Outer,
+    state: super::specials::OuterState,
+    shown: Shown,
+}
+
+/// The form of a pdf:bxobj.
+pub(crate) struct SpecialForm {
+    pub content: Vec<u8>,
+    pub fonts: Vec<usize>,
+    pub shown: Shown,
+    /// Its bounding box's width and height.
+    size: [f64; 2],
+}
+
+/// How deep forms of specials nest, as those of OBJECT 4.
+const MAX_CAPTURES: usize = 32;
+
 /// A form's content, ready to be written.
 #[derive(Clone, Debug)]
 pub(crate) struct FormOut {
@@ -148,6 +172,8 @@ pub(crate) struct Prelude {
     pub pages: Vec<PreludePage>,
     /// NTPF 1.7: the forms to write.
     pub forms: Vec<PreludeForm>,
+    /// The images of `Interp::special_forms`.
+    pub special_images: std::collections::BTreeMap<u32, Vec<(String, u32)>>,
     /// The catalog's entries after /Pages.
     pub catalog: Vec<u8>,
     /// \pdfinfo's text, and \pdfinfoomitdate.
@@ -202,6 +228,9 @@ pub(crate) struct Interp {
     pub forms: std::collections::BTreeMap<i32, FormOut>,
     /// What is wrong with a form.
     pub error: Option<String>,
+    /// The forms of pdf:bxobj, by the number of their named object, which
+    /// has their dictionary.
+    pub special_forms: std::collections::BTreeMap<u32, SpecialForm>,
     /// NTPF 1.7: the forms to write, and the images something names.
     pub written_forms: Vec<i32>,
     pub written_images: Vec<i32>,
@@ -227,6 +256,7 @@ impl Interp {
             specials: super::specials::Specials::default(),
             forms: Default::default(),
             error: None,
+            special_forms: Default::default(),
             written_forms: Vec::new(),
             written_images: Vec::new(),
         }
@@ -437,29 +467,90 @@ impl Interp {
         for (key, value) in self.entries(form.resources, object, "resources").0 {
             self.specials.put_resource(&mut shown.resources, &key, value);
         }
+        self.take_resources(&mut attr, &mut shown);
+        self.run(&form.ops, tfm, native, forms, &mut shown, (0.0, 0.0));
+        let (content, dev_fonts) = self.dev.end_form(outer);
+        self.specials.leave_form(state);
+        let fonts = self.pdf_fonts(&dev_fonts);
+        let bp = |sp: i32| f64::from(sp) * self.dev.dvi2pts;
+        let [width, height, depth] = form.size;
+        let dict = Self::form_dict([0.0, bp(depth.saturating_neg()), bp(width), bp(height)], &attr);
+        self.forms.insert(object, FormOut { content, fonts, shown, index: form.index, dict });
+    }
+
+    /// Moves the /Resources of a form's own entries to what it shows, and
+    /// drops what the writer says itself.
+    fn take_resources(&mut self, attr: &mut Dict, shown: &mut Shown) {
         if let Some(value) = attr.get("Resources").cloned() {
             for (key, value) in self.specials.category(&value).0 {
                 self.specials.put_resource(&mut shown.resources, &key, value);
             }
         }
-        // What the writer says itself.
         for key in ["Resources", "Length", "Filter", "DecodeParms", "Type", "Subtype"] {
             attr.remove(key);
         }
-        self.run(&form.ops, tfm, native, forms, &mut shown, (0.0, 0.0));
-        let (content, dev_fonts) = self.dev.end_form(outer);
-        self.specials.leave_form(state);
-        let fonts = self.pdf_fonts(&dev_fonts);
-        let bp = |sp: i32| Obj::Num(super::sfnt::round_to(f64::from(sp) * self.dev.dvi2pts, 0.001));
-        let [width, height, depth] = form.size;
+    }
+
+    /// A form's dictionary but for /Resources.
+    fn form_dict(bbox: [f64; 4], attr: &Dict) -> Dict {
         let mut dict = Dict::new();
         dict.set("Type", Obj::name("XObject"));
         dict.set("Subtype", Obj::name("Form"));
         dict.set("FormType", Obj::Num(1.0));
-        dict.set("BBox", Obj::Array(vec![Obj::Num(0.0), bp(depth.saturating_neg()), bp(width), bp(height)]));
+        dict.set("BBox", Obj::Array(bbox.map(|value| Obj::Num(super::sfnt::round_to(value, 0.001))).to_vec()));
         dict.set("Matrix", Obj::Array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0].map(Obj::Num).to_vec()));
+        dict.merge(attr);
+        dict
+    }
+
+    /// pdf:bxobj: what follows is the form's, up to its pdf:exobj.
+    fn begin_capture(&mut self, name: String, bbox: [f64; 4], at: (f64, f64), shown: &mut Shown) -> Capture {
+        let dev = self.dev.begin_form();
+        let state = self.specials.enter_special_form();
+        let colors = self.specials.color_ops();
+        self.dev.raw(&colors);
+        Capture { name, bbox, at, dev, state, shown: std::mem::take(shown) }
+    }
+
+    /// pdf:exobj, with the special's dictionary; None at the end of a page
+    /// or form without one: the form is lost.
+    fn end_capture(&mut self, capture: Capture, attr: Option<&[u8]>, shown: &mut Shown) {
+        let mut own = std::mem::replace(shown, capture.shown);
+        let mut attr = attr.map(|text| self.specials.dictionary(text));
+        if let Some(attr) = &mut attr {
+            self.take_resources(attr, &mut own);
+        }
+        let (content, dev_fonts) = self.dev.end_form(capture.dev);
+        self.specials.leave_form(capture.state);
+        // xdvipdfmx: "Object @name already defined."
+        let Some(attr) = attr.filter(|_| self.specials.named(&capture.name).is_none()) else { return };
+        let fonts = self.pdf_fonts(&dev_fonts);
+        let id = self.specials.objects.len() as u32;
+        // As xdvipdfmx: the content keeps the page's coordinates, for what
+        // direct literals say; the matrix brings the origin to (0, 0).
+        let ([left, down, right, up], (x, y)) = (capture.bbox, capture.at);
+        let round = |value: f64| super::sfnt::round_to(value, 0.001);
+        let mut dict = Self::form_dict([left + x, down + y, right + x, up + y], &Dict::new());
+        dict.set("Matrix", Obj::Array([1.0, 0.0, 0.0, 1.0, round(-x), round(-y)].map(Obj::Num).to_vec()));
         dict.merge(&attr);
-        self.forms.insert(object, FormOut { content, fonts, shown, index: form.index, dict });
+        self.specials.define(&capture.name, Obj::Dict(dict), Some(Vec::new()));
+        self.special_forms.insert(id, SpecialForm { content, fonts, shown: own, size: [right - left, up - down] });
+    }
+
+    /// pdf:uxobj of a form made before.
+    fn use_form(&mut self, name: &str, size: &super::specials::Dimensions, at: (i32, i32), shown: &mut Shown) {
+        let Some(id) = self.specials.named(name) else { return };
+        let Some(form) = self.special_forms.get(&id) else { return };
+        let (ox, oy) = self.specials.origin();
+        let m = size.placing(form.size, f64::from(at.0) * self.dev.dvi2pts - ox, -f64::from(at.1) * self.dev.dvi2pts - oy);
+        let mut entry = Dict::new();
+        entry.set(&format!("Fx{id}"), Obj::User(id));
+        self.specials.put_resource(&mut shown.resources, b"XObject", Obj::Dict(entry));
+        self.dev.graphics_mode();
+        self.dev.gsave();
+        self.dev.concat(&m);
+        self.dev.raw(format!(" /Fx{id} Do").as_bytes());
+        self.dev.grestore();
     }
 
     fn entries(&mut self, source: &[u8], object: i32, field: &str) -> Dict {
@@ -472,7 +563,32 @@ impl Interp {
     /// The operations of a page or form; `corner` is where a literal
     /// without a position goes.
     fn run(&mut self, ops: &[Op<'_>], tfm: &[TfmFace], native: &[NativeFace], forms: &Forms<'_>, shown: &mut Shown, corner: (f64, f64)) {
+        // The forms of specials that are open, and how many more were
+        // opened beyond the limit: those show nothing.
+        let mut captures: Vec<Capture> = Vec::new();
+        let mut skipped = 0usize;
         for op in ops {
+            if let &Op::Special { h, v, text } = op {
+                match super::specials::form_special(text) {
+                    Some(FormSpecial::Begin(..)) if skipped > 0 || captures.len() == MAX_CAPTURES => skipped += 1,
+                    Some(FormSpecial::End(_)) if skipped > 0 => skipped -= 1,
+                    _ if skipped > 0 => {}
+                    Some(FormSpecial::Begin(name, bbox)) => {
+                        let at = (f64::from(h) * self.dev.dvi2pts, -f64::from(v) * self.dev.dvi2pts);
+                        captures.push(self.begin_capture(name, bbox, at, shown));
+                    }
+                    Some(FormSpecial::End(attr)) => {
+                        let Some(capture) = captures.pop() else { continue };
+                        self.end_capture(capture, Some(attr), shown);
+                    }
+                    Some(FormSpecial::Use(name, size)) => self.use_form(&name, &size, (h, v), shown),
+                    None => self.specials.exec(&mut self.dev, h, v, text, &mut shown.resources),
+                }
+                continue;
+            }
+            if skipped > 0 {
+                continue;
+            }
             match op {
                 &Op::Char { h, v, font, code } => {
                     let Some(dev) = self.locate_tfm(tfm, font) else { continue };
@@ -517,7 +633,7 @@ impl Interp {
                         self.dev.set_rule(h, v.saturating_neg(), width, height);
                     }
                 }
-                Op::Special { h, v, text } => self.specials.exec(&mut self.dev, *h, *v, text, &mut shown.resources),
+                Op::Special { .. } => {}
                 Op::Literal { at, mode, text } => {
                     // pdf:literal: a literal set at the current point is
                     // written between translations to it and back.
@@ -582,6 +698,9 @@ impl Interp {
                     }
                 }
             }
+        }
+        while let Some(capture) = captures.pop() {
+            self.end_capture(capture, None, shown);
         }
     }
 }
@@ -1051,10 +1170,9 @@ pub(crate) fn write_document(
             shown[font] = true;
         }
     }
-    for object in &interp.written_forms {
-        for &font in interp.forms.get(object).map_or(&[][..], |form| &form.fonts) {
-            shown[font] = true;
-        }
+    let forms = interp.written_forms.iter().filter_map(|object| interp.forms.get(object)).map(|form| &form.fonts);
+    for &font in forms.chain(interp.special_forms.values().map(|form| &form.fonts)).flatten() {
+        shown[font] = true;
     }
     let mut refs = vec![None; interp.fonts.len()];
     for (index, font) in interp.fonts.iter().enumerate() {
@@ -1075,8 +1193,15 @@ pub(crate) fn write_document(
     let indices: HashMap<i32, i32> = interp.forms.iter().map(|(&object, form)| (object, form.index)).collect();
     // The specials' named objects, numbered now.
     let user: Vec<u32> = interp.specials.objects.iter().map(|_| pdf.alloc()).collect();
-    for (index, value) in interp.specials.objects.iter().enumerate() {
-        let value = resolve_user(value, &user);
+    for index in 0..user.len() {
+        let mut value = resolve_user(&interp.specials.objects[index], &user);
+        if let (Some(form), Obj::Dict(dict)) = (interp.special_forms.remove(&(index as u32)), &mut value) {
+            let images = prelude.and_then(|prelude| prelude.special_images.get(&(index as u32))).map_or(&[][..], Vec::as_slice);
+            let resources = resources_dict(interp, &form.shown, &form.fonts, images, &refs, &user, &indices);
+            dict.set("Resources", Obj::Dict(resources));
+            pdf.stream(user[index], std::mem::take(dict), &form.content, true);
+            continue;
+        }
         match &interp.specials.streams[index] {
             Some(data) => {
                 let Obj::Dict(dict) = value else { continue };

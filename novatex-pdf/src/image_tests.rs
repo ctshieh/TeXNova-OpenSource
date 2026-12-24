@@ -42,12 +42,12 @@ fn pdf(objects: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-fn stream(entries: &str, data: &[u8]) -> Vec<u8> {
+pub(crate) fn stream(entries: &str, data: &[u8]) -> Vec<u8> {
     [format!("<< {entries} /Length {} >>\nstream\n", data.len()).as_bytes(), data, b"\nendstream"].concat()
 }
 
 /// A page whose contents are an array of `contents`, repeated.
-fn page_file(contents: Vec<u8>, times: usize) -> Vec<u8> {
+pub(crate) fn page_file(contents: Vec<u8>, times: usize) -> Vec<u8> {
     let page = format!("<< /Type /Page /MediaBox [0 0 10 10] /Contents [{}] >>", "4 0 R ".repeat(times));
     pdf(&[b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(), page.into_bytes(), contents])
 }
