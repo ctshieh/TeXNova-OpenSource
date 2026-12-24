@@ -230,18 +230,4 @@ pub(crate) mod tests {
         }
         let _ = std::fs::remove_dir_all(&work);
     }
-
-    /// NOVATEX_XDV_FILES: XDV paths; writes `<name>.novatex.pdf` beside each.
-    #[test]
-    #[ignore]
-    fn xdv_files_to_pdf() {
-        let Ok(files) = std::env::var("NOVATEX_XDV_FILES") else {
-            return crate::ntpf_tests::skipped("xdv_files_to_pdf", "NOVATEX_XDV_FILES is not set");
-        };
-        for path in files.split(':') {
-            let xdv = std::fs::read(path).unwrap();
-            let pdf = xdv_to_pdf(&xdv);
-            std::fs::write(Path::new(path).with_extension("novatex.pdf"), pdf).unwrap();
-        }
-    }
 }

@@ -391,17 +391,6 @@ fn a_protected_pdf_is_an_error() {
     }
 }
 
-/// Files named in NTPF_PROTECTED, one a line.
-#[test]
-fn real_protected_pdfs() {
-    let Some(list) = std::env::var_os("NTPF_PROTECTED") else {
-        return crate::ntpf_tests::skipped("real_protected_pdfs", "NTPF_PROTECTED is not set");
-    };
-    for path in std::fs::read_to_string(list).unwrap().lines() {
-        println!("{path}: {:?}", image_job(false, &std::fs::read(path).unwrap(), "./a.pdf").run().pop().unwrap().map(|pdf| pdf.len()));
-    }
-}
-
 /// An array of `count` numbers.
 fn array(count: usize) -> Vec<u8> {
     format!("[{}]", "1 ".repeat(count)).into_bytes()
@@ -894,6 +883,8 @@ fn work_is_counted_when_it_is_done() {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "image_tests::work_is_counted_when_it_is_done", "--nocapture"])
             .env("NTPF_WORK", "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let mut most = 0;
@@ -908,7 +899,10 @@ fn work_is_counted_when_it_is_done() {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         };
-        assert!(status.success());
+        if !status.success() {
+            let output = child.wait_with_output().unwrap();
+            panic!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        }
         assert!(most < 400 << 10, "{most} KB");
         return;
     }

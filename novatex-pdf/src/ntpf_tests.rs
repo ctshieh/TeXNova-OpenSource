@@ -1826,12 +1826,10 @@ fn dict_keys(text: &str) -> (Vec<String>, bool) {
 #[test]
 fn font_attr_keys_as_pdftex() {
     let Ok(dir) = std::env::var("NOVATEX_FONT_ATTR_EXPECTED") else {
-        skipped("font_attr_keys_as_pdftex", "NOVATEX_FONT_ATTR_EXPECTED is not set");
-        return;
+        return skipped("font_attr_keys_as_pdftex", "NOVATEX_FONT_ATTR_EXPECTED is not set");
     };
     if !std::path::Path::new(&dir).is_dir() {
-        skipped("font_attr_keys_as_pdftex", &format!("{dir} was not found"));
-        return;
+        return skipped("font_attr_keys_as_pdftex", &format!("{dir} was not found"));
     }
     for case in ["basic", "empty", "fallback", "first-font", "last-wins", "syntax", "tounicode"] {
         let attrs = std::fs::read_to_string(format!("{dir}/{case}.attrs")).unwrap();
@@ -1887,7 +1885,7 @@ fn font_attr_keys_as_pdftex() {
 /// Timing (not a check): RENDER of pages 4..8 in jobs of 13 and 239
 /// pages of cmr10 text. `cargo test --release -- --ignored range_cost --nocapture`
 #[test]
-#[ignore]
+#[ignore = "needs TeX Live; a timing"]
 fn range_cost() {
     let r10 = tfm("cmr10", None);
     for count in [13u32, 239] {

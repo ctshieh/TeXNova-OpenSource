@@ -432,7 +432,7 @@ mod tests {
 
         let Some(path) = kpsewhich(&format!("{name}.pfb")).or_else(|| kpsewhich(&format!("{}.pfb", name.to_lowercase())))
         else {
-            eprintln!("skipping {fixture}: PFB not found");
+            crate::ntpf_tests::skipped("t1::matches_xdvipdfmx", &format!("{fixture}: {name}.pfb was not found"));
             return Ok(false);
         };
         let pfb = std::fs::read(path).map_err(|e| e.to_string())?;
@@ -441,7 +441,7 @@ mod tests {
         let encoding = match lines.get(6) {
             Some(enc) => {
                 let Some(path) = kpsewhich(enc) else {
-                    eprintln!("skipping {fixture}: {enc} not found");
+                    crate::ntpf_tests::skipped("t1::matches_xdvipdfmx", &format!("{fixture}: {enc} was not found"));
                     return Ok(false);
                 };
                 Some(read_enc(&std::fs::read(path).map_err(|e| e.to_string())?))
