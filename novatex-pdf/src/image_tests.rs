@@ -590,7 +590,8 @@ fn encrypted_data_read_again_and_again() {
         let mapped = std::sync::Arc::new(MapFont { ps_name: b"CMR10".to_vec(), program: b"".as_slice().into(), flags: None, subset: true });
         for number in 1000..1100 {
             let font = replaced_font(&file, number, &|_| Some(mapped.clone()));
-            assert!(font.is_some());
+            // Nothing more is read of a file beyond a limit.
+            assert!(font.is_some() || file.within_limits().is_err());
         }
         file.within_limits()
     };
@@ -945,6 +946,28 @@ fn work_is_counted_when_it_is_done() {
         file.extend(format!("startxref\n{last}\n%%EOF\n").bytes());
         file
     };
+    // An encrypted file's streams, whose /Crypt filter has long parameters
+    // or is looked for in a long /CF.
+    let filtered = |filters: &str, parameters: &str| {
+        let file = encrypted("aes-128");
+        let from = file.windows(9).position(|part| part == b"\n8 0 obj\n").unwrap() + 9;
+        let to = from + file[from..].windows(6).position(|part| part == b"endobj").unwrap();
+        let cf = from + file[from..to].windows(6).position(|part| part == b"/CF <<").unwrap() + 6;
+        let own = [&file[from..cf], filters.as_bytes(), &file[cf..to]].concat();
+        let streams = stream("/Filter /Crypt /DecodeParms 20 0 R", b"0 g");
+        let page = page_with(&format!("/XObject << {} >>", refs(5000, 1000)), "4 0 R");
+        let parameters = format!("<< {parameters} /Name /StdCF >>").into_bytes();
+        updated("aes-128", &[page, (20, 1, parameters), (8, 1, own), (1000, 5000, streams)], "/Encrypt 8 0 R")
+    };
+    // The newest of 1000 sections has a long trailer.
+    let long_trailer = {
+        let mut file = chain(b"xref\n0 0\ntrailer << >>\n");
+        let text = String::from_utf8_lossy(&file).into_owned();
+        let last = text.lines().rev().nth(1).unwrap().to_owned();
+        let start = file.len();
+        file.extend(format!("xref\n0 0\ntrailer << {} /Root 1 0 R /Prev {last} >>\nstartxref\n{start}\n%%EOF\n", entries(20_000)).bytes());
+        file
+    };
     let rows = b"0000000000 00000 n \n".repeat(LONG / 20);
     let table = [format!("xref\n30000 {}\n", LONG / 20).as_bytes(), &rows, b"trailer << >>\n"].concat();
     let index = "50000 1000 ".repeat(1000);
@@ -989,6 +1012,9 @@ fn work_is_counted_when_it_is_done() {
         ("a wrong /Length", properties(300, [&b"<< /Length 5 >>\nstream\n"[..], &vec![0; LONG], b"\nendstream"].concat()), Err(MUCH)),
         ("a long /Length", properties(300, [&b"<< /Length 99999999 >>\nstream\n"[..], &vec![0; LONG]].concat()), Err(MUCH)),
         ("sections", chain(&table), Err(MUCH)),
+        ("sections after a long trailer", long_trailer, Err(MUCH)),
+        ("filters of /CF", filtered(&"/A << >> ".repeat(20_000), ""), Err(MUCH)),
+        ("parameters of a /Crypt filter", filtered("", &entries(20_000)), Err(MUCH)),
         ("sections cut off", chain(&table[..table.len() - 30]), Err(MUCH)),
         ("section streams", chain(&[b"9 0 obj\n", &stream("/Type /XRef /W [0 0 0] /Filter /FlateDecode", &zeros)[..], b"endobj\n"].concat()), Err(MUCH)),
         (

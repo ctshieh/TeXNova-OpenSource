@@ -507,9 +507,8 @@ thread_local! {
     pub(crate) static TEST_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_WORK) };
 }
 
-/// The work done for a file, and the first limit it met. Each included
-/// page reads the file anew, with a total of its own: a document that
-/// includes many pages of a hostile file is ended by the caller.
+/// The work done for a file, and the first limit it met. The pages of one
+/// file that a job includes share it.
 /// Where work is counted, always before a later step can fail:
 ///
 /// - PDF syntax (names, strings, numbers, white space, comments; tables,
@@ -1077,7 +1076,6 @@ impl Contents {
             let Ok(Token::Obj(Obj::Int(relative))) = lexer.token() else { break };
             starts.push(first.saturating_add(usize::try_from(relative).unwrap_or(usize::MAX)));
         }
-        let size = data.len() + starts.capacity() * std::mem::size_of::<usize>();
         let stream = Arc::new(ObjectStream { data, starts });
         let mut kept = self.streams.lock().unwrap();
         let budget = &self.meter.budget;

@@ -159,7 +159,7 @@ ERROR 2.
   - An object or cross-reference stream: 256 MiB. A Type 1 font program in
     an included PDF, of a font that is replaced: 64 MiB.
   - All work for one included file together: 4 GiB and 16 times the file's
-    length, for each page of it that is included. A byte unpacked counts as
+    length, for all of its pages that are included. A byte unpacked counts as
     one, in an object or cross-reference stream as 2, in a font program as
     8; a byte read as PDF syntax as 4, a value read as 256. What is read
     again counts again, and what turns out to be wrong counts as well.
