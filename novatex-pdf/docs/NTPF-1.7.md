@@ -194,7 +194,11 @@ In every minor version, in both modes.
 - An encoding file may have fewer than 256 names.
 - pdfTeX mode: a character that the FONT has and the encoding has no name
   for is shown as .notdef, as by pdfTeX. (Up to 1.6 it was ERROR 4; now
-  that is only a character the FONT itself lacks.)
+  that is only a character the FONT itself lacks.) Part 8 names it.
+- pdfTeX mode: an /Encoding of the program that copies parts of itself
+  (`dup dup 161 10 getinterval 0 exch putinterval`, `dup dup 127 exch 196
+  get put`) is followed. /Ascender, /CapHeight, /Descender and /XHeight of
+  its clear text come before the TFM's heights.
 - A program that is cut short is refused as `InvalidPfb`, by ERROR 13 with
   the font's id: one whose clear text does not reach `eexec`, or whose
   encrypted part ends before the last glyph does. Up to 1.6 pdfTeX mode
@@ -206,3 +210,33 @@ In every minor version, in both modes.
   kept their decimals). /StemV is the last /StdVW that starts a line, and
   without one a third of the period's width (it was 0). The /CharSet of a
   subset has the parts of its accented letters (seac), too.
+
+## 8. Characters that are not drawn
+
+A job of minor version 7 gets them at the end of every DONE, after the PDF or
+its length, in both modes:
+
+    list<font, code u32, reason u8>, more flag
+
+    font: 1 u8, FONT id u32
+        | 2 u8, file name bytes, face u32      (a NATIVE font)
+
+- `reason` is 1: the encoding (the encoding file, else the program's own)
+  has no name for the character, or .notdef. 2: the program or the
+  BITMAP_FONT has no such glyph. 3: the virtual font has no packet for it. A
+  reader takes a number it does not know as "not drawn".
+- `code` is the character, or a NATIVE font's glyph number.
+- Each font, code and reason comes once, in order of id, then code; at most
+  256, and `more` is 1 when there are others. A NATIVE font's file name is
+  that of NATIVE, cut to 1024 bytes.
+- An expanded font is the FONT it expands. FONTs that share a PDF font (one
+  program and encoding at several sizes) are named by the first one used.
+- The characters are those of the fonts that the written pages use; it can
+  name one that is only on a page outside of the range.
+- It is a warning: the PDF is what it is without it, with .notdef or nothing
+  in the character's place. It is empty for most jobs (5 bytes of zeros).
+- Not named: what a TYPE1_NAMED font without an encoding file lacks (its
+  program is the viewer's); glyph 0 of a NATIVE font, which the engine chose
+  itself; the fonts of an included PDF.
+- A job of minor version 6 or earlier gets the DONE of 1.6, without a word
+  of these characters.

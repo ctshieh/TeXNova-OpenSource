@@ -110,10 +110,15 @@ impl BitmapFont {
         self.dpi == other.dpi && (Arc::ptr_eq(&self.data, &other.data) || self.data == other.data)
     }
 
+    /// It has the character, which can be an empty one.
+    pub(crate) fn has(&self, code: u8) -> bool {
+        self.glyphs.iter().any(|glyph| glyph.code == code)
+    }
+
     /// The characters `used`, in the order sent; then those without a
     /// bitmap, by code.
     pub(crate) fn used<'s>(&'s self, used: &'s [bool; 256]) -> impl Iterator<Item = (u8, Option<BitmapGlyph>)> + 's {
-        let missing = move |code: &u8| used[usize::from(*code)] && !self.glyphs.iter().any(|glyph| glyph.code == *code);
+        let missing = move |code: &u8| used[usize::from(*code)] && !self.has(*code);
         let drawn = |glyph: &BitmapGlyph| (glyph.code, Some(*glyph).filter(|glyph| glyph.width > 0));
         self.glyphs.iter().filter(|glyph| used[usize::from(glyph.code)]).map(drawn).chain((0..=255u8).filter(missing).map(|code| (code, None)))
     }

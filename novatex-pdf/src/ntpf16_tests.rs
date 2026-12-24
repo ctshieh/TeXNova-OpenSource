@@ -7,8 +7,9 @@ use std::path::PathBuf;
 
 use crate::font::{Font, Size};
 use crate::ntpf_tests::{content_streams, font_resource_names, tex_file, whatsit, Job, Marks, Settings, PT, TYPE1_12};
+use crate::server::{Server, Step};
 use crate::vf::VirtualFont;
-use crate::wire::{self, Writer};
+use crate::wire::{self, Reader, Writer};
 
 /// A directory of one test's own.
 pub(crate) fn work_dir(name: &str) -> PathBuf {
@@ -1591,4 +1592,141 @@ fn sizes_of_one_tfm_with_bitmaps_outlines_and_rules() {
     }
     let (code, message) = error(&job(4, [0, 1, 2]));
     assert!(code == 14 && message.contains("an outline font has its name F4"), "{code} {message}");
+}
+
+/// NTPF 1.7, part 8: what the last DONE says is not drawn, as (font, code,
+/// reason), and whether there is more.
+pub(crate) fn undrawn(server: &mut Server, job: &Job) -> (Vec<(String, u32, u8)>, bool) {
+    let mut last = None;
+    for (kind, payload) in &job.messages {
+        if let Step::Reply(kind, payload) = server.handle(*kind, payload.clone()) {
+            last = Some((kind, payload));
+        }
+    }
+    let (kind, payload) = last.unwrap();
+    assert_eq!(kind, wire::DONE, "{}", String::from_utf8_lossy(&payload));
+    let mut r = Reader::new(&payload);
+    assert_eq!(r.u8().unwrap(), 0);
+    assert!(r.bytes().unwrap().starts_with(b"%PDF-"));
+    let list = (0..r.u32().unwrap())
+        .map(|_| {
+            let font = match r.u8().unwrap() {
+                1 => r.u32().unwrap().to_string(),
+                2 => format!("{} {}", r.str().unwrap().to_owned(), r.u32().unwrap()),
+                kind => panic!("a font of kind {kind}"),
+            };
+            (font, r.u32().unwrap(), r.u8().unwrap())
+        })
+        .collect();
+    let more = r.u8().unwrap() == 1;
+    assert!(r.is_empty());
+    (list, more)
+}
+
+/// The job, its HELLO of `minor`.
+fn of_minor(mut job: Job, minor: u16) -> Job {
+    let hello = &mut job.messages[0].1;
+    let at = hello.len() - 2;
+    hello[at..].copy_from_slice(&minor.to_le_bytes());
+    job
+}
+
+/// `made_up_program` as a file.
+fn made_up_file() -> Vec<u8> {
+    let (clear, private) = made_up_program();
+    let zeros = [&b"0".repeat(512)[..], b"\rcleartomark\r"].concat();
+    pfb(&[(1, &clear), (2, &eexec(&private, 55665)), (1, &zeros)])
+}
+
+#[test]
+fn characters_that_are_not_drawn_are_named() {
+    let program = made_up_file();
+    // The program has an A and .notdef; its own encoding names 65 only.
+    let encoding = b"/E [ /.notdef /A /Q ] def";
+    for xetex in [false, true] {
+        for whole in [false, true] {
+            let mut server = Server::new();
+            let mut named = |encoding: Option<&[u8]>, shown: &[u8]| undrawn(&mut server, &of_minor(font_file_job(xetex, whole, &program, encoding, shown), 7));
+            let of = |list: &[(u32, u8)]| (list.iter().map(|&(code, reason)| ("7".to_owned(), code, reason)).collect::<Vec<_>>(), false);
+            assert_eq!(named(None, b"AAA"), of(&[]));
+            assert_eq!(named(None, b"BABC"), of(&[(66, 1), (67, 1)]));
+            // Twice: what an earlier job left is used, but not repeated.
+            for _ in 0..2 {
+                assert_eq!(named(Some(encoding), &[2, 1, 0, 9, 2]), of(&[(0, 1), (2, 2), (9, 1)]));
+            }
+            assert_eq!(named(Some(encoding), &[1]), of(&[]));
+        }
+        // Up to 1.6 the reply ends with the PDF, the same one.
+        let reply = |minor| {
+            let mut server = Server::new();
+            let mut last = Vec::new();
+            for (kind, payload) in of_minor(font_file_job(xetex, false, &program, None, b"BABC"), minor).messages {
+                if let Step::Reply(_, payload) = server.handle(kind, payload) {
+                    last = payload;
+                }
+            }
+            last
+        };
+        let (old, new) = (reply(6), reply(7));
+        assert_eq!(old.len(), 5 + u32::from_le_bytes(old[1..5].try_into().unwrap()) as usize);
+        assert_eq!(new.len(), old.len() + 4 + 2 * 10 + 1);
+        assert_eq!(new[..old.len()], old);
+    }
+}
+
+#[test]
+fn bitmaps_and_packets_that_are_not_drawn_are_named() {
+    for xetex in [false, true] {
+        let mut job = Job::new(7);
+        job.settings(Settings::default()).font(1, &plain_font(5 * PT), &[0, 1]).blob(2, &small_bitmaps());
+        let at = job.messages.iter().position(|(kind, _)| *kind == wire::SETTINGS).unwrap();
+        job.messages[at].1[0] = u8::from(xetex);
+        send_bitmaps(&mut job, 1, 600, 2);
+        let mut marks = Marks::default();
+        for code in 0..=255 {
+            marks.glyph(0, 10 * PT, 1, code);
+        }
+        page(&mut job, 0, &marks);
+        job.render(0, 0, 1);
+        let (list, more) = undrawn(&mut Server::new(), &job);
+        let sent = u32::from_le_bytes(small_bitmaps()[..4].try_into().unwrap()) as usize;
+        assert!(!more && list.len() == 256 - sent && list.iter().all(|(font, _, reason)| font == "1" && *reason == 2), "{list:?}");
+    }
+    // An expanded virtual font is the font it expands, in both modes.
+    for (font, amount, mode) in [(2, 0, 0), (3, 100, 0), (3, 100, 1)] {
+        let mut marks = Marks::default();
+        marks.glyph(0, 10 * PT, font, b'A').glyph(0, 10 * PT, font, b'Q');
+        let mut job = vf_job(7, amount, &marks);
+        job.render(mode, 0, 1);
+        // Font 1, its base, has no program: nothing is known of it.
+        assert_eq!(undrawn(&mut Server::new(), &job), (vec![("2".to_owned(), 81, 3)], false), "{font} {mode}");
+    }
+}
+
+/// The first 256 by font and code, whatever the order on the page.
+#[test]
+fn many_characters_that_are_not_drawn() {
+    let program = made_up_file();
+    for xetex in [false, true] {
+        let mut job = Job::new(7);
+        job.settings(Settings::default()).blob(9, &program);
+        let at = job.messages.iter().position(|(kind, _)| *kind == wire::SETTINGS).unwrap();
+        job.messages[at].1[0] = u8::from(xetex);
+        let mut marks = Marks::default();
+        for id in [5, 4, 3] {
+            job.font(id, &plain_font(5 * PT), &[0, id]);
+            // Fonts of one program and one encoding would be one PDF font,
+            // named by the first of them.
+            job.blob(10 + id, format!("/E [ /Q{id} /A ] def").as_bytes());
+            job.type1(id, 9, Some(10 + id), Some(&format!("made{id}")), false, TYPE1_12);
+            for code in (0..=255).rev() {
+                marks.glyph(0, 10 * PT, id, code);
+            }
+        }
+        page(&mut job, 0, &marks);
+        job.render(0, 0, 1);
+        let (list, more) = undrawn(&mut Server::new(), &job);
+        let want: Vec<_> = (3..5).flat_map(|id| (0..=255).filter(|code| *code != 1).map(move |code| (id.to_string(), code, if code == 0 { 2 } else { 1 }))).take(256).collect();
+        assert!(more && list == want, "{xetex} {list:?}");
+    }
 }

@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::undrawn::{self, Reason};
+
 use super::specials::FormSpecial;
 use super::dev::{sqxfw, DevFont, Device};
 use super::obj::{Dict, Obj, Writer};
@@ -12,6 +14,8 @@ use super::UsedGlyphs;
 /// A TFM font as the XDV defines it, with its map-file record.
 #[derive(Clone, Debug)]
 pub(crate) struct TfmFace {
+    /// Which font it is, for `undrawn`.
+    pub key: usize,
     /// The TFM name, the font's identifier in the map.
     pub name: String,
     /// The scaled size in DVI units.
@@ -138,6 +142,8 @@ pub(crate) enum FontKind {
 /// A PDF font (pdf_font) and its resource name.
 #[derive(Clone, Debug)]
 pub(crate) struct PdfFont {
+    /// The first TfmFace's.
+    pub key: usize,
     pub ident: String,
     pub resource: String,
     pub kind: FontKind,
@@ -283,6 +289,7 @@ impl Interp {
                         let id = self.font_ids;
                         self.font_ids += 1;
                         self.fonts.push(PdfFont {
+                            key: face.key,
                             ident: face.name.clone(),
                             resource: format!("F{id}"),
                             kind: match (&face.bitmap, &face.map) {
@@ -372,6 +379,7 @@ impl Interp {
                                 })
                             };
                             self.fonts.push(PdfFont {
+                                key: 0,
                                 ident: key.clone(),
                                 resource: format!("F{id}"),
                                 kind: FontKind::Cid {
@@ -610,10 +618,18 @@ impl Interp {
                     self.dev.set_string(h, v.saturating_neg(), &[code], width, dev);
                 }
                 Op::Glyphs { h, v, font, glyphs, text } => {
-                    let (dev, advances, _rgba) = match self.locate_native(native, *font) {
-                        Some(loaded) => (loaded.dev_font, loaded.advances.clone(), loaded.rgba),
-                        None => continue,
-                    };
+                    let face = &native[*font];
+                    let loaded = self.locate_native(native, *font).map(|loaded| (loaded.dev_font, loaded.advances.clone()));
+                    // The glyphs the font does not have; all of them when it
+                    // cannot be read.
+                    let count = loaded.as_ref().map_or(0, |(_, advances)| advances.len());
+                    if glyphs.iter().any(|glyph| usize::from(glyph.2) >= count) {
+                        let named = undrawn::native(&face.path, face.index);
+                        for glyph in glyphs.iter().filter(|glyph| usize::from(glyph.2) >= count) {
+                            undrawn::note(&named, glyph.2, Reason::NoGlyph);
+                        }
+                    }
+                    let Some((dev, advances)) = loaded else { continue };
                     let font_id = self.dev.fonts[dev].font_id;
                     if !text.is_empty() {
                         self.dev.graphics_mode();
@@ -741,7 +757,8 @@ pub(crate) fn write_fonts(pdf: &mut Writer, fonts: &[PdfFont], agl: &super::agl:
 /// The subset cache: a font's objects by font program and glyph set, so a
 /// document written again (a keystroke's preview) subsets and compresses
 /// only fonts whose glyphs changed.
-type FontCache = std::collections::HashMap<Vec<u8>, (Arc<super::obj::Recording>, Option<u32>)>;
+/// With them, the characters it could not draw.
+type FontCache = std::collections::HashMap<Vec<u8>, (Arc<super::obj::Recording>, Option<u32>, Arc<Vec<(u16, Reason)>>)>;
 
 static FONT_CACHE: std::sync::OnceLock<std::sync::Mutex<(FontCache, usize)>> = std::sync::OnceLock::new();
 
@@ -800,35 +817,55 @@ fn unembeddable(font: &PdfFont) -> &'static str {
 }
 
 fn write_cached_font(pdf: &mut Writer, font: &PdfFont, agl: &super::agl::GlyphList) -> Option<u32> {
+    let mut dropped = Vec::new();
     // Quick to write, and its name says nothing about its bitmaps.
     if matches!(font.kind, FontKind::Bitmap { .. }) {
-        return write_font(pdf, font, agl);
+        let root = write_font(pdf, font, agl, &mut dropped);
+        note_undrawn(font, &dropped);
+        return root;
     }
     let cache = FONT_CACHE.get_or_init(Default::default);
     let key = font_key(font);
     let found = cache.lock().ok().and_then(|cache| cache.0.get(&key).cloned());
-    let (recording, root) = match found {
+    let (recording, root, dropped) = match found {
         Some(found) => found,
         None => {
             let mut recording = super::obj::Recording::default();
-            let root = write_font(&mut recording, font, agl);
-            let recording = Arc::new(recording);
+            let root = write_font(&mut recording, font, agl, &mut dropped);
+            let (recording, dropped) = (Arc::new(recording), Arc::new(dropped));
             if let Ok(mut cache) = cache.lock() {
                 let size = recording.size();
                 if cache.1 + size > FONT_CACHE_BYTES {
                     *cache = Default::default();
                 }
                 cache.1 += size;
-                cache.0.insert(key, (recording.clone(), root));
+                cache.0.insert(key, (recording.clone(), root, dropped.clone()));
             }
-            (recording, root)
+            (recording, root, dropped)
         }
     };
+    note_undrawn(font, &dropped);
     let labels = recording.replay(pdf);
     root.map(|root| labels[root as usize])
 }
 
-fn write_font(pdf: &mut dyn super::obj::Sink, font: &PdfFont, agl: &super::agl::GlyphList) -> Option<u32> {
+/// The characters `write_font` left out.
+fn note_undrawn(font: &PdfFont, dropped: &[(u16, Reason)]) {
+    if dropped.is_empty() {
+        return;
+    }
+    // The identity of a native font is its file, then face, direction, size
+    // and variations.
+    let named = match &font.kind {
+        FontKind::Cid { index, .. } => undrawn::native(font.ident.rsplitn(6, '/').last().unwrap_or(&font.ident), *index),
+        FontKind::Type1 { .. } | FontKind::Bitmap { .. } => undrawn::tfm(font.key),
+    };
+    for &(code, reason) in dropped {
+        undrawn::note(&named, code, reason);
+    }
+}
+
+fn write_font(pdf: &mut dyn super::obj::Sink, font: &PdfFont, agl: &super::agl::GlyphList, dropped: &mut Vec<(u16, Reason)>) -> Option<u32> {
     match &font.kind {
         FontKind::Cid { data, index, truetype, vertical, used, .. } => {
             let sfnt = Sfnt::open(data, *index)?;
@@ -871,6 +908,7 @@ fn write_font(pdf: &mut dyn super::obj::Sink, font: &PdfFont, agl: &super::agl::
             } else {
                 {
                     let subset = super::cidtype0::subset(data, *index, used, &tag, *vertical)?;
+                    dropped.extend(subset.missing.iter().map(|&cid| (cid, Reason::NoGlyph)));
                     descriptor_at = Some(3 + subset.descriptor_at);
                     // The CFF's own name (a TTC's faces can share one CFF).
                     fontname = format!("{tag}+{}", subset.base_font);
@@ -930,7 +968,10 @@ fn write_font(pdf: &mut dyn super::obj::Sink, font: &PdfFont, agl: &super::agl::
             pdf.object(type0, &Obj::Dict(dict));
             Some(type0)
         }
-        FontKind::Bitmap { bitmap, size, fix_widths, used } => write_bitmap_font(pdf, bitmap, *size, fix_widths, used),
+        FontKind::Bitmap { bitmap, size, fix_widths, used } => {
+            dropped.extend((0..=255u8).filter(|&code| used[usize::from(code)] && !bitmap.has(code)).map(|code| (code.into(), Reason::NoGlyph)));
+            write_bitmap_font(pdf, bitmap, *size, fix_widths, used)
+        }
         FontKind::Type1 { pfb, encoding, enc_name, used } => {
             let mut used_bytes = Vec::new();
             for (code, &on) in used.iter().enumerate() {
@@ -942,6 +983,10 @@ fn write_font(pdf: &mut dyn super::obj::Sink, font: &PdfFont, agl: &super::agl::
             let tag = subset_tag(&name, &used_bytes);
             let encoding_vec = encoding.as_ref().map(|vector| vector.as_slice());
             let font = super::t1::load(pfb, encoding_vec, used, &tag).ok()?;
+            for code in (0..256).filter(|&code| used[code] && !font.used[code]) {
+                let named = font.encoding[code].as_deref().is_some_and(|name| name != ".notdef");
+                dropped.push((code as u16, if named { Reason::NoGlyph } else { Reason::NoName }));
+            }
             let fullname = format!("{tag}+{}", font.font_name);
             let reference = pdf.alloc();
             let mut dict = Dict::new();

@@ -1078,3 +1078,25 @@ fn helvetica_neue_ligatures_if_installed() {
         assert!(cmap.contains(&format!("<{glyph:04X}> <{:04X}>", code as u32)), "{code}: {cmap}");
     }
 }
+
+/// A native font's glyphs past its last one, once with an earlier job's
+/// font still kept.
+#[test]
+#[ignore = "needs TeX Live"]
+fn native_glyphs_that_are_not_drawn_are_named() {
+    let mut job = job(7, b"", None);
+    job.blob(1, &tex_file("lmroman10-regular.otf").unwrap());
+    send_native(&mut job);
+    let count = 821;
+    let mut marks = Marks::default();
+    for glyph in [27, 60_000, count - 1, count + 100, 60_000] {
+        marks.native(0, 10 * PT, 7, &[(glyph, 0)]);
+    }
+    page(&mut job, 0, &marks, false);
+    job.render(0, 0, 1);
+    let mut server = crate::server::Server::new();
+    for _ in 0..2 {
+        let name = "lmroman10-regular.otf 0".to_owned();
+        assert_eq!(crate::ntpf16_tests::undrawn(&mut server, &job), (vec![(name.clone(), 921, 2), (name, 60_000, 2)], false));
+    }
+}

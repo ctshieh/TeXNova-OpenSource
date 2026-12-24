@@ -26,6 +26,7 @@ use crate::layout::{
     DIRECT_ALWAYS, DIRECT_PAGE, SET_ORIGIN,
 };
 use crate::scaled::{dimension, Unit};
+use crate::undrawn::{self, Reason};
 
 pub(crate) use type1::regular_program;
 pub use type1::{FontResourceError, GlyphUnicode, Type1Font, Type1Program};
@@ -549,6 +550,7 @@ fn write_pages(
             }
         }
     }
+    note_undrawn(fonts, &used, &needed);
     let mut tags = std::collections::HashSet::new();
     let mut imports = image::Imports::default();
     // NTPF 1.3: the descriptors of the included pages' fonts come first,
@@ -1377,6 +1379,30 @@ fn scan_glyphs<'a>(
         }
     }
     Ok(())
+}
+
+/// NTPF 1.7: names the characters of the fonts written that come out as
+/// .notdef or as nothing. Of a font that is not embedded and has no encoding
+/// file nothing is known.
+fn note_undrawn(fonts: &[Type1Font<'_>], used: &[[bool; 256]], needed: &[bool]) {
+    // Fonts share programs (`Type1Font::program`).
+    let mut programs: HashMap<*const subset::Program, std::collections::HashSet<&[u8]>> = HashMap::new();
+    for ((resource, slots), _) in fonts.iter().zip(used).zip(needed).filter(|(_, needed)| **needed) {
+        let glyphs = match resource.program().filter(|_| resource.embedded) {
+            Some(program) => Some(&*programs.entry(program).or_insert_with(|| program.glyph_names())),
+            None => None,
+        };
+        for code in (0..=255u8).filter(|&code| slots[usize::from(code)]) {
+            let reason = match (&resource.bitmap, resource.names[usize::from(code)].filter(|name| *name != ".notdef")) {
+                (Some(bitmap), _) => (!bitmap.has(code)).then_some(Reason::NoGlyph),
+                (None, None) => (resource.embedded || resource.map_encoding).then_some(Reason::NoName),
+                (None, Some(name)) => glyphs.filter(|glyphs| !glyphs.contains(name.as_bytes())).map(|_| Reason::NoGlyph),
+            };
+            if let Some(reason) = reason {
+                undrawn::note(&undrawn::tfm(font_address(resource.font)), code.into(), reason);
+            }
+        }
+    }
 }
 
 /// What a page or form stream uses: fonts, and images and forms in the

@@ -334,6 +334,11 @@ impl Program {
         false
     }
 
+    /// The names of the glyphs it has.
+    pub(crate) fn glyph_names(&self) -> HashSet<&[u8]> {
+        self.charstrings.1.iter().map(|entry| entry.key.as_slice()).collect()
+    }
+
     /// The program with the glyphs `shown` (by name), renamed with its
     /// subset tag; `taken` holds the tags already given in this PDF.
     /// `codes` are the codes shown and their glyph names, ascending.

@@ -10,6 +10,7 @@ mod font;
 mod layout;
 mod native_font;
 mod scaled;
+mod undrawn;
 
 #[allow(dead_code, unused_imports)]
 pub mod pdf;

@@ -17,6 +17,7 @@ use crate::layout::{
 };
 use crate::native_font::{NativeFont, SharedProgram};
 use crate::pdf::{self, Document, GlyphUnicode, Paper, PdfError, Type1Font};
+use crate::undrawn::{self, FontRef};
 use crate::wire::{self, Malformed, Reader, Writer};
 
 /// Error codes of an ERROR reply.
@@ -337,8 +338,10 @@ impl Server {
                 let sink = r.opt(|r| r.str().map(str::to_owned))?;
                 // NTPF 1.2: a preview's fonts carry the range's glyphs only.
                 let range_glyphs = if r.is_empty() { false } else { r.bool()? };
-                // DONE holds a flag, a length and the PDF.
-                let most = [self.max_pdf, sink.is_none().then_some(u64::from(u32::MAX) - 5)].into_iter().flatten().min();
+                // DONE holds a flag, a length and the PDF, and in 1.7 the
+                // characters not drawn.
+                let more = if self.minor >= 7 { undrawn::MOST_BYTES } else { 0 };
+                let most = [self.max_pdf, sink.is_none().then_some(u64::from(u32::MAX) - 5 - more)].into_iter().flatten().min();
                 // The caller's ceiling holds for what is parsed of included
                 // files too.
                 let files = Files::new(self.max_pdf.map_or(usize::MAX, |most| usize::try_from(most).unwrap_or(usize::MAX).max(MIN_PARSED)));
@@ -366,6 +369,9 @@ impl Server {
                         w.u8(1).u64(pdf.len() as u64);
                     }
                 }
+                if self.minor >= 7 {
+                    write_undrawn(&mut w);
+                }
                 return Ok(Step::Reply(wire::DONE, w.out));
             }
             wire::QUIT => return Ok(Step::Quit),
@@ -384,6 +390,7 @@ impl Server {
             self.glyph_lists = Some(settings.glyph_lists.clone());
         }
         let tables = Tables::decode(self)?;
+        undrawn::start(tables.addresses());
         if settings.xetex && !(tables.expands.is_empty() && tables.named.is_empty()) {
             return Err(Failure::protocol("FONT_EXPAND and TYPE1_NAMED are for pdfTeX-mode jobs"));
         }
@@ -1244,6 +1251,13 @@ impl Tables {
         Ok(list)
     }
 
+    /// The FONT that each font is, or was made for: an expanded one's base.
+    fn addresses(&self) -> HashMap<usize, u32> {
+        let own = self.fonts.iter().map(|(&id, font)| (pdf::font_address(font), self.dictionary_font(id)));
+        let locals = self.expanded_vfs.locals.iter().map(|local| (pdf::font_address(&local.font), self.dictionary_font(local.of)));
+        own.chain(locals).collect()
+    }
+
     /// The FONT whose dictionary shows font `id`: an expanded font's base.
     fn dictionary_font(&self, mut id: u32) -> u32 {
         // A FONT_EXPAND's base has a smaller id or is no FONT_EXPAND, or
@@ -1489,6 +1503,20 @@ fn with_form_marks<'t>(marks: &[Mark<'t>], forms: &OwnMarks<'t>) -> Vec<Mark<'t>
             other => other.clone(),
         })
         .collect()
+}
+
+/// NTPF 1.7, part 8: DONE ends with the characters that are not drawn.
+fn write_undrawn(w: &mut Writer) {
+    let undrawn = undrawn::take();
+    w.u32(undrawn.list.len() as u32);
+    for (font, code, reason) in &undrawn.list {
+        match font {
+            FontRef::Tfm(id) => w.u8(1).u32(*id),
+            FontRef::Native(file, face) => w.u8(2).bytes(file.as_bytes()).u32(*face),
+        };
+        w.u32(u32::from(*code)).u8(*reason as u8);
+    }
+    w.u8(u8::from(undrawn.more));
 }
 
 /// An OBJECT, its 1.1 numbers, and (1.3) a form's immediacy and marks.

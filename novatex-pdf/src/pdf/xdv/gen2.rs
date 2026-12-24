@@ -101,6 +101,7 @@ fn interpret(
         };
         tfm_index.insert(crate::pdf::font_address(font), tfm.len());
         tfm.push(TfmFace {
+            key: crate::pdf::font_address(font),
             name: ident,
             size: font.size(),
             fix_widths: Arc::new(widths),

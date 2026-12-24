@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use crate::font::Font;
 use crate::layout::{Glyph, Mark, Page, SourceTag};
+use crate::undrawn::{self, Reason};
 
 const PRE: u8 = 247;
 const POST: u8 = 248;
@@ -311,6 +312,7 @@ impl<'a> Expansion<'_, 'a> {
         let Some(resource) = self.virtuals.get(&std::ptr::from_ref(font)).copied() else { return Ok(()) };
         let Some(bytes) = &resource.vf.packets[usize::from(code)] else {
             // char_warning: the character is missing, nothing is set.
+            undrawn::note(&undrawn::tfm(crate::pdf::font_address(font)), code.into(), Reason::NoPacket);
             return Ok(());
         };
         let size = resource.font.size;

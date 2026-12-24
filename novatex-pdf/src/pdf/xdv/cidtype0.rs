@@ -20,6 +20,8 @@ const SFNT_POSTSCRIPT: u32 = 0x4f54_544f;
 
 /// What the CIDFontType0 of a subset needs.
 pub(crate) struct CidType0 {
+    /// The CIDs asked for that the font does not have.
+    pub missing: Vec<u16>,
     /// The uncompressed FontFile3 (/Subtype /CIDFontType0C) bytes.
     pub font_file: Vec<u8>,
     /// CIDFont /BaseFont and FontDescriptor /FontName without the subset
@@ -125,6 +127,7 @@ fn cid_dofont(sfnt: &Sfnt<'_>, mut cff: CffFont<'_>, used: &UsedGlyphs, vertical
     cff.read_charsets()?;
     let mut cid_to_gid = vec![0u16; 65536];
     used.insert(0);
+    let mut missing = Vec::new();
     let mut last_cid = 0u16;
     let mut num_glyphs = 0u16;
     let cids: Vec<u16> = used.iter().collect();
@@ -133,6 +136,7 @@ fn cid_dofont(sfnt: &Sfnt<'_>, mut cff: CffFont<'_>, used: &UsedGlyphs, vertical
         if cid != 0 && gid == 0 {
             // "Glyph for CID missing in font."
             used.remove(cid);
+            missing.push(cid);
             continue;
         }
         cid_to_gid[usize::from(cid)] = gid;
@@ -199,6 +203,7 @@ fn cid_dofont(sfnt: &Sfnt<'_>, mut cff: CffFont<'_>, used: &UsedGlyphs, vertical
     }
     let font_file = write_fontfile(&mut cff, &fontname)?;
     Some(CidType0 {
+        missing,
         font_file,
         base_font: fontname,
         cid_font,
@@ -248,6 +253,7 @@ fn t1c_dofont(sfnt: &Sfnt<'_>, mut cff: CffFont<'_>, used: &UsedGlyphs, vertical
     }
 
     cff.fdselect = Some(FdSelect::Format3(vec![(0, 0)]));
+    let missing = used.iter().filter(|&cid| usize::from(cid) >= scanned).collect();
     let glyphs: Vec<u16> = used.iter().take_while(|&cid| cid <= last_cid).skip(1).collect();
     cff.charsets = Some(Charsets::Format0(glyphs));
 
@@ -333,6 +339,7 @@ fn t1c_dofont(sfnt: &Sfnt<'_>, mut cff: CffFont<'_>, used: &UsedGlyphs, vertical
     }
     add_cid_metrics(sfnt, &mut cid_font, &cid_to_gid, last_cid, vertical)?;
     Some(CidType0 {
+        missing,
         font_file,
         base_font: fontname,
         cid_font,

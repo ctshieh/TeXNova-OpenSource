@@ -143,7 +143,7 @@ impl<'a> Type1Font<'a> {
         if !self.subset {
             return None;
         }
-        let program = self.shared.program.get_or_init(|| super::subset::Program::parse(&self.segments, self.lengths)).as_ref()?;
+        let program = self.program()?;
         let mut last = self.shared.last_subset.lock().unwrap();
         if let Some((names, subset)) = last.as_ref() {
             let tag = subset.name.split('+').next().unwrap_or("");
@@ -157,6 +157,12 @@ impl<'a> Type1Font<'a> {
         let subset = std::sync::Arc::new(program.subset(shown, codes, taken));
         *last = Some((shown.iter().map(|name| (*name).to_owned()).collect(), subset.clone()));
         Some(subset)
+    }
+
+    /// The parsed program; None for one that is embedded whole as it is
+    /// because its glyphs are not found.
+    pub(crate) fn program(&self) -> Option<&super::subset::Program> {
+        self.shared.program.get_or_init(|| super::subset::Program::parse(&self.segments, self.lengths)).as_ref()
     }
 
     /// Names the font's TFM: pdfTeX's ToUnicode looks up
