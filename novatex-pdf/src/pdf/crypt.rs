@@ -257,9 +257,11 @@ impl Crypt {
         if self.work.done.load(std::sync::atomic::Ordering::Relaxed) > self.work.most { Err(TOO_MUCH) } else { Ok(()) }
     }
 
-    /// How many crypt filters a name is looked for in.
+    /// How many entries looking for a crypt filter's method can meet: the
+    /// filters, and what they hold.
     pub(super) fn filter_count(&self) -> usize {
-        self.filters.as_ref().map_or(0, |filters| filters.0.len())
+        let own = |filter: &Obj| if let Obj::Dict(own) = filter { own.0.len() } else { 0 };
+        self.filters.as_ref().map_or(0, |filters| filters.0.iter().map(|(_, filter)| 1 + own(filter)).sum())
     }
 
     /// A crypt filter that streams have anyway.

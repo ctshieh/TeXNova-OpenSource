@@ -1031,6 +1031,7 @@ fn work_is_counted_when_it_is_done() {
         ("sections", chain(&table), Err(MUCH)),
         ("sections after a long trailer", long_trailer, Err(MUCH)),
         ("filters of /CF", filtered(&"/A << >> ".repeat(20_000), ""), Err(MUCH)),
+        ("a crypt filter's own dictionary", filtered(&format!("/Long << {} /CFM /AESV2 >> ", entries(20_000)), "/Name /Long"), Err(MUCH)),
         ("parameters of a /Crypt filter", filtered("", &entries(20_000)), Err(MUCH)),
         ("sections cut off", chain(&table[..table.len() - 30]), Err(MUCH)),
         ("section streams", chain(&[b"9 0 obj\n", &stream("/Type /XRef /W [0 0 0] /Filter /FlateDecode", &zeros)[..], b"endobj\n"].concat()), Err(MUCH)),
