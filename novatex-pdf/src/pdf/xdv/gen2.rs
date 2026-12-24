@@ -314,7 +314,7 @@ fn collect<'m>(
                     }
                     PdfWhatsit::Save => ops.push(Op::Save),
                     PdfWhatsit::Restore => ops.push(Op::Restore),
-                    PdfWhatsit::Other => {}
+                    PdfWhatsit::InterwordSpace(_) | PdfWhatsit::FakeSpace | PdfWhatsit::Other => {}
                 }
             }
             // pdfTeX's other whatsits have no XDV form.

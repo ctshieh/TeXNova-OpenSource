@@ -578,3 +578,219 @@ fn malformed_actual_text_is_an_error() {
     assert_eq!(error(&one(6, &[0x41])).0, 14);
     fuzz(&one(7, &[0x41, 0x28, 0xD800]), 200);
 }
+
+// Interword spaces, engine 0.
+
+/// The text of a content stream in its order: hexadecimal and literal
+/// strings, with `_` for a string of one space shown by `( )Tj`.
+fn shown(content: &str) -> String {
+    let mut text = String::new();
+    let bytes = content.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'(' if content[at..].starts_with("( )Tj") || content[at..].starts_with("( )]TJ") => {
+                text.push('_');
+                at += 3;
+            }
+            b'(' => {
+                let end = at + content[at..].find(')').unwrap();
+                text.push_str(&content[at + 1..end]);
+                at = end + 1;
+            }
+            b'<' => {
+                let end = at + content[at..].find('>').unwrap();
+                for code in (at + 1..end).step_by(2) {
+                    text.push(char::from(u8::from_str_radix(&content[code..code + 2], 16).unwrap()));
+                }
+                at = end + 1;
+            }
+            _ => at += 1,
+        }
+    }
+    text
+}
+
+fn spacing(marks: &mut Marks, kind: u8) {
+    whatsit(marks, 0, 0, |w| {
+        w.u8(kind);
+        if kind == 6 {
+            w.u32(0);
+        }
+    });
+}
+
+fn fake_space(marks: &mut Marks, h: i32, v: i32) {
+    whatsit(marks, h, v, |w| {
+        w.u8(8).u32(0);
+    });
+}
+
+const SPACED: &[(&str, i32)] = &[("cmr10", 10 * PT), ("cmbx12", 12 * PT), ("cmr5", 5 * PT), ("cmtt10", 10 * PT), ("cmti10", 50 * PT), ("cmsy10", 10 * PT), ("cmr10", 2 * PT)];
+
+/// Gaps around each font's threshold, on lines of one font, then changes of
+/// font, height and state, a form, and a second page: as pdfTeX.
+#[test]
+#[ignore = "needs TeX Live"]
+fn interword_spaces_as_pdftex() {
+    let dir = work_dir("spaces");
+    let mut job = Job::new(7);
+    job.settings(Settings::default());
+    let mut tex = String::from("\\catcode`\\{=1 \\catcode`\\}=2 \\pdfoutput=1 \\pdfcompresslevel=0 \\pdfobjcompresslevel=0 \\pdfpagewidth=600pt \\pdfpageheight=800pt \\pdfhorigin=0pt \\pdfvorigin=0pt \\batchmode ");
+    let mut fonts = Vec::new();
+    for (index, &(name, size)) in SPACED.iter().enumerate() {
+        let id = index as u32 + 1;
+        let font = tfm(name, Some(size));
+        // One name for each PDF font.
+        let first = SPACED.iter().position(|(other, _)| *other == name).unwrap() as u32 + 1;
+        job.blob(id, &tex_file(&format!("{name}.pfb")).unwrap());
+        job.font(id, &font, &[0, first]);
+        job.type1(id, id, None, Some(name), false, b"\0\0");
+        tex.push_str(&format!("\\font\\f{}={name} at {size}sp ", char::from(b'a' + index as u8)));
+        fonts.push(font);
+    }
+    // Each line: (font, gap before, raised by, character).
+    let mut lines: Vec<Vec<(usize, i32, i32, u8)>> = Vec::new();
+    for (index, font) in fonts.iter().enumerate() {
+        let limit = font.parameter(2).unwrap() - font.parameter(4).unwrap() - 6578;
+        let unit = SPACED[index].1 / 1000;
+        for around in [-2, 2] {
+            lines.push((0..12).map(|step| (index, if step == 0 { 0 } else { limit + around * unit + (step - 6) * unit / 5 }, 0, b'a' + step as u8)).collect());
+        }
+        lines.push([0, 0, PT, -PT, 5 * PT, 60 * PT].iter().map(|&gap| (index, gap, 0, b'A')).collect());
+    }
+    lines.push(vec![(0, 0, 0, b'a'), (1, 5 * PT, 0, b'b'), (0, 5 * PT, 0, b'c'), (2, 2 * PT, 0, b'd'), (1, 2 * PT, 0, b'e'), (0, 5 * PT, PT, b'f'), (0, 5 * PT, 0, b'g'), (0, 5 * PT, 10, b'h'), (5, 5 * PT, 0, b'i'), (0, 5 * PT, 0, b'j'), (0, 340 * PT, 0, b'k')]);
+    let top = |line: usize| 25 * (line as i32 + 1) * PT;
+    let set = |lines: &[Vec<(usize, i32, i32, u8)>], marks: &mut Marks, tex: &mut String| {
+        for (index, line) in lines.iter().enumerate() {
+            let mut h = 0;
+            tex.push_str(&format!("\\hbox to0pt{{\\raise-{}sp\\hbox{{", top(index)));
+            for &(font, gap, raise, code) in line {
+                h += gap;
+                marks.glyph(h, top(index) - raise, font as u32 + 1, code);
+                h += fonts[font].glyph(code).unwrap().width;
+                tex.push_str(&format!("\\kern{gap}sp\\raise{raise}sp\\hbox{{\\f{}\\char{code} }}", char::from(b'a' + font as u8)));
+            }
+            tex.push_str("}\\hss}");
+        }
+    };
+    let mut inner = Marks::default();
+    let form_lines = [vec![(0, 0, 0, b'x'), (0, 5 * PT, 0, b'y')]];
+    tex.push_str("\\setbox2\\hbox{");
+    set(&form_lines, &mut inner, &mut tex);
+    tex.push_str(&format!("\\hskip100pt}}\\ht2=40pt\\dp2=0pt\\immediate\\pdfxform2 "));
+    let (first, second) = (&lines[..], &lines[..2]);
+    let mut pages = Vec::new();
+    for (index, part) in [first, second, second].into_iter().enumerate() {
+        let mut marks = Marks::default();
+        tex.push_str("\\setbox1\\hbox{");
+        // On on the first page; off after a line of the second.
+        if index == 0 {
+            spacing(&mut marks, 6);
+            tex.push_str("\\pdfinterwordspaceon ");
+        }
+        set(part, &mut marks, &mut tex);
+        if index == 1 {
+            spacing(&mut marks, 7);
+            tex.push_str("\\pdfinterwordspaceoff ");
+            set(part, &mut marks, &mut tex);
+        }
+        tex.push_str("}\\ht1=0pt\\dp1=0pt\\shipout\\box1 ");
+        pages.push(marks);
+    }
+    std::fs::write(dir.join("t.tex"), format!("{tex}\\end\n")).unwrap();
+    run(&dir, "pdftex", &["-ini", "-etex", "-interaction=batchmode", "t.tex"]);
+    for (index, marks) in pages.iter().enumerate() {
+        let mut w = Writer::default();
+        w.u32(index as u32).u32(0).u32(0);
+        w.u8(1).u32((600 * PT) as u32).u32((800 * PT) as u32).u32(0).u32(0).bytes(b"").bytes(b"");
+        w.u32(marks.count()).out.extend_from_slice(marks.bytes());
+        w.u32(0);
+        job.send(wire::PAGE, w);
+    }
+    job.render(0, 0, 3);
+    job.record("spaces-17");
+    let got = job.pdf();
+    let want = std::fs::read(dir.join("t.pdf")).unwrap();
+    let streams = |pdf: &[u8]| -> Vec<String> {
+        objects(pdf).values().filter(|(_, data)| data.contains(" Tf") && data.contains(" Td")).map(|(_, data)| shown(data)).filter(|text| !text.starts_with('x')).collect()
+    };
+    let (a, b) = (streams(&got), streams(&want));
+    assert_eq!(a.len(), 3);
+    assert!(a[0].matches('_').count() > 40, "{a:?}");
+    assert_eq!(a, b);
+    let (a, b) = (drawn(&dir, "got", &got), drawn(&dir, "want", &want));
+    assert!(a.0.iter().filter(|&&byte| byte == 0).count() > 20_000, "nothing drawn");
+    assert!(a.0 == b.0, "the pages differ at 600 dpi");
+    // The state goes on to a range that starts later.
+    let pages: Vec<String> = [(1, 2), (2, 3)].iter().map(|&(start, end)| {
+        job.messages.pop();
+        job.render(0, start, end);
+        streams(&job.pdf()).remove(0)
+    }).collect();
+    assert_eq!(pages, streams(&want)[1..]);
+}
+
+/// The space font: there only when used, in a form's resources too.
+#[test]
+#[ignore = "needs TeX Live"]
+fn a_space_font_of_its_own() {
+    let r10 = tfm("cmr10", None);
+    let run = |minor: u16, build: &dyn Fn(&mut Marks), inner: &Marks| {
+        let mut job = Job::new(minor);
+        job.settings(Settings::default());
+        job.blob(1, &tex_file("cmr10.pfb").unwrap());
+        job.font(1, &r10, &[0, 1]);
+        job.type1(1, 1, None, Some("cmr10"), false, b"\0\0");
+        let mut marks = Marks::default();
+        build(&mut marks);
+        if inner.count() > 0 {
+            send_form(&mut job, 1, &FormObject::default(), inner);
+            marks.form(0, 100 * PT, 1, inner);
+        }
+        job.page(0, &marks, None);
+        job.render(0, 0, 1);
+        job
+    };
+    let words = |marks: &mut Marks| {
+        marks.glyph(0, 20 * PT, 1, b'a').glyph(10 * PT, 20 * PT, 1, b'b').glyph(0, 40 * PT, 1, b'c');
+    };
+    let count = |pdf: &[u8]| objects(pdf).values().filter(|(text, _)| text.contains("/Type3")).count();
+    let none = Marks::default();
+    let on = |marks: &mut Marks| {
+        spacing(marks, 6);
+        words(marks);
+    };
+    let pdf = run(7, &on, &none).pdf();
+    assert_eq!(count(&pdf), 1);
+    let dir = work_dir("space-font");
+    assert_eq!(String::from_utf8_lossy(&drawn(&dir, "t", &pdf).1).trim(), "a b\nc");
+    // Off again: the bytes of a job without them.
+    let plain = run(7, &words, &none).pdf();
+    assert_eq!(count(&plain), 0);
+    assert!(plain == run(7, &|marks| { spacing(marks, 6); spacing(marks, 7); words(marks); }, &none).pdf());
+    // Only in a form.
+    let mut inner = Marks::default();
+    inner.glyph(0, 5 * PT, 1, b'x').glyph(10 * PT, 5 * PT, 1, b'y');
+    let pdf = run(7, &|marks| spacing(marks, 6), &inner).pdf();
+    let all = objects(&pdf);
+    assert!(all.values().any(|(text, _)| text.contains("/Form") && text.contains("/F0 ")), "{all:?}");
+    assert!(!all.values().any(|(text, _)| text.contains("/Type /Page ") && text.contains("/F0 ")));
+    // Fake spaces: alone, between glyphs and at another height.
+    let pdf = run(7, &|marks| {
+        marks.glyph(0, 20 * PT, 1, b'a');
+        fake_space(marks, 5 * PT, 20 * PT);
+        marks.glyph(5 * PT, 20 * PT, 1, b'b');
+        fake_space(marks, 0, 60 * PT);
+    }, &none).pdf();
+    let page = contents(&pdf).remove(0);
+    assert_eq!(shown(&page), "a_b_");
+    assert!(page.contains("4.981 0.000 Td"), "{page}");
+    // PDFKit reads "a b", though a and b touch, by the font's descriptor.
+    std::fs::write(dir.join("fake.pdf"), &pdf).unwrap();
+    assert!(objects(&pdf).values().any(|(text, _)| text.contains("/Type3") && text.contains("/FontDescriptor ")));
+    // Before 1.7, and with a font of the job: errors.
+    assert_eq!(error(&run(6, &on, &none)).0, 14);
+    assert_eq!(error(&run(7, &|marks| whatsit(marks, 0, 0, |w| { w.u8(6).u32(1); }), &none)).0, 14);
+    fuzz(&run(7, &on, &inner), 300);
+}

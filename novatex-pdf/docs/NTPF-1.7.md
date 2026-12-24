@@ -74,3 +74,27 @@ A mark of tag 11 is a tag 10 with its text:
 - `pdf:content ops` writes `q 1 0 0 1 x y cm ops Q`, (x, y) the
   current point; no `cm` at (0, 0).
 - `@name` is as in 1.6: known from its `pdf:obj` or `pdf:stream` on.
+
+## 4. Spaces between words in pdfTeX mode
+
+Three kinds of whatsit (tag 4) after 5. Below minor 7 they are ERROR 14.
+
+    6  \pdfinterwordspaceon    font u32
+    7  \pdfinterwordspaceoff
+    8  \pdffakespace           font u32
+
+- `font` is 0, the back end's own space font `/F0`: a Type 3 font whose one
+  character, 32, has no mark. Its descriptor gives an ascent and a descent,
+  without which PDFKit takes no space from it. Other values are reserved: ERROR 14. The font
+  is in the PDF only when a space is written.
+- On and off hold from their place in the marks on, over pages and, where
+  they are written, forms.
+- While on, a space goes in before a glyph when the glyph is in the text
+  object and on the line of the one before it, its font's interword space
+  (fontdimen 2) is over 1 bp, and the gap is over that space less its
+  shrink (fontdimen 4) and 0.1 bp. None follows a fake space.
+- A fake space is written at the mark's point, on or off.
+- No glyph moves: a new `Td` follows each space.
+- Measured on pdfTeX, which differs in one thing: in a font that itself has
+  the glyph `space` at 32 it writes that glyph and not its space font.
+- In XeTeX mode the three do nothing.

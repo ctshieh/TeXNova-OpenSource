@@ -630,7 +630,10 @@ fn write_pages(
         let own = numbering.and_then(|numbering| numbering.pages.get(page_index).copied().flatten());
         let stream = own.map_or_else(|| pdf.reserve(), |own| own.contents);
         pdf.stream(stream, "", &[&content])?;
-        let font_resources = font_entries(&resources, names.is_some(), &base, &resource_ids)?;
+        let mut font_resources = font_entries(&resources, names.is_some(), &base, &resource_ids)?;
+        if resources.space {
+            font_resources.push_str(&stacks.space_entry(&mut pdf));
+        }
         let xobjects = XObjects { written: &mut records.written, imports: &mut imports }.write(&mut pdf, &resources, settings, document, fonts, &indices, &base, &resource_ids, &mut stacks)?;
         let media_box = if media_box_per_page || paper.derives_size() {
             format!(
@@ -744,6 +747,9 @@ fn write_pages(
         }
     }
     imports.fonts.finish(&mut pdf)?;
+    if let Some(number) = stacks.space_font {
+        write_space_font(&mut pdf, number)?;
+    }
     // NTPF 1.3: the document's fonts that share a descriptor take its
     // /FontName.
     for (number, text, descriptor) in deferred {
@@ -1288,6 +1294,9 @@ fn advance_color_stacks(marks: &[Mark<'_>], stacks: &mut ColorStacks) {
                 _ => {}
             }
         }
+        if let Mark::Pdf { whatsit: PdfWhatsit::InterwordSpace(on), .. } = mark {
+            stacks.interword = *on;
+        }
     }
 }
 
@@ -1364,6 +1373,8 @@ fn scan_glyphs<'a>(
 #[derive(Default)]
 struct Resources<'a> {
     fonts: Vec<bool>,
+    /// NTPF 1.7: the back end's space font is used.
+    space: bool,
     /// NTPF 1.3: each name and a font of it, in the order first selected.
     names: Vec<(u32, usize)>,
     images: Vec<i32>,
@@ -1450,7 +1461,10 @@ impl XObjects<'_> {
             let mut inner = Resources { fonts: vec![false; fonts.len()], ..Resources::default() };
             let mut content = Vec::new();
             page_content(marks, paper, false, indices, document.names.as_ref(), &mut inner, stacks, &mut content, settings)?;
-            let font_resources = font_entries(&inner, document.names.is_some(), base, font_ids)?;
+            let mut font_resources = font_entries(&inner, document.names.is_some(), base, font_ids)?;
+            if inner.space {
+                font_resources.push_str(&stacks.space_entry(pdf));
+            }
             let xobjects = self.write(pdf, &inner, settings, document, fonts, indices, base, font_ids, stacks)?;
             let fonts_entry = if font_resources.is_empty() { String::new() } else { format!(" /Font <<{font_resources} >>") };
             let mut form_resources = format!("<<{}{fonts_entry}{xobjects} >>", spaced(extra));
@@ -1864,6 +1878,23 @@ fn bitmap_font_objects(
     Ok(object)
 }
 
+/// NTPF 1.7: the font of interword and fake spaces, under `number`: a
+/// space without a mark, a third of an em wide as pdfTeX's dummy-space.
+/// PDFKit takes no space from a font without an ascent and a descent, so
+/// it has a descriptor.
+fn write_space_font(pdf: &mut Pdf, number: usize) -> Result<(), PdfError> {
+    let [space, unicode, descriptor] = [pdf.reserve(), pdf.reserve(), pdf.reserve()];
+    pdf.stream(space, "", &[b"333 0 0 0 0 0 d1"])?;
+    pdf.stream(unicode, "", &[cmap(&[(32, " ".into())]).as_bytes()])?;
+    pdf.object(
+        descriptor,
+        "<<\n/Type /FontDescriptor\n/FontName /NovaTeX-Space\n/Flags 4\n/FontBBox [0 -250 1000 750]\n/ItalicAngle 0\n/Ascent 750\n/Descent -250\n/CapHeight 0\n/StemV 0\n>>",
+    )?;
+    pdf.object(number, &format!(
+        "<<\n/Type /Font\n/Subtype /Type3\n/Name /F0\n/FontMatrix [0.001 0 0 0.001 0 0]\n/FontBBox [ 0 -250 1000 750 ]\n/Resources << >>\n/FirstChar 32\n/LastChar 32\n/Widths [333 ]\n/Encoding << /Type /Encoding /Differences [32/space] >>\n/CharProcs << /space {space} 0 R >>\n/ToUnicode {unicode} 0 R\n/FontDescriptor {descriptor} 0 R\n>>"
+    ))
+}
+
 /// The glyphs every font sharing one Type 1 program shows: by name, and
 /// the codes naming them for the subset's built-in encoding.
 #[derive(Default)]
@@ -1956,14 +1987,21 @@ fn ptex_cmap_text(ordering: Option<&str>, mappings: &[(usize, std::borrow::Cow<'
 }
 
 /// pdfTeX's color stacks (utils.c colstack_type) in page mode, carried
-/// from page to page; an empty current string is a NULL one.
+/// from page to page; an empty current string is a NULL one. With what
+/// else goes from one content stream to the next.
 pub(crate) struct ColorStacks {
+    /// NTPF 1.7: \pdfinterwordspaceon is in force.
+    interword: bool,
+    /// The object of the back end's space font, once a stream uses it.
+    space_font: Option<usize>,
     stacks: Vec<(crate::expand::pdf::ColorStackInit, Vec<u8>, Vec<Vec<u8>>)>,
 }
 
 impl ColorStacks {
     pub(crate) fn new(settings: &PdfSettings) -> Self {
         Self {
+            interword: false,
+            space_font: None,
             stacks: settings
                 .color_stacks()
                 .into_iter()
@@ -1996,6 +2034,11 @@ impl ColorStacks {
         (!current.is_empty()).then(|| (current.clone(), mode))
     }
 
+    /// The /Font entry of the space font.
+    fn space_entry(&mut self, pdf: &mut Pdf) -> String {
+        format!(" /F0 {} 0 R", *self.space_font.get_or_insert_with(|| pdf.reserve()))
+    }
+
     /// pdf_out_colorstack_startpage: each page-start stack's current
     /// literal and mode.
     pub(crate) fn page_start(&self) -> Vec<(Vec<u8>, u8)> {
@@ -2024,6 +2067,18 @@ impl Content<'_> {
             writeln!(self.out, "1 0 0 1 {} {} cm", Decimal(dx, 3), Decimal(dy, 3)).unwrap();
             self.origin.0 += dx_sp;
             self.origin.1 += dy_sp;
+        }
+    }
+
+    /// pdf_begin_text's origin, before the first glyph of a text object.
+    fn text_origin(&mut self) {
+        if self.text.font.is_none() {
+            // pdf_set_origin(0, cur_page_height).
+            self.set_origin(0, 0);
+            // pdf_tj_start_h := pdf_h := pdf_origin_h, and pdf_v: a residue
+            // under min_bp_val stays in the origin.
+            self.text.line_x = self.origin.0;
+            self.text.line_y = self.origin.1;
         }
     }
 
@@ -2085,20 +2140,13 @@ fn page_content<'a>(
                 let index = indices[&font_key(glyph.font)];
                 resources.fonts[index] = true;
                 let (x, y) = pdf_coordinates(paper, h, v);
-                if content.text.font.is_none() {
-                    // pdf_begin_text: pdf_set_origin(0, cur_page_height).
-                    content.set_origin(0, 0);
-                    // pdf_tj_start_h := pdf_h := pdf_origin_h, and pdf_v:
-                    // a residue under min_bp_val stays in the origin.
-                    content.text.line_x = content.origin.0;
-                    content.text.line_y = content.origin.1;
-                }
+                content.text_origin();
                 match names.and_then(|names| names.fonts.get(&font_address(glyph.font))) {
                     Some(named) => {
                         if !resources.names.iter().any(|(name, _)| *name == named.name) {
                             resources.names.push((named.name, index));
                         }
-                        content.text.glyph_named(content.out, *named, content.origin, x, y, glyph);
+                        resources.space |= content.text.glyph_named(content.out, *named, content.origin, x, y, glyph, stacks.interword);
                     }
                     None => content.text.glyph(content.out, index, x, y, glyph),
                 }
@@ -2124,6 +2172,12 @@ fn page_content<'a>(
                     }
                     PdfWhatsit::Save => content.literal(b"q", SET_ORIGIN, x, y),
                     PdfWhatsit::Restore => content.literal(b"Q", SET_ORIGIN, x, y),
+                    PdfWhatsit::InterwordSpace(on) => stacks.interword = *on,
+                    PdfWhatsit::FakeSpace => {
+                        content.text_origin();
+                        content.text.fake_space(content.out, content.origin, x, y);
+                        resources.space = true;
+                    }
                     _ => {}
                 }
             }
@@ -2214,6 +2268,18 @@ struct Text {
     current: Option<*const Font>,
     tf: Option<(u32, i64)>,
     scale: i32,
+    /// NTPF 1.7: a fake space was the last thing set.
+    fake: bool,
+}
+
+/// NTPF 1.7: whether a move by `distance` before a glyph of `font`, on the
+/// same line, is a space between words. pdfTeX (measured): the font has an
+/// interword space over 1 bp, and the distance is over that space, shrunk
+/// as far as it goes, less 0.1 bp.
+fn is_interword(font: &Font, distance: i64) -> bool {
+    let parameter = |number| i64::from(font.parameter(number).unwrap_or(0));
+    let (space, one_bp) = (parameter(2), i64::from(ONE_BP));
+    space > one_bp && distance > (space - parameter(4) - one_bp / 10).max(0)
 }
 
 impl Text {
@@ -2292,8 +2358,10 @@ impl Text {
         x: i64,
         y: i64,
         glyph: crate::layout::Glyph<'_>,
-    ) {
+        interword: bool,
+    ) -> bool {
         let new_text = self.font.is_none();
+        let fake = std::mem::take(&mut self.fake);
         if new_text {
             out.extend_from_slice(b"BT\n");
             self.font = Some(0);
@@ -2326,23 +2394,15 @@ impl Text {
         } else {
             (0, 0)
         };
-        if new_text || dy != 0 || adjustment.abs() >= 32_768 || named.expand != self.scale {
+        let moved = if adjustment.abs() < 32_768 { advance } else { distance };
+        let space = interword && !new_text && !fake && dy == 0 && is_interword(glyph.font, moved);
+        if space {
+            // Where the last glyph ended, in the size of the next.
             self.end_string(out);
-            if named.expand != 0 || self.scale != 0 {
-                // An absolute text matrix while either scale is not 1.
-                let (tx, tx_sp) = divide_scaled(x - origin.0, ONE_HUNDRED_BP, 5);
-                let (ty, ty_sp) = divide_scaled(y - origin.1, ONE_HUNDRED_BP, 5);
-                writeln!(out, "{} 0 0 1 {} {} Tm", Decimal(i64::from(1000 + named.expand), 3), Decimal(tx, 3), Decimal(ty, 3)).unwrap();
-                self.line_x = origin.0 + tx_sp;
-                self.line_y = origin.1 + ty_sp;
-                self.scale = named.expand;
-            } else {
-                let (dx, dx_sp) = divide_scaled(x - self.line_x, ONE_HUNDRED_BP, 5);
-                writeln!(out, "{} {} Td", Decimal(dx, 3), Decimal(dy, 3)).unwrap();
-                self.line_x += dx_sp;
-                self.line_y += dy_sp;
-            }
-            self.advance = 0;
+            writeln!(out, "/F0 {size_text} Tf\n( )Tj\n/F{} {size_text} Tf", named.name).unwrap();
+        }
+        if new_text || dy != 0 || adjustment.abs() >= 32_768 || named.expand != self.scale || space || fake {
+            self.move_to(out, named.expand, origin, x, y, (dy, dy_sp));
             adjustment = 0;
             advance = 0;
         }
@@ -2368,6 +2428,44 @@ impl Text {
             let (amount, _) = divide_scaled(scaled(width, self.scale), effective_size, 4);
             unscaled(amount, 10_000, self.scale)
         };
+        space
+    }
+
+    /// Starts a line of text at (x, y), `dy` below or above the last, with
+    /// an expanded font's scale.
+    fn move_to(&mut self, out: &mut Vec<u8>, expand: i32, origin: (i64, i64), x: i64, y: i64, (dy, dy_sp): (i64, i64)) {
+        self.end_string(out);
+        if expand != 0 || self.scale != 0 {
+            // An absolute text matrix while either scale is not 1.
+            let (tx, tx_sp) = divide_scaled(x - origin.0, ONE_HUNDRED_BP, 5);
+            let (ty, ty_sp) = divide_scaled(y - origin.1, ONE_HUNDRED_BP, 5);
+            writeln!(out, "{} 0 0 1 {} {} Tm", Decimal(i64::from(1000 + expand), 3), Decimal(tx, 3), Decimal(ty, 3)).unwrap();
+            self.line_x = origin.0 + tx_sp;
+            self.line_y = origin.1 + ty_sp;
+            self.scale = expand;
+        } else {
+            let (dx, dx_sp) = divide_scaled(x - self.line_x, ONE_HUNDRED_BP, 5);
+            writeln!(out, "{} {} Td", Decimal(dx, 3), Decimal(dy, 3)).unwrap();
+            self.line_x += dx_sp;
+            self.line_y += dy_sp;
+        }
+        self.advance = 0;
+    }
+
+    /// NTPF 1.7: \pdffakespace, a space at (x, y) that moves nothing, in
+    /// the size of the text before it or, first in a text object, 10pt.
+    fn fake_space(&mut self, out: &mut Vec<u8>, origin: (i64, i64), x: i64, y: i64) {
+        if self.font.is_none() {
+            out.extend_from_slice(b"BT\n");
+            self.font = Some(0);
+        }
+        let line = if (y - self.line_y).abs() >= MIN_BP_VAL { divide_scaled(y - self.line_y, ONE_HUNDRED_BP, 5) } else { (0, 0) };
+        self.move_to(out, 0, origin, x, y, line);
+        let size = self.tf.map_or(655_360, |(_, size)| size);
+        writeln!(out, "/F0 {} Tf\n( )Tj", Decimal(divide_scaled(size, ONE_HUNDRED_BP, 6).0, 4)).unwrap();
+        self.current = None;
+        self.tf = None;
+        self.fake = true;
     }
 
     fn end_string(&mut self, out: &mut Vec<u8>) {

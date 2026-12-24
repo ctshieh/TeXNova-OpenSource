@@ -178,5 +178,5 @@ ERROR 2.
       64 MiB if n is less; beyond, ERROR 6 too;
     - one included page's contents, unpacked and compressed again beside the
       PDF: with a page that unpacks to nearly n, a job takes about 2n;
-    - at most one unpacked object stream (256 MiB) or the pixels of one picture again (an alpha channel or
-      interlaced rows); in XeTeX mode every decoded picture.
+    - at most one unpacked object stream (256 MiB) or the pixels of one
+      picture again (an alpha channel or interlaced rows); in XeTeX mode every decoded picture.

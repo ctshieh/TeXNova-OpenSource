@@ -1673,6 +1673,17 @@ fn decode_marks_at<'t>(r: &mut Reader<'_>, tables: &'t Tables, depth: usize) -> 
                     3 => PdfWhatsit::SetMatrix(Arc::from(r.bytes()?)),
                     4 => PdfWhatsit::Save,
                     5 => PdfWhatsit::Restore,
+                    // NTPF 1.7. The font is the back end's own.
+                    kind @ 6..=8 if tables.minor >= 7 => {
+                        if kind != 7 && r.u32()? != 0 {
+                            return Err(Failure::protocol("a space font of the job"));
+                        }
+                        match kind {
+                            6 => PdfWhatsit::InterwordSpace(true),
+                            7 => PdfWhatsit::InterwordSpace(false),
+                            _ => PdfWhatsit::FakeSpace,
+                        }
+                    }
                     _ => return Err(Failure::protocol("unknown whatsit")),
                 };
                 Mark::Pdf { h, v, whatsit }

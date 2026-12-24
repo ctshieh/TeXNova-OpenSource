@@ -79,6 +79,10 @@ pub enum PdfWhatsit {
     SetMatrix(Arc<[u8]>),
     Save,
     Restore,
+    /// NTPF 1.7: \pdfinterwordspaceon and \pdfinterwordspaceoff.
+    InterwordSpace(bool),
+    /// NTPF 1.7: \pdffakespace.
+    FakeSpace,
     /// A whatsit the page format carries but the writer does not act on.
     Other,
 }
