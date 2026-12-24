@@ -27,7 +27,7 @@ pub(crate) fn tex_file(name: &str) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
 
-fn need(name: &str) -> Vec<u8> {
+pub(crate) fn need(name: &str) -> Vec<u8> {
     tex_file(name).unwrap_or_else(|| panic!("{name}: not found by kpsewhich (needs TeX Live)"))
 }
 
@@ -3060,4 +3060,17 @@ fn an_expanded_font_needs_its_base_name() {
     job.messages.insert(at, (wire::HELLO, w.out));
     job.render(0, 0, 1);
     assert_eq!(last_error(&job), crate::server::code::PROTOCOL);
+}
+
+/// One image, whose fonts named CMR10 the map has, as `program`.
+pub(crate) fn mapped_image_job(data: &[u8], program: &[u8]) -> Job {
+    let mut job = Job::new(0);
+    job.blob(1, program).blob(3, data);
+    job.settings(Settings::default());
+    included(&mut job, 1, 3, &["CMR10"], None, None);
+    let mut marks = Marks::default();
+    marks.image(0, 10 * PT, 1, 6_578_176, 6_578_176);
+    job.page(0, &marks, None);
+    job.render(0, 0, 1);
+    job
 }

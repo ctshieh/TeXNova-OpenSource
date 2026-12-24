@@ -1364,3 +1364,36 @@ fn expanded_fonts_share_no_long_tables() {
     assert_eq!(expanded.parameters(), &[PT; 7]);
     assert_eq!(expanded.extensible(0), [0; 4]);
 }
+
+/// One TFM at three sizes: bitmaps, an outline font, and a font without
+/// either, for which the job draws rules. Only the resource names count.
+#[test]
+#[ignore = "needs TeX Live"]
+fn sizes_of_one_tfm_with_bitmaps_outlines_and_rules() {
+    let sizes = [None, Some(12 * PT), Some(15 * PT)].map(|size| crate::ntpf_tests::tfm("cmr10", size));
+    let job = |outline: u32, order: [usize; 3]| {
+        let mut job = Job::new(6);
+        job.settings(Settings::default());
+        job.blob(1, &small_bitmaps()).blob(2, &crate::ntpf_tests::need("cmr10.pfb"));
+        for index in order {
+            let numbers = [[0, 4], [0, outline], [0, 12]][index];
+            job.font(index as u32 + 1, &sizes[index], &numbers);
+        }
+        send_bitmaps(&mut job, 1, 600, 1);
+        job.type1(2, 2, None, Some("cmr10"), false, &[0, 0]);
+        let mut marks = Marks::default();
+        let h = marks.text(0, 50 * PT, 1, &sizes[0], b"A");
+        let h = marks.text(h, 50 * PT, 2, &sizes[1], b"A");
+        marks.rule(h, 50 * PT, 5 * PT, 5 * PT);
+        page(&mut job, 0, &marks);
+        job.render(0, 0, 1);
+        job
+    };
+    for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0]] {
+        let pdf = text(job(9, order).pdf());
+        assert!(pdf.contains("/Subtype /Type3") && pdf.contains("/Name /F4\n") && pdf.contains("+CMR10"), "{pdf}");
+        assert!(pdf.contains("/F4 ") && pdf.contains("/F9 ") && !pdf.contains("/F12 "), "{pdf}");
+    }
+    let (code, message) = error(&job(4, [0, 1, 2]));
+    assert!(code == 14 && message.contains("an outline font has its name F4"), "{code} {message}");
+}

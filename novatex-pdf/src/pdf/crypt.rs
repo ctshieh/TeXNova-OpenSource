@@ -198,6 +198,12 @@ impl Crypt {
         self.method(filter) == Ok(self.streams)
     }
 
+    /// So many bytes may still be decrypted.
+    #[cfg(test)]
+    pub(super) fn leave(&self, bytes: usize) {
+        self.work.done.store(self.work.most - bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(super) fn string_cipher(&self, number: u32, generation: u16) -> Option<Cipher> {
         self.cipher(self.strings, number, generation)
     }

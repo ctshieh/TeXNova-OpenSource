@@ -3,6 +3,8 @@
 
 use crate::ntpf16_tests::{error, fuzz};
 use crate::ntpf_tests::{image_job, md5_hex, one_image, stream_object, Job};
+use crate::pdf::epdf_font::{replaced_font, MapFont};
+use crate::pdf::reader::PdfFile;
 use crate::server::{Server, Step};
 use crate::wire;
 
@@ -595,10 +597,10 @@ fn encrypted_data_read_again_and_again() {
         all
     };
     let read = |programs: usize| {
-        let file = crate::pdf::reader::PdfFile::parse(updated("aes-128", &fonts(programs), "").into()).unwrap();
-        let mapped = std::sync::Arc::new(crate::pdf::epdf_font::MapFont { ps_name: b"CMR10".to_vec(), program: b"".as_slice().into(), flags: None, subset: true });
+        let file = PdfFile::parse(updated("aes-128", &fonts(programs), "").into()).unwrap();
+        let mapped = std::sync::Arc::new(MapFont { ps_name: b"CMR10".to_vec(), program: b"".as_slice().into(), flags: None, subset: true });
         for number in 1000..1100 {
-            let font = crate::pdf::epdf_font::replaced_font(&file, number, &|_| Some(mapped.clone()));
+            let font = replaced_font(&file, number, &|_| Some(mapped.clone()));
             assert!(font.is_some());
         }
         file.within_limits()
@@ -707,4 +709,100 @@ fn malformed_encrypted_pdfs_are_errors() {
     for name in ["rc4-40", "aes-128", "aes-256", "identity", "gs-r3", "dpx-256"] {
         fuzz(&image_job(false, &encrypted(name), "./a.pdf"), 30);
     }
+}
+
+/// A page with `count` Type 1 fonts, whose programs are `numbers` objects
+/// at the place of one stream; `encoding` goes to their dictionaries and
+/// `descriptor` to their descriptors.
+fn fonts_at_one_place(count: usize, numbers: usize, program: &[u8], encoding: &str, descriptor: &str) -> Vec<u8> {
+    let names: String = (0..count).map(|index| format!("/F{index} {} 0 R ", 1000 + index)).collect();
+    let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /Font << {names} >> >> >>");
+    let mut objects = vec![
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+        (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+        (3, page.into_bytes()),
+        (4, stream("", b"0 g")),
+        (5, format!("({})", "/a".repeat(100_000)).into_bytes()),
+        (6, format!("[{}]", "/a ".repeat(100_000)).into_bytes()),
+    ];
+    for index in 0..count {
+        objects.push((1000 + index, format!("<< /Type /Font /Subtype /Type1 /BaseFont /CMR10 {encoding} /FontDescriptor {} 0 R >>", 3000 + index).into_bytes()));
+        let own = 5000 + index % numbers;
+        objects.push((3000 + index, format!("<< /Type /FontDescriptor /FontName /CMR10 {descriptor} /FontFile {own} 0 R >>").into_bytes()));
+    }
+    let mut file = b"%PDF-1.4\n".to_vec();
+    let mut table = "xref\n".to_owned();
+    for (number, body) in objects {
+        table += &format!("{number} 1\n{:010} 00000 n \n", file.len());
+        file.extend([format!("{number} 0 obj\n").as_bytes(), &body, b"\nendobj\n"].concat());
+    }
+    table += &format!("5000 {numbers}\n{}", format!("{:010} 00000 n \n", file.len()).repeat(numbers));
+    file.extend([b"5000 0 obj\n", program, b"\nendobj\n"].concat());
+    let start = file.len();
+    file.extend(format!("{table}trailer << /Root 1 0 R /Size 9000 >>\nstartxref\n{start}\n%%EOF\n").bytes());
+    file
+}
+
+/// Font programs that are long when unpacked, or unpacked again and again,
+/// and names in dictionaries that many fonts share.
+#[test]
+fn fonts_that_unpack_to_too_much() {
+    let packed = |unit: &[u8], size: usize| {
+        let mut data = unit.repeat(size / unit.len());
+        data.resize(size, b' ');
+        stream("/Filter /FlateDecode", &miniz_oxide::deflate::compress_to_vec_zlib(&data, 6))
+    };
+    let refused = |file: &[u8], text: &str| {
+        let start = std::time::Instant::now();
+        let (code, message) = error(&crate::ntpf_tests::mapped_image_job(file, b""));
+        assert!(code == 9 && message.contains(text), "{code} {message}");
+        assert!(start.elapsed().as_secs() < 120, "{:?}", start.elapsed());
+    };
+    let long = packed(b"a ", (1 << 28) - 64);
+    for count in [1, 20, 300] {
+        refused(&fonts_at_one_place(count, count, &long, "", ""), "a compressed stream unpacks to too much data");
+    }
+    drop(long);
+    // 4 GiB are nearly used up; a font of 1 MB counts for 8.
+    let within = fonts_at_one_place(300, 300, &packed(b"a ", 1_000_000), "", "");
+    let file = PdfFile::parse(within.into()).unwrap();
+    file.take_work((1 << 32) - 100_000_000).unwrap();
+    let mapped = std::sync::Arc::new(MapFont { ps_name: b"CMR10".to_vec(), program: b"".as_slice().into(), flags: None, subset: true });
+    let read = (1000..1300).take_while(|&number| {
+        replaced_font(&file, number, &|_| Some(mapped.clone()));
+        file.within_limits().is_ok()
+    });
+    assert!((10..20).contains(&read.count()));
+    assert!(file.within_limits().unwrap_err().0.contains("the file's streams unpack to too much data"));
+    let short = stream("", b"dup 65 /alpha put eexec");
+    refused(&fonts_at_one_place(300, 1, &short, "", "/CharSet 5 0 R"), "the file's streams unpack to too much data");
+    refused(&fonts_at_one_place(300, 1, &short, "/Encoding << /Differences 6 0 R >>", ""), "the file's streams unpack to too much data");
+}
+
+/// The names of a program's encoding, in the file once or for each font.
+#[test]
+fn encodings_of_included_programs() {
+    let program = b"%!PS-AdobeFont-1.0\n/Encoding 256 array dup 65 /alpha put\ndup 66/no put dup 300 /no put dup dup 67\n/gamma put readonly def currentfile eexec dup 68 /no put";
+    let mapped = std::sync::Arc::new(MapFont { ps_name: b"CMR10".to_vec(), program: b"".as_slice().into(), flags: None, subset: true });
+    for numbers in [1, 300] {
+        let file = fonts_at_one_place(300, numbers, &stream("", program), "", "/CharSet (/alpha/gamma)");
+        let file = PdfFile::parse(file.into()).unwrap();
+        for number in 1000..1300 {
+            let font = replaced_font(&file, number, &|_| Some(mapped.clone())).unwrap();
+            let names = font.encoding.unwrap();
+            let used: Vec<_> = names.iter().enumerate().filter_map(|(code, name)| Some((code, name.as_deref()?))).collect();
+            assert_eq!(used, [(65, &b"alpha"[..]), (67, b"gamma")]);
+            assert_eq!(font.charset.unwrap(), [b"alpha", b"gamma"]);
+        }
+        file.within_limits().unwrap();
+    }
+}
+
+/// The longest Type 1 font of TeX Live, a hundred times.
+#[test]
+#[ignore = "needs TeX Live"]
+fn a_long_font_program() {
+    let pfb = crate::ntpf_tests::need("GaramondLibre-BoldItalic.pfb");
+    let file = fonts_at_one_place(100, 100, &stream("/Filter /FlateDecode", &zlib(&pfb)), "", "");
+    crate::ntpf_tests::mapped_image_job(&file, &crate::ntpf_tests::need("cmr10.pfb")).pdf();
 }

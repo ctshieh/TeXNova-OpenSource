@@ -328,11 +328,19 @@ impl Drop for Level {
     }
 }
 
-/// The most bytes one cross-reference or object stream unpacks to, and all
-/// of a file's together: a file of 100 MB has a few of them, of less than
-/// a megabyte each.
-pub(crate) const MAX_STRUCTURE: usize = 1 << 28;
-const MAX_STRUCTURES: usize = 1 << 32;
+/// The most bytes one cross-reference or object stream unpacks to: a file
+/// of 100 MB has a few of them, of less than a megabyte each.
+const MAX_STRUCTURE: usize = 1 << 28;
+/// The same for a font program. The largest of TeX Live has 2.6 MB.
+const MAX_FONT: usize = 1 << 26;
+/// What a file may have unpacked, all together, and how often its own
+/// length may be more: its objects can name one stream again and again.
+const MAX_WORK: usize = 1 << 32;
+const WORK_RATIO: usize = 16;
+/// A byte of a font program is also read, word by word; a glyph's name
+/// read from a font's dictionaries is kept.
+const FONT_WORK: usize = 8;
+const NAME_WORK: usize = 512;
 /// How many trailers of a damaged file are looked at.
 const MAX_TRAILERS: usize = 64;
 /// How many places with the name /Encrypt are looked at, and how much of
@@ -352,6 +360,7 @@ const SPARE_ENTRIES: usize = 1 << 16;
 
 pub(crate) const TOO_LONG: ReadError = ReadError("a compressed stream unpacks to too much data");
 const STRUCTURE_TOO_LONG: ReadError = ReadError("the file's object or cross-reference streams unpack to too much data");
+const TOO_MUCH_WORK: ReadError = ReadError("the file's streams unpack to too much data");
 
 /// The most memory the values parsed from one file take: about ten million
 /// numbers or names. Many object numbers can name one large array.
@@ -726,8 +735,8 @@ pub(crate) struct Contents {
     cache: std::sync::Mutex<HashMap<u32, Obj>>,
     /// The object streams unpacked last, and their size.
     streams: std::sync::Mutex<(HashMap<u32, Arc<ObjectStream>>, usize)>,
-    /// What the file's structure has unpacked to so far.
-    unpacked: std::sync::atomic::AtomicUsize,
+    /// Everything unpacked so far: object streams, page contents, fonts.
+    work: std::sync::atomic::AtomicUsize,
     /// The file is encrypted; its password is empty.
     crypt: Option<Crypt>,
     /// The built-in encodings of Type 1 programs, by the object number of
@@ -738,8 +747,10 @@ pub(crate) struct Contents {
     meter: Meter,
 }
 
-/// A font program's encoding, when it could be read.
-pub(crate) type Builtin = Option<Arc<Vec<Option<Arc<[u8]>>>>>;
+/// The glyph names of a font's 256 codes.
+pub(crate) type Encoding = Vec<Option<Arc<[u8]>>>;
+/// A font program's, when it could be read.
+pub(crate) type Builtin = Option<Arc<Encoding>>;
 
 /// A page with its inherited attributes resolved.
 #[derive(Clone, Debug)]
@@ -778,7 +789,7 @@ impl Contents {
             trailer: Dict::default(),
             cache: Default::default(),
             streams: Default::default(),
-            unpacked: Default::default(),
+            work: Default::default(),
             crypt: None,
             builtins: Default::default(),
             leaves: Default::default(),
@@ -894,28 +905,48 @@ impl Contents {
 
     /// Unpacks a cross-reference or object stream.
     fn structure(&self, dict: &Dict, raw: &Raw, file: Option<&Contents>) -> Result<Vec<u8>> {
-        use std::sync::atomic::Ordering;
-        let most = MAX_STRUCTURE.min(MAX_STRUCTURES - self.unpacked.load(Ordering::Relaxed).min(MAX_STRUCTURES));
-        let data = decode_within(dict, raw.data()?, file, most).map_err(|error| if error == TOO_LONG { STRUCTURE_TOO_LONG } else { error });
+        let work = &|bytes| self.take_work(bytes);
+        let data = decode_within(dict, raw.data()?, file, MAX_STRUCTURE, work).map_err(|error| if error == TOO_LONG { STRUCTURE_TOO_LONG } else { error });
         if data == Err(STRUCTURE_TOO_LONG) {
             let _ = self.meter.over.set(STRUCTURE_TOO_LONG);
         }
-        let data = data?;
-        self.unpacked.fetch_add(data.len(), Ordering::Relaxed);
-        Ok(data)
+        data
     }
 
-    /// The encoding of the program with this object number, read once:
-    /// every page has its fonts looked at anew.
-    pub(crate) fn builtin(&self, number: Option<u32>, read: impl FnOnce() -> Builtin) -> Builtin {
-        let Some(number) = number else { return read() };
-        if let Some(known) = self.builtins.lock().unwrap().get(&number) {
-            return known.clone();
+    /// Counts bytes that are unpacked, before and after: gives how many
+    /// more there may be.
+    pub(crate) fn take_work(&self, bytes: usize) -> Result<usize> {
+        let most = self.data.len().saturating_mul(WORK_RATIO).saturating_add(MAX_WORK);
+        let done = self.work.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed).saturating_add(bytes);
+        most.checked_sub(done).ok_or_else(|| {
+            let _ = self.meter.over.set(TOO_MUCH_WORK);
+            TOO_MUCH_WORK
+        })
+    }
+
+    /// Before this many glyph names of a font's dictionaries are read.
+    pub(crate) fn take_names(&self, count: usize) -> Result<()> {
+        self.take_work(count.saturating_mul(NAME_WORK)).map(|_| ())
+    }
+
+    /// The encoding that `read` finds in a font program, read once for all
+    /// fonts that name the same object.
+    pub(crate) fn builtin(&self, value: Option<&Obj>, dict: &Dict, raw: &Raw, read: impl FnOnce(&[u8]) -> Encoding) -> Builtin {
+        let number = if let Some(Obj::Ref(number, _)) = value { Some(*number) } else { None };
+        if let Some(known) = number.and_then(|number| self.builtins.lock().unwrap().get(&number).cloned()) {
+            return known;
         }
-        let encoding = read();
+        let work = &|bytes: usize| self.take_work(bytes.saturating_mul(FONT_WORK)).map(|left| left / FONT_WORK);
+        let program = decode_within(dict, raw.data().ok()?, Some(self), inflate::limit(raw.len()).min(MAX_FONT), work);
+        if program == Err(TOO_LONG) {
+            let _ = self.meter.over.set(TOO_LONG);
+        }
+        let encoding = program.ok().map(|program| Arc::new(read(&program)));
         let names = encoding.as_deref().map_or(0, |names| names.iter().map(|name| 16 + name.as_ref().map_or(0, |name| name.len() + ALLOCATION)).sum());
         self.meter.take(ENTRY + names).ok()?;
-        self.builtins.lock().unwrap().insert(number, encoding.clone());
+        if let Some(number) = number {
+            self.builtins.lock().unwrap().insert(number, encoding.clone());
+        }
         encoding
     }
 
@@ -1388,20 +1419,30 @@ struct Inherited {
 /// PNG and TIFF predictors), ASCIIHexDecode and ASCII85Decode.
 #[cfg(test)]
 pub(crate) fn decode_stream(dict: &Dict, raw: &[u8], file: Option<&Contents>) -> Result<Vec<u8>> {
-    decode_within(dict, raw.into(), file, inflate::limit(raw.len()))
+    decode_within(dict, raw.into(), file, inflate::limit(raw.len()), &|_| Ok(usize::MAX))
 }
 
 /// The same; an error for more than `most` bytes, or than inflate::limit.
+/// The bytes count for the file's total.
 pub(crate) fn decode_up_to(dict: &Dict, raw: &Raw, file: Option<&Contents>, most: usize) -> Result<Vec<u8>> {
-    let data = decode_within(dict, raw.data()?, file, inflate::limit(raw.len()).min(most));
+    let work = &|bytes| file.map_or(Ok(usize::MAX), |file| file.take_work(bytes));
+    let data = decode_within(dict, raw.data()?, file, inflate::limit(raw.len()).min(most), work);
     if let (Some(file), Err(TOO_LONG)) = (file, &data) {
         let _ = file.meter.over.set(TOO_LONG);
     }
     data
 }
 
-/// Decodes a stream; no step may give more than `most` bytes.
-fn decode_within(dict: &Dict, raw: std::borrow::Cow<'_, [u8]>, file: Option<&Contents>, most: usize) -> Result<Vec<u8>> {
+/// Decodes a stream; no step may give more than `most` bytes. `work` is
+/// told of the bytes read and of those each step gives, and gives how many
+/// more there may be.
+fn decode_within(
+    dict: &Dict,
+    raw: std::borrow::Cow<'_, [u8]>,
+    file: Option<&Contents>,
+    most: usize,
+    work: &dyn Fn(usize) -> Result<usize>,
+) -> Result<Vec<u8>> {
     let resolve = |object: &Obj| match file {
         Some(file) => file.resolve(object).unwrap_or(Obj::Null),
         None => object.clone(),
@@ -1417,6 +1458,7 @@ fn decode_within(dict: &Dict, raw: std::borrow::Cow<'_, [u8]>, file: Option<&Con
         Some(Obj::Array(items)) => items.iter().take(filters.len()).map(resolve).collect(),
         Some(other) => vec![other],
     };
+    let mut left = work(raw.len())?;
     let mut data = raw.into_owned();
     for (index, filter) in filters.iter().enumerate() {
         let Obj::Name(name) = filter else {
@@ -1424,8 +1466,10 @@ fn decode_within(dict: &Dict, raw: std::borrow::Cow<'_, [u8]>, file: Option<&Con
         };
         data = match name.as_ref() {
             b"FlateDecode" | b"Fl" => {
-                let inflated = inflate::inflate_zlib(&data, true, most).map_err(|error| match error {
-                    inflate::InflateError::TooLong => TOO_LONG,
+                let inflated = inflate::inflate_zlib(&data, true, most.min(left)).map_err(|error| match error {
+                    // More than the file may still have: counted, that is
+                    // the error.
+                    inflate::InflateError::TooLong => work(most.min(left).saturating_add(1)).err().unwrap_or(TOO_LONG),
                     inflate::InflateError::Damaged => ReadError("bad flate data"),
                 })?;
                 match parameters.get(index) {
@@ -1448,6 +1492,7 @@ fn decode_within(dict: &Dict, raw: std::borrow::Cow<'_, [u8]>, file: Option<&Con
         if data.len() > most {
             return Err(TOO_LONG);
         }
+        left = work(data.len())?;
     }
     Ok(data)
 }
@@ -1668,12 +1713,12 @@ mod tests {
     #[test]
     fn work_on_encrypted_object_streams_is_limited() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/encrypted/dpx-128.pdf");
-        for left in [100_000, 1_000] {
+        for left in [100_000, 100] {
             let file = PdfFile::parse(std::fs::read(path).unwrap().into()).unwrap();
             let (&number, _) = file.entries.iter().find(|(_, entry)| matches!(entry, Entry::Compressed { .. })).unwrap();
-            file.unpacked.store(MAX_STRUCTURES - left, std::sync::atomic::Ordering::Relaxed);
-            assert_eq!(file.object(number).is_ok(), left > 1_000);
-            assert_eq!(file.within_limits().is_ok(), left > 1_000);
+            file.crypt.as_ref().unwrap().leave(left);
+            assert_eq!(file.object(number).is_ok(), left > 100);
+            assert_eq!(file.within_limits().is_ok(), left > 100);
         }
     }
 }

@@ -217,17 +217,11 @@ pub(crate) fn replaced_font(
         Some(Obj::Real(value, _)) => value.round() as i32,
         _ => 0,
     };
-    let builtin = type1.and_then(|(dict, raw)| {
-        let number = if let Some(Obj::Ref(number, _)) = descriptor.get(b"FontFile") { Some(*number) } else { None };
-        file.builtin(number, || {
-            let program = reader::decode_up_to(&dict, &raw, Some(file), reader::MAX_STRUCTURE).ok()?;
-            Some(Arc::new(builtin_encoding(&program)))
-        })
-    });
+    let builtin = type1.and_then(|(dict, raw)| file.builtin(descriptor.get(b"FontFile"), &dict, &raw, builtin_encoding));
     let builtin = builtin.map(|names| names.to_vec());
     let encoding = gfx_encoding(file, &font, builtin);
     let charset = match descriptor.get(b"CharSet").and_then(|value| file.resolve(value).ok()) {
-        Some(Obj::Str(text)) => Some(
+        Some(Obj::Str(text)) if file.take_names(text.iter().filter(|&&byte| byte == b'/').count() + 1).is_ok() => Some(
             text.split(|&byte: &u8| byte == b'/').filter(|name: &&[u8]| !name.is_empty()).map(|name: &[u8]| name.trim_ascii().to_vec()).collect(),
         ),
         _ => None,
@@ -242,11 +236,14 @@ fn builtin_encoding(program: &[u8]) -> Vec<Option<Arc<[u8]>>> {
         None => program,
     };
     let mut names = vec![None; 256];
-    let words: Vec<&[u8]> = clear
+    let words = clear
         .split(|byte| byte.is_ascii_whitespace() || matches!(byte, b'[' | b']' | b'{' | b'}'))
-        .filter(|word| !word.is_empty())
-        .collect();
-    for window in words.windows(4) {
+        .filter(|word| !word.is_empty());
+    // The last four words, not all of them: the program can be long.
+    let mut window: [&[u8]; 4] = [b""; 4];
+    for word in words {
+        window.rotate_left(1);
+        window[3] = word;
         if let [b"dup", code, glyph, b"put"] = window {
             if let (Some(code), Some(glyph)) =
                 (std::str::from_utf8(code).ok().and_then(|code| code.parse::<u8>().ok()), glyph.strip_prefix(b"/"))
@@ -273,6 +270,7 @@ fn gfx_encoding(file: &PdfFile, font: &Dict, builtin: Option<Vec<Option<Arc<[u8]
     let mut names = builtin?;
     if let Some(differences) = dict.get(b"Differences") {
         let Ok(Obj::Array(items)) = file.resolve(differences) else { return None };
+        file.take_names(items.len()).ok()?;
         let mut code = 0usize;
         for item in items.iter() {
             match item {

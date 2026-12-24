@@ -382,6 +382,10 @@ fn read_pdf(
                 if let Some(font) = super::epdf_font::replaced_font(&file, number, font_lookup) {
                     fonts.push(font);
                 }
+                // Not the other fonts of a file that is refused anyway.
+                if file.within_limits().is_err() {
+                    break;
+                }
             }
         }
     }

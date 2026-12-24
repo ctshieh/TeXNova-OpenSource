@@ -65,8 +65,15 @@ Both render modes.
   width, not an error. (pdfTeX writes /Widths 0 for it, though it moves on
   by the TFM width.)
 - pdfTeX makes a PDF font for each size, so two sizes of a TFM have
-  different dictionaries and names. BITMAP_FONTs of one name must agree in
-  size, dpi, bitmaps and dictionary; no outline font has their name.
+  different dictionaries and names. "Name" is here and below the number of
+  the font's resource name, the `4` of `/F4`, never its TFM name.
+- BITMAP_FONTs of one resource name must agree in size, dpi, bitmaps and
+  dictionary, and no outline font has their resource name.
+- Fonts with one TFM name and different resource names have nothing to do
+  with each other. One size of cmr10 can be a BITMAP_FONT, another a TYPE1
+  or TYPE1_NAMED, and a third a FONT without either, whose characters no
+  page shows because the caller draws rules in their place. (pdfTeX does
+  the first two when a map line for the font comes between them.)
 - The FONT may be a virtual font's local font, the base of a FONT_EXPAND
   and have a FONT_ATTR (mode 0).
 
@@ -149,7 +156,10 @@ ERROR 2.
     the compressed size up to 4 GiB. (A0 at 600 dpi in RGB is 1.7 GB.)
     Never more than 1032 times the compressed size and 64 MiB, Flate's own
     best ratio: this bounds a chain of filters.
-  - An object or cross-reference stream: 256 MiB; a file's together 4 GiB.
+  - An object or cross-reference stream: 256 MiB. A Type 1 font program in
+    an included PDF, of a font that is replaced: 64 MiB.
+  - All of one included file together, each time it is unpacked: 4 GiB and
+    16 times the file's length. A font program's bytes count eight times.
   - A cross-reference table: 2^23 objects, and 65536 more than the file has
     bytes.
   - A PNG with more pixels than its data can give at Flate's best ratio,
