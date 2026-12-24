@@ -176,6 +176,7 @@ ERROR 2.
     - for included PDFs, the values parsed from them, their
       cross-reference tables and the object streams kept: n together, or
       64 MiB if n is less; beyond, ERROR 6 too;
-    - at most one unpacked object stream (256 MiB), one included page's
-      contents, or the pixels of one picture again (an alpha channel or
+    - one included page's contents, unpacked and compressed again beside the
+      PDF: with a page that unpacks to nearly n, a job takes about 2n;
+    - at most one unpacked object stream (256 MiB) or the pixels of one picture again (an alpha channel or
       interlaced rows); in XeTeX mode every decoded picture.
