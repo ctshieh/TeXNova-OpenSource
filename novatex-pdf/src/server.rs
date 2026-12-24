@@ -765,6 +765,7 @@ fn decode_settings(payload: &[u8], server: &Server) -> Result<Settings, Failure>
 
 /// The fonts of a render, owned here so that pages can borrow them.
 struct Tables {
+    minor: u16,
     fonts: BTreeMap<u32, Box<Font>>,
     /// NTPF 1.1: each font's dictionary number.
     font_dicts: BTreeMap<u32, usize>,
@@ -1070,7 +1071,7 @@ impl Tables {
             vfs.push((font, vf, bases));
         }
         let expanded_vfs = if server.minor >= 6 { ExpandedVfs::new(&fonts, &expands, &vfs, MAX_LOCAL_FONTS) } else { ExpandedVfs::default() };
-        Ok(Self { fonts, font_dicts, names, expands, natives, type1, named, bitmaps, vfs, expanded_vfs })
+        Ok(Self { minor: server.minor, fonts, font_dicts, names, expands, natives, type1, named, bitmaps, vfs, expanded_vfs })
     }
 
     fn font(&self, id: u32) -> Result<&Font, Failure> {
@@ -1706,7 +1707,8 @@ fn decode_marks_at<'t>(r: &mut Reader<'_>, tables: &'t Tables, depth: usize) -> 
                 Mark::Destination(Arc::new(Destination { id, kind, h, v, rect: decode_rect(r)? }))
             }
             9 => Mark::SavePos { h: r.i32()?, v: r.i32()? },
-            10 => {
+            // NTPF 1.7: with the text.
+            tag @ (10 | 11) if tag == 10 || tables.minor >= 7 => {
                 let h = r.i32()?;
                 let v = r.i32()?;
                 let key = r.u64()?;
@@ -1716,7 +1718,17 @@ fn decode_marks_at<'t>(r: &mut Reader<'_>, tables: &'t Tables, depth: usize) -> 
                 for _ in 0..count {
                     glyphs.push(NativeGlyph { id: r.u16()?, cluster: r.u16()?, x: r.i32()?, y: r.i32()? });
                 }
-                Mark::NativeGlyphs { h, v, word: Arc::new(NativeWord { font: key as usize, engine, glyphs: glyphs.into() }) }
+                let mut text = Vec::new();
+                if tag == 11 {
+                    let units = r.count()?;
+                    if !(1..=0xFFFF).contains(&units) {
+                        return Err(Failure::protocol(format!("a text of {units} units")));
+                    }
+                    for _ in 0..units {
+                        text.push(r.u16()?);
+                    }
+                }
+                Mark::NativeGlyphs { h, v, word: Arc::new(NativeWord { font: key as usize, engine, glyphs: glyphs.into(), text: text.into() }) }
             }
             _ => return Err(Failure::protocol("unknown mark")),
         };

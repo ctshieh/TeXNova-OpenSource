@@ -52,7 +52,7 @@ pub(crate) struct NativeFace {
 #[derive(Clone, Debug)]
 pub(crate) enum Op<'a> {
     Char { h: i32, v: i32, font: usize, code: u8 },
-    Glyphs { h: i32, v: i32, font: usize, glyphs: Vec<(i32, i32, u16)> },
+    Glyphs { h: i32, v: i32, font: usize, glyphs: Vec<(i32, i32, u16)>, text: Box<[u16]> },
     Rule { h: i32, v: i32, width: i32, height: i32 },
     Special { h: i32, v: i32, text: &'a [u8] },
     /// NTPF's image mark (no XDV form): `text` places the job's image
@@ -483,12 +483,18 @@ impl Interp {
                     }
                     self.dev.set_string(h, v.saturating_neg(), &[code], width, dev);
                 }
-                Op::Glyphs { h, v, font, glyphs } => {
+                Op::Glyphs { h, v, font, glyphs, text } => {
                     let (dev, advances, _rgba) = match self.locate_native(native, *font) {
                         Some(loaded) => (loaded.dev_font, loaded.advances.clone(), loaded.rgba),
                         None => continue,
                     };
                     let font_id = self.dev.fonts[dev].font_id;
+                    if !text.is_empty() {
+                        self.dev.graphics_mode();
+                        self.dev.raw(b"\n/Span << /ActualText (");
+                        super::obj::escape_string(&text_string(text), &mut self.dev.content);
+                        self.dev.raw(b") >> BDC");
+                    }
                     for &(x, y, gid) in glyphs {
                         let advance = advances.get(usize::from(gid)).copied().unwrap_or(0);
                         let code = match &mut self.fonts[font_id].kind {
@@ -500,6 +506,10 @@ impl Interp {
                             FontKind::Type1 { .. } | FontKind::Bitmap { .. } => gid,
                         };
                         self.dev.set_string(h.saturating_add(x), v.saturating_neg().saturating_sub(y), &code.to_be_bytes(), advance, dev);
+                    }
+                    if !text.is_empty() {
+                        self.dev.graphics_mode();
+                        self.dev.raw(b" EMC");
                     }
                 }
                 &Op::Rule { h, v, width, height } => {
@@ -1144,6 +1154,18 @@ pub(crate) fn write_document(
     }
     write_with(&mut pdf, info, &Obj::Dict(info_dict), prelude.map_or(&[], |prelude| &prelude.info));
     Ok(pdf.finish(catalog, Some(info), [0; 16]))
+}
+
+/// UTF-16 as a PDF text string: in PDFDocEncoding where that has every
+/// character at its Unicode number and the string looks like no other
+/// encoding's, else UTF-16BE.
+fn text_string(text: &[u16]) -> Vec<u8> {
+    let same = |&unit: &u16| matches!(unit, 1..=0x17 | 0x20..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF);
+    let marked = text.starts_with(&[0xFE, 0xFF]) || text.starts_with(&[0xFF, 0xFE]) || text.starts_with(&[0xEF, 0xBB, 0xBF]);
+    if !marked && text.iter().all(same) {
+        return text.iter().map(|&unit| unit as u8).collect();
+    }
+    [0xFEFF].iter().chain(text).flat_map(|unit| unit.to_be_bytes()).collect()
 }
 
 /// The /Resources of a page or form.

@@ -287,7 +287,7 @@ fn collect<'m>(
                     }
                 };
                 let glyphs = word.glyphs.iter().map(|glyph| (glyph.x, glyph.y, glyph.id)).collect();
-                ops.push(Op::Glyphs { h: h.saturating_add(drift), v: *v, font, glyphs });
+                ops.push(Op::Glyphs { h: h.saturating_add(drift), v: *v, font, glyphs, text: word.text.clone() });
             }
             // Placed as the pdfTeX-mode writer places it; the page's origin
             // is TeX's (0, 0), y upwards.

@@ -108,7 +108,7 @@ pub(crate) fn parse_enc(text: &str) -> Option<Vec<Option<String>>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::doc::{Interp, MapRecord, A4};
     use std::path::Path;
     use std::sync::Arc;

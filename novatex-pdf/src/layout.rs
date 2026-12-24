@@ -148,11 +148,13 @@ pub struct NativeWord {
     pub font: usize,
     pub(crate) engine: Arc<crate::native_font::NativeFont>,
     pub glyphs: Box<[NativeGlyph]>,
+    /// NTPF 1.7: the text the glyphs stand for, in UTF-16; none if empty.
+    pub(crate) text: Box<[u16]>,
 }
 
 impl PartialEq for NativeWord {
     fn eq(&self, other: &Self) -> bool {
-        self.font == other.font && self.glyphs == other.glyphs
+        self.font == other.font && self.glyphs == other.glyphs && self.text == other.text
     }
 }
 

@@ -174,9 +174,10 @@ pub(crate) fn read<'a>(data: &'a [u8], tfm_lookup: &TfmLookup<'_>, file: &FileLo
                 }
             }
             253 | 254 => {
+                let mut text = Vec::new();
                 if op == 254 {
                     let n = c.unsigned(2)? as usize;
-                    c.bytes(2 * n)?;
+                    text.extend(c.bytes(2 * n)?.chunks(2).map(|unit| u16::from_be_bytes([unit[0], unit[1]])));
                 }
                 let width = c.signed(4)?;
                 let n = c.unsigned(2)? as usize;
@@ -193,7 +194,7 @@ pub(crate) fn read<'a>(data: &'a [u8], tfm_lookup: &TfmLookup<'_>, file: &FileLo
                 if !native {
                     return None;
                 }
-                ops.push(Op::Glyphs { h, v, font: index, glyphs });
+                ops.push(Op::Glyphs { h, v, font: index, glyphs, text: text.into() });
                 h += width;
             }
             _ => {

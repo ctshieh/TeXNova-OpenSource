@@ -45,7 +45,25 @@ before 1.7 they were ignored there. The fields are those of 1.3:
   32 deep; an `attr` or `resources` that are not dictionary entries; a
   resources number that is not free.
 
-## 2. Specials in XeTeX mode (tag 3)
+## 2. ActualText in XeTeX mode
+
+A mark of tag 11 is a tag 10 with its text:
+
+    h sp, v sp, font key u64, list<(glyph u16, cluster u16, x sp, y sp)>,
+    text list<u16>
+
+- `text` is UTF-16, 1 to 65535 units; ERROR 14 for another number. For
+  glyphs without a text, or a longer one, tag 10 is sent.
+- The glyphs may be none. Clusters need not increase, and not every unit
+  needs a glyph.
+- The glyphs are written between `/Span << /ActualText (…) >> BDC` and
+  `EMC`. The string is in PDFDocEncoding when all units are in 1..0x17,
+  0x20..0x7E, 0xA1..0xAC or 0xAE..0xFF and it does not start as a byte order
+  mark does; else UTF-16BE. (xdvipdfmx takes PDFDocEncoding also for 0x18 to
+  0x1F, 0x7F, 0xAD and such starts, which readers take for other
+  characters.) A surrogate without its pair is written as it is.
+
+## 3. Specials in XeTeX mode (tag 3)
 
 - `n 0 R` inside `pdf:put`, `pdf:obj` and `pdf:stream` is object *n* of
   the job. One that is over the job's highest number, or has another

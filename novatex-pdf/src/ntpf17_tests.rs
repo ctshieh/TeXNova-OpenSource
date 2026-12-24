@@ -131,13 +131,8 @@ fn contents(pdf: &[u8]) -> Vec<String> {
     pages.map(|(text, _)| words(&objects[&number_after(text, "/Contents").unwrap()].1)).collect()
 }
 
-/// A form with native and TFM text, used on two pages, once scaled.
-fn text_form_job() -> Job {
-    let r10 = tfm("cmr10", None);
-    let mut job = job(7, b"", None);
-    job.blob(1, &tex_file("lmroman10-regular.otf").unwrap()).blob(2, &tex_file("cmr10.pfb").unwrap());
-    job.font(1, &r10, &[0, 1]);
-    job.type1(1, 2, None, Some("cmr10"), false, b"\0\0");
+/// The font 7, Latin Modern at 10pt, from blob 1.
+fn send_native(job: &mut Job) {
     let mut w = Writer::default();
     w.u64(7).bytes(b"lmroman10-regular.otf").u32(0);
     for value in [10.0f32, 1.0, 0.0, 0.0] {
@@ -145,6 +140,16 @@ fn text_form_job() -> Job {
     }
     w.u32(0x0000_00FF).u8(0).u8(0).u32(1);
     job.send(wire::NATIVE, w);
+}
+
+/// A form with native and TFM text, used on two pages, once scaled.
+fn text_form_job() -> Job {
+    let r10 = tfm("cmr10", None);
+    let mut job = job(7, b"", None);
+    job.blob(1, &tex_file("lmroman10-regular.otf").unwrap()).blob(2, &tex_file("cmr10.pfb").unwrap());
+    job.font(1, &r10, &[0, 1]);
+    job.type1(1, 2, None, Some("cmr10"), false, b"\0\0");
+    send_native(&mut job);
     let mut inner = Marks::default();
     for (index, glyph) in [27u16, 34, 42].into_iter().enumerate() {
         inner.native(10 * index as i32 * PT, 0, 7, &[(glyph, 0)]);
@@ -448,4 +453,128 @@ fn a_job_with_forms_after_another_equals_the_job_alone() {
     let replies = twice.run();
     assert_eq!(replies.len(), 2);
     assert!(replies[0] == replies[1]);
+}
+
+// ActualText.
+
+/// The /ActualText strings of a content stream, with escapes resolved.
+fn actual_texts(content: &[u8]) -> Vec<Vec<u8>> {
+    let mut texts = Vec::new();
+    let mut at = 0;
+    while let Some(start) = find(content, at, b"/ActualText (") {
+        at = start + 13;
+        let mut text = Vec::new();
+        while content[at] != b')' {
+            if content[at] == b'\\' && content[at + 1].is_ascii_digit() {
+                text.push(u8::from_str_radix(std::str::from_utf8(&content[at + 1..at + 4]).unwrap(), 8).unwrap());
+                at += 4;
+                continue;
+            }
+            at += usize::from(content[at] == b'\\');
+            text.push(content[at]);
+            at += 1;
+        }
+        texts.push(text);
+    }
+    texts
+}
+
+/// What a reader makes of a PDF text string.
+fn units(string: &[u8]) -> Vec<u16> {
+    match string {
+        [0xFE, 0xFF, rest @ ..] => rest.chunks(2).map(|unit| u16::from_be_bytes([unit[0], unit[1]])).collect(),
+        _ => string.iter().map(|&byte| u16::from(byte)).collect(),
+    }
+}
+
+/// The unpacked content of the only page.
+fn content(pdf: &[u8]) -> Vec<u8> {
+    let mut from = 0;
+    while let Some(start) = find(pdf, from, b"stream\n") {
+        from = start + 7;
+        if let Ok(data) = inflate_zlib(&pdf[from..], true, 1 << 26) {
+            if find(&data, 0, b" BT ").is_some() || find(&data, 0, b"BDC").is_some() {
+                return data;
+            }
+        }
+    }
+    panic!("no page");
+}
+
+fn text_job(minor: u16, build: impl FnOnce(&mut Marks)) -> Job {
+    let mut job = job(minor, b"", None);
+    job.blob(1, &tex_file("lmroman10-regular.otf").unwrap());
+    send_native(&mut job);
+    let mut marks = Marks::default();
+    build(&mut marks);
+    page(&mut job, 0, &marks, false);
+    job.render(0, 0, 1);
+    job
+}
+
+/// XeTeX's own texts (\\XeTeXgenerateactualtext), through our XDV reader
+/// and xdvipdfmx: the same page, but for the way the strings are escaped.
+#[test]
+#[ignore = "needs TeX Live"]
+fn actual_text_as_xdvipdfmx() {
+    let dir = work_dir("actual");
+    let text = "office a(b)c\\char`\\\\ \\char\"E9\\char\"A1 \\char\"2013z\\char\"1D400 y \\hbox{\\char\"D800 q} \\vrule height3pt \\char\"201C";
+    let tex = "\\font\\n=\"[lmroman10-regular.otf]\" at 10pt \\XeTeXgenerateactualtext=1 \\shipout\\hbox{\\special{pdf:pagesize width 420bp height 595bp}\\n ";
+    std::fs::write(dir.join("t.tex"), format!("\\catcode`\\{{=1 \\catcode`\\}}=2 \\batchmode {tex}{text}}}\\end\n")).unwrap();
+    run(&dir, "xetex", &["-ini", "-etex", "-no-pdf", "-interaction=batchmode", "t.tex"]);
+    run(&dir, "xdvipdfmx", &["-q", "-o", "t.pdf", "t.xdv"]);
+    let want = content(&std::fs::read(dir.join("t.pdf")).unwrap());
+    let got = content(&crate::pdf::xdv::tests::xdv_to_pdf(&std::fs::read(dir.join("t.xdv")).unwrap()));
+    assert!(actual_texts(&got).len() > 3, "{}", String::from_utf8_lossy(&got));
+    assert_eq!(actual_texts(&got), actual_texts(&want));
+    let shape = |content: &[u8]| -> Vec<u8> {
+        let mut out = Vec::new();
+        for (index, part) in String::from_utf8_lossy(content).split("/ActualText (").enumerate() {
+            out.extend(if index == 0 { part } else { part.split_once(") >> BDC").unwrap().1 }.bytes());
+        }
+        out
+    };
+    assert_eq!(String::from_utf8_lossy(&shape(&got)), String::from_utf8_lossy(&shape(&want)));
+}
+
+#[test]
+#[ignore = "needs TeX Live"]
+fn actual_text_of_a_mark() {
+    let office: Vec<u16> = "office".encode_utf16().collect();
+    let texts: &[&[u16]] = &[&office, &[0x28, 0x5C, 0x29, 1, 0xE9], &[0], &[0x18], &[0x7F, 0x61], &[0xAD], &[0xFE, 0xFF, 0x41], &[0xEF, 0xBB, 0xBF], &[0xD835, 0xDC00], &[0xD800], &[0x4E2D; 65535]];
+    let job = text_job(7, |marks| {
+        for text in texts {
+            // Clusters of 0, and a text without a glyph.
+            marks.native_text(0, 0, 7, &[(27, 0), (34, 10 * PT)], text).native_text(0, 0, 7, &[], text);
+        }
+        marks.native(0, 0, 7, &[(42, 0)]);
+    });
+    let pdf = job.pdf();
+    let page = content(&pdf);
+    let got: Vec<Vec<u16>> = actual_texts(&page).iter().map(|text| units(text)).collect();
+    let want: Vec<Vec<u16>> = texts.iter().flat_map(|text| [text.to_vec(), text.to_vec()]).collect();
+    assert!(got == want);
+    assert_eq!(actual_texts(&page)[0], b"office");
+    let plain = String::from_utf8_lossy(&page);
+    assert_eq!(plain.matches("BDC").count(), plain.matches("EMC").count());
+    let dir = work_dir("actual-mark");
+    let read = |text: &[u16]| {
+        let pdf = text_job(7, |marks| {
+            marks.native_text(0, 20 * PT, 7, &[(27, 0), (34, 10 * PT)], text);
+        })
+        .pdf();
+        String::from_utf8(drawn(&dir, "t", &pdf).1).unwrap().trim().to_owned()
+    };
+    assert_eq!(read(&office), "office");
+    assert_eq!(read(&"中文 é".encode_utf16().collect::<Vec<_>>()), "中文 é");
+}
+
+#[test]
+#[ignore = "needs TeX Live"]
+fn malformed_actual_text_is_an_error() {
+    let one = |minor: u16, text: &[u16]| text_job(minor, |marks| { marks.native_text(0, 0, 7, &[(27, 0)], text); });
+    assert_eq!(error(&one(7, &[])).0, 14);
+    assert_eq!(error(&one(7, &[0x41; 65536])).0, 14);
+    assert_eq!(error(&one(6, &[0x41])).0, 14);
+    fuzz(&one(7, &[0x41, 0x28, 0xD800]), 200);
 }

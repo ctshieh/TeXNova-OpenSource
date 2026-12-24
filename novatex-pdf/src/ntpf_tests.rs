@@ -96,6 +96,18 @@ impl Marks {
         self
     }
 
+    /// Tag 11: the same with its text.
+    pub(crate) fn native_text(&mut self, h: i32, v: i32, key: u64, glyphs: &[(u16, i32)], text: &[u16]) -> &mut Self {
+        let at = self.out.out.len();
+        self.native(h, v, key, glyphs);
+        self.out.out[at] = 11;
+        self.out.u32(text.len() as u32);
+        for &unit in text {
+            self.out.u16(unit);
+        }
+        self
+    }
+
     pub(crate) fn form(&mut self, h: i32, v: i32, object: i32, inner: &Marks) -> &mut Self {
         self.count += 1;
         self.out.u8(6).u32(h as u32).u32(v as u32).u32(object as u32);
