@@ -61,6 +61,15 @@ struct TextState {
 }
 
 /// struct pdf_dev and the page content it writes.
+/// Content and state around a form that is being written.
+pub(crate) struct Outer {
+    ts: TextState,
+    content: Vec<u8>,
+    page_fonts: Vec<usize>,
+    gs_depth: usize,
+    used: Vec<bool>,
+}
+
 pub(crate) struct Device {
     pub dvi2pts: f64,
     min_bp_val: i32,
@@ -462,6 +471,36 @@ impl Device {
         self.reset_fonts(true);
         self.page_fonts.clear();
         self.out(colors);
+    }
+
+    /// Starts a form's content; what is around it waits in what this
+    /// returns.
+    pub fn begin_form(&mut self) -> Outer {
+        self.graphics_mode();
+        let outer = Outer {
+            ts: self.ts.clone(),
+            content: std::mem::take(&mut self.content),
+            page_fonts: std::mem::take(&mut self.page_fonts),
+            gs_depth: std::mem::replace(&mut self.gs_depth, 1),
+            used: self.fonts.iter().map(|font| font.used_on_this_page).collect(),
+        };
+        self.ts.force_reset = false;
+        self.reset_fonts(true);
+        outer
+    }
+
+    /// Ends it: its content and fonts.
+    pub fn end_form(&mut self, outer: Outer) -> (Vec<u8>, Vec<usize>) {
+        self.graphics_mode();
+        while self.gs_depth > 1 {
+            self.grestore();
+        }
+        self.ts = outer.ts;
+        self.gs_depth = outer.gs_depth;
+        for (index, font) in self.fonts.iter_mut().enumerate() {
+            font.used_on_this_page = outer.used.get(index).copied().unwrap_or(false);
+        }
+        (std::mem::replace(&mut self.content, outer.content), std::mem::replace(&mut self.page_fonts, outer.page_fonts))
     }
 
     /// pdf_dev_eop.

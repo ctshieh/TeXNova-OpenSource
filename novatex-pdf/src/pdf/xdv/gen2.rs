@@ -6,8 +6,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use super::agl::GlyphList;
-use super::doc::{Interp, MapRecord, NativeFace, Op, TfmFace, A4};
-use crate::layout::{Mark, Page, PdfWhatsit};
+use super::doc::{Form, Forms, Interp, MapRecord, NativeFace, Op, TfmFace, A4};
+use crate::expand::pdf::PdfObject;
+use crate::expand::PdfSettings;
+use crate::layout::{AnnotationKind, BoxSpan, Mark, Page, PdfAction, PdfWhatsit};
 use crate::pdf::{PdfError, Type1Font};
 
 
@@ -48,11 +50,23 @@ pub(crate) fn write(
             page_attrs.push(attr.map_err(|what| PdfError::Protocol(format!("page {index}: pageattr: {what}")))?);
         }
     }
-    let interp = interpret(pages, fonts, Some(&document.settings), page_start)?;
+    // NTPF 1.7: the last page only holds the job's forms.
+    let (pages, forms) = match pages.split_last() {
+        Some((last, pages)) if document.form_page => (pages, last.marks()),
+        _ => (pages, &[][..]),
+    };
+    let job = document.xetex_forms.then_some(&document.settings);
+    let mut interp = interpret(pages, forms, fonts, Some(&document.settings), job, page_start)?;
+    if let Some(error) = interp.error.take() {
+        return Err(PdfError::Protocol(error));
+    }
+    if job.is_some() {
+        named_objects(&mut interp, &pages[range.clone()], range.clone(), document);
+    }
     // The job's objects, links, destinations, outlines and images, as the
     // pdfTeX-mode writer writes them.
     let prelude = crate::pdf::xetex_records(pages, &interp, range.clone(), document)?;
-    super::doc::write_document(&interp, &glyph_list(), range, Some(&document.settings.clock), prelude.as_ref(), &page_attrs)
+    super::doc::write_document(&mut interp, &glyph_list(), range, Some(&document.settings.clock), prelude.as_ref(), &page_attrs)
         .map_err(|(font, reason)| PdfError::NativeFontFile { font, reason })
 }
 
@@ -60,7 +74,14 @@ pub(crate) fn write(
 /// after a character are where its set_char leaves them by the TFM's
 /// fix_word width (sqxfw), which can be a scaled point from TeX's own,
 /// until the pop that ends its box.
-pub(crate) fn interpret(pages: &[Page<'_>], fonts: &[Type1Font<'_>], settings: Option<&crate::expand::PdfSettings>, page_start: bool) -> Result<Interp, PdfError> {
+fn interpret(
+    pages: &[Page<'_>],
+    form_marks: &[Mark<'_>],
+    fonts: &[Type1Font<'_>],
+    settings: Option<&PdfSettings>,
+    job: Option<&Arc<PdfSettings>>,
+    page_start: bool,
+) -> Result<Interp, PdfError> {
     let mut tfm: Vec<TfmFace> = Vec::new();
     let mut tfm_index: HashMap<usize, usize> = HashMap::new();
     for resource in fonts {
@@ -98,9 +119,25 @@ pub(crate) fn interpret(pages: &[Page<'_>], fonts: &[Type1Font<'_>], settings: O
     let mut interp = Interp::new(NUM, DEN, 1000, A4);
     // pdfTeX's color stacks, carried from page to page.
     let mut stacks = settings.map(crate::pdf::ColorStacks::new);
+    interp.specials.job = job.cloned();
+    // The forms' operations first; each form's color stacks start as the
+    // job's do.
+    let mut forms = Forms::new();
+    for mark in form_marks {
+        let Mark::Form { object, marks, .. } = mark else { continue };
+        let Some(PdfObject::Form { attr, resources, index, size, .. }) = settings.and_then(|settings| settings.object(*object)) else { continue };
+        let mut stacks = settings.map(crate::pdf::ColorStacks::new);
+        let ops = collect(marks, None, &tfm, &tfm_index, &mut native, &mut native_index, settings, stacks.as_mut(), false)?;
+        forms.insert(*object, Form { ops, index: *index, size: *size, attr, resources });
+    }
     for page in pages {
-        let ops = collect(page, &tfm, &tfm_index, &mut native, &mut native_index, settings, stacks.as_mut(), page_start)?;
-        interp.page(&ops, &tfm, &native);
+        let page_start = page_start && page.pdf.is_some();
+        let ops = collect(page.marks(), Some(&page.boxes), &tfm, &tfm_index, &mut native, &mut native_index, settings, stacks.as_mut(), page_start)?;
+        interp.page(&ops, &tfm, &native, &forms);
+    }
+    // Forms no page shows, for what names them.
+    for &object in forms.keys() {
+        interp.form(object, &tfm, &native, &forms);
     }
     Ok(interp)
 }
@@ -109,8 +146,75 @@ pub(crate) fn interpret(pages: &[Page<'_>], fonts: &[Type1Font<'_>], settings: O
 const NUM: u32 = 25_400_000;
 const DEN: u32 = 473_628_672;
 
+/// NTPF 1.7: the forms and images to write: those the pages show, those
+/// the job wants written, and those an object, special or record names, on
+/// the pages or in another of them.
+fn named_objects(interp: &mut Interp, pages: &[Page<'_>], range: std::ops::Range<usize>, document: &crate::pdf::Document) {
+    use super::specials::{object_references, references};
+    let settings = &document.settings;
+    let mut found: Vec<usize> = document.immediate_forms.iter().map(|&object| object as usize).collect();
+    let mut name = |number: usize| found.push(number);
+    let action = |action: &PdfAction, name: &mut dyn FnMut(usize)| match action {
+        PdfAction::User(text) | PdfAction::Page { text, .. } => references(text, name),
+        PdfAction::Goto { .. } | PdfAction::Thread { .. } => {}
+    };
+    for object in &settings.objects {
+        match object {
+            PdfObject::Raw { data, stream, attr } => {
+                references(attr, &mut name);
+                references(data.as_deref().filter(|_| !stream).unwrap_or(&[]), &mut name);
+            }
+            PdfObject::Image { attr, .. } => references(attr, &mut name),
+            PdfObject::Direct(text) => references(text, &mut name),
+            PdfObject::Outline(outline) => references(&outline.attr, &mut name),
+            PdfObject::Action(of) => action(of, &mut name),
+            _ => {}
+        }
+    }
+    for text in [&settings.catalog, &settings.names, &settings.info, &document.pages_attr] {
+        references(text, &mut name);
+    }
+    for page in pages {
+        references(page.pdf.as_ref().map_or(&[][..], |pdf| &pdf.page_attr), &mut name);
+        for mark in page.marks() {
+            let Mark::Annotation(annotation) = mark else { continue };
+            match &annotation.kind {
+                AnnotationKind::Annot(text) => references(text, &mut name),
+                AnnotationKind::Link { attr, action: of } => {
+                    references(attr, &mut name);
+                    action(of, &mut name);
+                }
+            }
+        }
+    }
+    interp.specials.objects.iter().for_each(|value| object_references(value, &mut name));
+    for page in &interp.pages[range] {
+        page.shown.forms.iter().for_each(|&object| name(object as usize));
+        page.shown.resources.0.iter().for_each(|(_, value)| object_references(value, &mut name));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(number) = found.pop() {
+        let number = i32::try_from(number).unwrap_or(0);
+        if !matches!(settings.object(number), Some(PdfObject::Form { .. } | PdfObject::Image { .. })) || !seen.insert(number) {
+            continue;
+        }
+        let Some(form) = interp.forms.get(&number) else { continue };
+        found.extend(form.shown.forms.iter().chain(&form.shown.images).map(|&object| object as usize));
+        for (_, value) in form.dict.0.iter().chain(&form.shown.resources.0) {
+            object_references(value, &mut |number| found.push(number));
+        }
+    }
+    let (forms, images) = seen.into_iter().partition(|number| interp.forms.contains_key(number));
+    interp.written_forms = forms;
+    interp.written_images = images;
+}
+
+/// A page's operations; or a form's, without box records: its characters
+/// go where the engine put them.
+#[allow(clippy::too_many_arguments)]
 fn collect<'m>(
-    page: &'m Page<'_>,
+    marks: &'m [Mark<'_>],
+    boxes: Option<&[BoxSpan]>,
     tfm: &[TfmFace],
     tfm_index: &HashMap<usize, usize>,
     native: &mut Vec<NativeFace>,
@@ -121,19 +225,19 @@ fn collect<'m>(
 ) -> Result<Vec<Op<'m>>, PdfError> {
     use crate::native_font::d2fix;
     // hlist_out and vlist_out push and pop every box inside the page.
-    let mut spans: Vec<std::ops::Range<u32>> = page.boxes.iter().map(|span| span.marks.clone()).collect();
+    let mut spans: Vec<std::ops::Range<u32>> = boxes.unwrap_or(&[]).iter().map(|span| span.marks.clone()).collect();
     spans.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
     let mut next_span = 0;
     let mut stack: Vec<(u32, i32)> = Vec::new();
     let mut drift = 0i32;
-    let mut ops = Vec::with_capacity(page.marks().len());
+    let mut ops = Vec::with_capacity(marks.len());
     // pdf_out_colorstack_startpage, at the page's origin (a PDF page's).
-    if let Some(stacks) = stacks.as_deref().filter(|_| page_start && page.pdf.is_some()) {
+    if let Some(stacks) = stacks.as_deref().filter(|_| page_start) {
         for (text, mode) in stacks.page_start() {
             ops.push(Op::Literal { at: None, mode, text });
         }
     }
-    for (index, mark) in page.marks().iter().enumerate() {
+    for (index, mark) in marks.iter().enumerate() {
         let index = index as u32;
         while let Some(&(end, saved)) = stack.last() {
             if end > index {
@@ -154,6 +258,9 @@ fn collect<'m>(
                     return Err(PdfError::MissingFont);
                 };
                 ops.push(Op::Char { h: h.saturating_add(drift), v, font, code: glyph.code });
+                if boxes.is_none() {
+                    continue;
+                }
                 let set = super::dev::sqxfw(tfm[font].size, tfm[font].fix_widths[usize::from(glyph.code)]);
                 drift = drift.saturating_add(set.saturating_sub(glyph.font.glyph(glyph.code).map_or(0, |metrics| metrics.width)));
             }
@@ -211,7 +318,9 @@ fn collect<'m>(
                 }
             }
             // pdfTeX's other whatsits have no XDV form.
-            Mark::Form { .. } | Mark::SavePos { .. } => {}
+            Mark::SavePos { .. } => {}
+            // NTPF 1.7; no form is known before.
+            Mark::Form { h, v, object, .. } => ops.push(Op::Form { h: h.saturating_add(drift), v: *v, object: *object }),
         }
     }
     Ok(ops)

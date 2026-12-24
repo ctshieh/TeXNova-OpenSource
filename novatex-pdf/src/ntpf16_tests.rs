@@ -11,13 +11,13 @@ use crate::vf::VirtualFont;
 use crate::wire::{self, Writer};
 
 /// A directory of one test's own.
-fn work_dir(name: &str) -> PathBuf {
+pub(crate) fn work_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("novatex-pdf-16-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
-fn run(dir: &PathBuf, program: &str, args: &[&str]) {
+pub(crate) fn run(dir: &PathBuf, program: &str, args: &[&str]) {
     let output = std::process::Command::new(program).args(args).current_dir(dir).output().unwrap_or_else(|error| panic!("{program}: {error} (needs TeX Live)"));
     assert!(output.status.success(), "{program} {args:?}: {}", String::from_utf8_lossy(&output.stdout));
 }
@@ -510,7 +510,7 @@ fn font_dictionaries(pdf: &[u8]) -> Vec<String> {
 }
 
 /// The page as poppler draws it at 600 dpi, and its text.
-fn drawn(dir: &PathBuf, name: &str, pdf: &[u8]) -> (Vec<u8>, Vec<u8>) {
+pub(crate) fn drawn(dir: &PathBuf, name: &str, pdf: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let file = format!("{name}.pdf");
     std::fs::write(dir.join(&file), pdf).unwrap();
     let poppler = |program: &str, args: &[&str]| {

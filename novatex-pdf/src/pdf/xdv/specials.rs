@@ -67,11 +67,18 @@ pub(crate) struct Specials {
     pub objects: Vec<Obj>,
     /// Stream data of named objects that are streams.
     pub streams: Vec<Option<Vec<u8>>>,
+    /// NTPF 1.7: the job whose objects specials name.
+    pub job: Option<std::sync::Arc<crate::expand::PdfSettings>>,
+    /// Its objects that are dictionaries, as `job_dict` read them.
+    dicts: std::collections::HashMap<u32, Option<Dict>>,
 }
+
+/// The colors and coordinates of what a form is in.
+pub(crate) type OuterState = (Vec<(Color, Color)>, Vec<(f64, f64)>);
 
 impl Default for Specials {
     fn default() -> Self {
-        Self { colors: vec![(BLACK, BLACK)], coords: Vec::new(), names: Vec::new(), objects: Vec::new(), streams: Vec::new() }
+        Self { colors: vec![(BLACK, BLACK)], coords: Vec::new(), names: Vec::new(), objects: Vec::new(), streams: Vec::new(), job: None, dicts: Default::default() }
     }
 }
 
@@ -249,12 +256,78 @@ fn scan_one(text: &[u8], size: &mut (f64, f64), offsets: &mut (f64, f64), defaul
 /// no object.
 const MAX_DEPTH: usize = 128;
 
-/// A PDF object in a special (parse_pdf_object_extended with @names).
-fn object(p: &[u8], at: &mut usize, names: &mut dyn FnMut(&str) -> Option<Obj>) -> Option<Obj> {
-    object_at(p, at, names, 0)
+/// What the objects in a special can name.
+struct Known<'a> {
+    names: &'a [(String, u32)],
+    /// NTPF 1.7: `n 0 R` is the job's object n, up to this number.
+    objects: Option<usize>,
 }
 
-fn object_at(p: &[u8], at: &mut usize, names: &mut dyn FnMut(&str) -> Option<Obj>, depth: usize) -> Option<Obj> {
+impl Known<'_> {
+    fn name(&self, name: &str) -> Option<Obj> {
+        self.names.iter().find(|(known, _)| known == name).map(|&(_, id)| Obj::User(id))
+    }
+}
+
+/// `n g R` at the start of `p`: its number, generation and length.
+fn reference(p: &[u8]) -> Option<(usize, usize, usize)> {
+    let mut at = 0;
+    let mut number = || {
+        let start = at;
+        while p.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+        let digits = p[start..at].iter().fold(0usize, |value, digit| value.saturating_mul(10).saturating_add(usize::from(digit - b'0')));
+        let end = at;
+        skip_white(p, &mut at);
+        (end > start && at > end).then_some(digits)
+    };
+    let (object, generation) = (number()?, number()?);
+    let ends = p.get(at + 1).is_none_or(|&next| next.is_ascii_whitespace() || b"\0()/<>[]{}%".contains(&next));
+    (p.get(at) == Some(&b'R') && ends).then_some((object, generation, at + 1))
+}
+
+/// The object numbers `text`, PDF source, names as `n 0 R`.
+pub(crate) fn references(text: &[u8], found: &mut dyn FnMut(usize)) {
+    let mut at = 0;
+    while at < text.len() {
+        if !text[at].is_ascii_digit() {
+            // Digits inside a name, keyword or real number are no object's.
+            let word = text[at] == b'/' || !(text[at].is_ascii_whitespace() || b"\0()<>[]{}%".contains(&text[at]));
+            at += 1;
+            while word && text.get(at).is_some_and(|&next| !next.is_ascii_whitespace() && !b"\0()/<>[]{}%".contains(&next)) {
+                at += 1;
+            }
+            continue;
+        }
+        // No writer puts more white space than this into one.
+        if let Some((object, 0, length)) = reference(&text[at..text.len().min(at + 64)]) {
+            found(object);
+            at += length;
+            continue;
+        }
+        while text.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+    }
+}
+
+/// The references in `value`, as `references` finds them in its source.
+pub(crate) fn object_references(value: &Obj, found: &mut dyn FnMut(usize)) {
+    match value {
+        Obj::Ref(number) => found(*number as usize),
+        Obj::Array(items) => items.iter().for_each(|item| object_references(item, found)),
+        Obj::Dict(dict) => dict.0.iter().for_each(|(_, item)| object_references(item, found)),
+        _ => {}
+    }
+}
+
+/// A PDF object in a special (parse_pdf_object_extended with @names).
+fn object(p: &[u8], at: &mut usize, known: &Known<'_>) -> Option<Obj> {
+    object_at(p, at, known, 0)
+}
+
+fn object_at(p: &[u8], at: &mut usize, known: &Known<'_>, depth: usize) -> Option<Obj> {
     if depth > MAX_DEPTH {
         return None;
     }
@@ -270,8 +343,8 @@ fn object_at(p: &[u8], at: &mut usize, names: &mut dyn FnMut(&str) -> Option<Obj
                     *at += 2;
                     return Some(Obj::Dict(dict));
                 }
-                let Obj::Name(key) = object_at(p, at, names, depth + 1)? else { return None };
-                let value = object_at(p, at, names, depth + 1)?;
+                let Obj::Name(key) = object_at(p, at, known, depth + 1)? else { return None };
+                let value = object_at(p, at, known, depth + 1)?;
                 dict.set_bytes(&key, value);
             }
         }
@@ -300,7 +373,7 @@ fn object_at(p: &[u8], at: &mut usize, names: &mut dyn FnMut(&str) -> Option<Obj
                     *at += 1;
                     return Some(Obj::Array(items));
                 }
-                items.push(object_at(p, at, names, depth + 1)?);
+                items.push(object_at(p, at, known, depth + 1)?);
             }
         }
         b'(' => {
@@ -376,7 +449,7 @@ fn object_at(p: &[u8], at: &mut usize, names: &mut dyn FnMut(&str) -> Option<Obj
         }
         b'@' => {
             let ident = opt_ident(p, at)?;
-            names(&ident)
+            known.name(&ident)
         }
         b't' if p[*at..].starts_with(b"true") => {
             *at += 4;
@@ -389,6 +462,12 @@ fn object_at(p: &[u8], at: &mut usize, names: &mut dyn FnMut(&str) -> Option<Obj
         b'n' if p[*at..].starts_with(b"null") => {
             *at += 4;
             Some(Obj::Null)
+        }
+        b'0'..=b'9' if known.objects.is_some() && reference(&p[*at..]).is_some() => {
+            let (number, generation, length) = reference(&p[*at..])?;
+            *at += length;
+            let sent = generation == 0 && number > 0 && known.objects.is_some_and(|count| number <= count);
+            Some(if sent { Obj::Ref(number as u32) } else { Obj::Null })
         }
         b'0'..=b'9' | b'-' | b'+' | b'.' => Some(Obj::Num(number(p, at)?)),
         _ => None,
@@ -481,9 +560,62 @@ impl Specials {
         }
     }
 
-    fn lookup(&mut self, name: &str, resources: &mut Dict) -> Option<Obj> {
-        let _ = resources;
-        self.names.iter().find(|(n, _)| n == name).map(|&(_, id)| Obj::User(id))
+    fn known(&self) -> Known<'_> {
+        Known { names: &self.names, objects: self.job.as_ref().map(|job| job.objects.len()) }
+    }
+
+    /// The entries of a dictionary's source, given without its `<< >>`.
+    pub fn entries(&self, source: &[u8]) -> Option<Dict> {
+        let text = [b"<<", source, b"\n>>"].concat();
+        let mut at = 0;
+        match object(&text, &mut at, &self.known()) {
+            Some(Obj::Dict(dict)) if at == text.len() => Some(dict),
+            _ => None,
+        }
+    }
+
+    /// The job's object `number`, when it is a dictionary.
+    fn job_dict(&mut self, number: u32) -> Option<Dict> {
+        if let Some(dict) = self.dicts.get(&number) {
+            return dict.clone();
+        }
+        let dict = match self.job.as_ref().and_then(|job| job.object(number as i32)) {
+            Some(crate::expand::pdf::PdfObject::Raw { data: Some(data), stream: false, .. }) => {
+                match object(data, &mut 0, &Known { names: &[], ..self.known() }) {
+                    Some(Obj::Dict(dict)) => Some(dict),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        self.dicts.insert(number, dict.clone());
+        dict
+    }
+
+    /// NTPF 1.7: a resource category's entries, wherever they are.
+    pub fn category(&mut self, value: &Obj) -> Dict {
+        match value {
+            Obj::Dict(dict) => dict.clone(),
+            Obj::User(id) => self.objects.get(*id as usize).and_then(Obj::as_dict).cloned().unwrap_or_default(),
+            Obj::Ref(number) => self.job_dict(*number).unwrap_or_default(),
+            _ => Dict::new(),
+        }
+    }
+
+    /// A form's content starts in black, without the colors and
+    /// coordinates around it; `leave_form` gets them back.
+    pub fn enter_form(&mut self) -> OuterState {
+        (std::mem::replace(&mut self.colors, vec![(BLACK, BLACK)]), std::mem::take(&mut self.coords))
+    }
+
+    pub fn leave_form(&mut self, (colors, coords): OuterState) {
+        self.colors = colors;
+        self.coords = coords;
+    }
+
+    /// The origin of the current coordinates (pdf:bcontent).
+    pub fn origin(&self) -> (f64, f64) {
+        self.coords.last().copied().unwrap_or((0.0, 0.0))
     }
 
     fn define(&mut self, name: &str, value: Obj, stream: Option<Vec<u8>>) {
@@ -571,6 +703,15 @@ impl Specials {
                             }
                         }
                     }
+                    // NTPF 1.7 (ignored before).
+                    "content" if self.job.is_some() => {
+                        let (ox, oy) = self.origin();
+                        dev.gsave();
+                        dev.concat(&[1.0, 0.0, 0.0, 1.0, x_user - ox, y_user - oy]);
+                        dev.raw(b" ");
+                        dev.raw(rest);
+                        dev.grestore();
+                    }
                     "bcolor" | "begincolor" | "bc" | "bgray" | "begingray" | "bg" => {
                         let (cur_stroke, cur_fill) = self.colors.last().cloned().unwrap_or((BLACK, BLACK));
                         let mut at = 0;
@@ -638,19 +779,19 @@ impl Specials {
                     "obj" | "object" => {
                         let mut at = 0;
                         let Some(name) = opt_ident(rest, &mut at) else { return };
-                        let mut lookup = |n: &str| self.names.iter().find(|(m, _)| m == n).map(|&(_, id)| Obj::User(id));
-                        let Some(value) = object(rest, &mut at, &mut lookup) else { return };
+                        let known = self.known();
+                        let Some(value) = object(rest, &mut at, &known) else { return };
                         self.define(&name, value, None);
                     }
                     "stream" => {
                         let mut at = 0;
                         let Some(name) = opt_ident(rest, &mut at) else { return };
-                        let mut lookup = |n: &str| self.names.iter().find(|(m, _)| m == n).map(|&(_, id)| Obj::User(id));
-                        let Some(Obj::Str(data)) = object(rest, &mut at, &mut lookup) else { return };
+                        let known = self.known();
+                        let Some(Obj::Str(data)) = object(rest, &mut at, &known) else { return };
                         skip_white(rest, &mut at);
                         let mut dict = Dict::new();
                         if rest.get(at) == Some(&b'<') {
-                            if let Some(Obj::Dict(mut extra)) = object(rest, &mut at, &mut lookup) {
+                            if let Some(Obj::Dict(mut extra)) = object(rest, &mut at, &known) {
                                 if extra.get("Length").is_some() {
                                     extra.remove("Length");
                                 } else if extra.get("Filter").is_some() {
@@ -664,8 +805,8 @@ impl Specials {
                     "put" => {
                         let mut at = 0;
                         let Some(name) = opt_ident(rest, &mut at) else { return };
-                        let mut lookup = |n: &str| self.names.iter().find(|(m, _)| m == n).map(|&(_, id)| Obj::User(id));
-                        let Some(value) = object(rest, &mut at, &mut lookup) else { return };
+                        let known = self.known();
+                        let Some(value) = object(rest, &mut at, &known) else { return };
                         if name == "resources" {
                             let Obj::Dict(entries) = value else { return };
                             for (key, value) in entries.0 {
@@ -687,8 +828,25 @@ impl Specials {
     }
 
     /// safeputresdict.
-    fn put_resource(&mut self, resources: &mut Dict, key: &[u8], value: Obj) {
+    pub fn put_resource(&mut self, resources: &mut Dict, key: &[u8], mut value: Obj) {
         let existing = resources.0.iter().position(|(k, _)| k == key);
+        // NTPF 1.7: a category that is an object of the job stays one as
+        // long as nothing else is put into it.
+        if let Obj::Ref(number) = value {
+            let Some(index) = existing else {
+                resources.set_bytes(key, value);
+                return;
+            };
+            if resources.0[index].1 == value {
+                return;
+            }
+            let Some(dict) = self.job_dict(number) else { return };
+            value = Obj::Dict(dict);
+        }
+        if let Some((index, Obj::Ref(number))) = existing.map(|index| (index, resources.0[index].1.clone())) {
+            let Some(dict) = self.job_dict(number) else { return };
+            resources.0[index].1 = Obj::Dict(dict);
+        }
         match value {
             Obj::User(id) => {
                 if let Some(index) = existing {

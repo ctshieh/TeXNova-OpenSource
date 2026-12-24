@@ -167,21 +167,22 @@ mod tests {
         let parsed = super::read::read(xdv, &tfm, &file).unwrap_or_else(|| panic!("unreadable XDV"));
         let mut interp = Interp::new(parsed.num, parsed.den, parsed.mag, A4);
         for ops in &parsed.pages {
-            interp.page(ops, &parsed.tfm, &parsed.native);
+            interp.page(ops, &parsed.tfm, &parsed.native, &Default::default());
         }
         interp
     }
 
     /// Our PDF for an XDV that xelatex wrote, to compare with xdvipdfmx's.
     pub(crate) fn xdv_to_pdf(xdv: &[u8]) -> Vec<u8> {
-        let interp = interp_of(xdv);
+        let mut interp = interp_of(xdv);
+        let count = interp.pages.len();
         let lists: Vec<String> = ["texglyphlist.txt", "pdfglyphlist.txt", "glyphlist.txt"]
             .iter()
             .filter_map(|name| std::fs::read_to_string(kpsewhich(name)?).ok())
             .collect();
         let lists: Vec<&str> = lists.iter().map(String::as_str).collect();
         let agl = super::agl::GlyphList::new(&lists);
-        super::doc::write_document(&interp, &agl, 0..interp.pages.len(), None, None, &[]).unwrap()
+        super::doc::write_document(&mut interp, &agl, 0..count, None, None, &[]).unwrap()
     }
 
     /// Every page's paper, for the paper-size fixtures run through

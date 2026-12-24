@@ -60,7 +60,7 @@ pub fn xdv_file_to_pdf(xdv: &[u8]) -> Result<Vec<u8>, String> {
     let parsed = crate::pdf::xdv::read::read(xdv, &tfm, &file).ok_or("unreadable XDV")?;
     let mut interp = Interp::new(parsed.num, parsed.den, parsed.mag, A4);
     for ops in &parsed.pages {
-        interp.page(ops, &parsed.tfm, &parsed.native);
+        interp.page(ops, &parsed.tfm, &parsed.native, &Default::default());
     }
     let lists: Vec<String> = ["texglyphlist.txt", "pdfglyphlist.txt", "glyphlist.txt"]
         .iter()
@@ -68,5 +68,5 @@ pub fn xdv_file_to_pdf(xdv: &[u8]) -> Result<Vec<u8>, String> {
         .collect();
     let lists: Vec<&str> = lists.iter().map(String::as_str).collect();
     let agl = crate::pdf::xdv::agl::GlyphList::new(&lists);
-    crate::pdf::xdv::doc::write_document(&interp, &agl, 0..interp.pages.len(), None, None, &[]).map_err(|(font, reason)| format!("{font}: {reason}"))
+    crate::pdf::xdv::doc::write_document(&mut interp, &agl, 0..parsed.pages.len(), None, None, &[]).map_err(|(font, reason)| format!("{font}: {reason}"))
 }

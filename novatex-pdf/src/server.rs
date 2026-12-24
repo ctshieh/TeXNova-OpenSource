@@ -466,8 +466,18 @@ impl Server {
         // or a page refers to takes them from its OBJECT 4.
         let mut resolved = OwnMarks::new();
         let mut immediate = Vec::new();
+        // NTPF 1.7: XeTeX mode's forms go with the job, each once.
+        let xetex_forms = mode == MODE_DOCUMENT && settings.xetex && self.minor >= 7;
+        let mut own_forms = Vec::new();
         for (number, now, payload) in form_marks {
             let marks = decode_marks(&mut Reader::new(payload), &tables)?;
+            if xetex_forms {
+                own_forms.push(Mark::Form { h: 0, v: 0, object: number, marks: Arc::new(marks) });
+                if now {
+                    immediate.push(number);
+                }
+                continue;
+            }
             let depth = form_depth(&marks, &resolved)?;
             resolved.insert(number, (Arc::new(with_form_marks(&marks, &resolved)), depth));
             if now {
@@ -482,8 +492,20 @@ impl Server {
         }
         // Immediate forms no page shows: written after the pages, held by
         // a page that is not written.
-        let form_page = mode == MODE_DOCUMENT && !settings.xetex && !immediate.is_empty();
-        if form_page {
+        let form_page = xetex_forms || (mode == MODE_DOCUMENT && !settings.xetex && !immediate.is_empty());
+        if xetex_forms {
+            check_nesting(&own_forms)?;
+            if let Some(numbering) = &numbering {
+                let mut own = std::collections::HashSet::new();
+                for (form, &number) in &numbering.form_resources {
+                    let free = number <= objects.len() && self.job.objects.get(number - 1).is_none_or(Option::is_none);
+                    if !free || !own.insert(number) {
+                        return Err(Failure::protocol(format!("form {form}: resources number {number} is not its own")));
+                    }
+                }
+            }
+            pages.push(Page { width: 0, height: 0, marks: Arc::new(own_forms), pdf: None, boxes: Arc::new(Vec::new()) });
+        } else if form_page {
             let marks = immediate.iter().map(|&object| Mark::Form { h: 0, v: 0, object, marks: resolved[&object].0.clone() }).collect();
             pages.push(Page { width: 0, height: 0, marks: Arc::new(marks), pdf: None, boxes: Arc::new(Vec::new()) });
         }
@@ -538,6 +560,8 @@ impl Server {
                     info_omit_date: settings.info_omit_date,
                     names: tables.font_names(),
                     form_page,
+                    xetex_forms,
+                    immediate_forms: if xetex_forms { immediate } else { Vec::new() },
                     most,
                     shared_descriptors: tables
                         .type1
@@ -1335,6 +1359,43 @@ fn form_depth(marks: &[Mark<'_>], forms: &OwnMarks<'_>) -> Result<usize, Failure
     Ok(deepest)
 }
 
+/// NTPF 1.7, XeTeX mode: how deep forms nest at most.
+const MAX_XETEX_FORMS: usize = 32;
+
+/// The forms each form shows.
+type FormKids = BTreeMap<i32, std::collections::BTreeSet<i32>>;
+
+/// Refuses forms that nest too deep, or in themselves.
+fn check_nesting(forms: &[Mark<'_>]) -> Result<(), Failure> {
+    let shows = |marks: &[Mark<'_>]| marks.iter().filter_map(|mark| if let Mark::Form { object, .. } = mark { Some(*object) } else { None }).collect();
+    let kids: FormKids =
+        forms.iter().filter_map(|form| if let Mark::Form { object, marks, .. } = form { Some((*object, shows(marks))) } else { None }).collect();
+    /// The forms on the longest way down from `form`, itself one of them;
+    /// None when that is too many below `level` others.
+    fn depth(form: i32, level: usize, kids: &FormKids, known: &mut HashMap<i32, usize>) -> Option<usize> {
+        if let Some(&depth) = known.get(&form) {
+            return (level + depth <= MAX_XETEX_FORMS).then_some(depth);
+        }
+        let Some(own) = kids.get(&form) else { return Some(0) };
+        if level == MAX_XETEX_FORMS {
+            return None;
+        }
+        let mut deepest = 0;
+        for &kid in own {
+            deepest = deepest.max(depth(kid, level + 1, kids, known)?);
+        }
+        known.insert(form, deepest + 1);
+        Some(deepest + 1)
+    }
+    let mut known = HashMap::new();
+    for &form in kids.keys() {
+        if depth(form, 0, &kids, &mut known).is_none() {
+            return Err(Failure::protocol(format!("form {form}: forms nest in themselves or more than {MAX_XETEX_FORMS} deep")));
+        }
+    }
+    Ok(())
+}
+
 /// NTPF 1.3: marks with each form's own marks in place of the ones a
 /// reference carries.
 fn with_form_marks<'t>(marks: &[Mark<'t>], forms: &OwnMarks<'t>) -> Vec<Mark<'t>> {
@@ -1456,7 +1517,8 @@ fn decode_object<'p>(payload: &'p [u8], server: &Server) -> Result<(PdfObject, V
             PdfObject::Image { image: Arc::new(image), attr, index, size }
         }
         4 => {
-            let handle = r.u32()?;
+            // The box register: not used.
+            r.u32()?;
             let attr = r.bytes()?.to_vec();
             let resources = r.bytes()?.to_vec();
             let index = r.i32()?;
@@ -1467,7 +1529,7 @@ fn decode_object<'p>(payload: &'p [u8], server: &Server) -> Result<(PdfObject, V
             if server.minor >= 3 {
                 form_marks = Some((r.bool()?, r.rest()));
             }
-            PdfObject::Form { handle, attr, resources, index, size }
+            PdfObject::Form { attr, resources, index, size }
         }
         5 if server.minor >= 3 => match r.u8()? {
             0 => PdfObject::Title(r.bytes()?.to_vec()),

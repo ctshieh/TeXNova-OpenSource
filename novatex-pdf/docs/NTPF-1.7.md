@@ -1,0 +1,58 @@
+# NTPF 1.7
+
+NTPF 1.7 is NTPF 1.6 (NTPF-1.6.md) plus the parts below. A job of minor
+version 6 or earlier gets the bytes it got from a 1.6 backend.
+
+## 1. Forms in XeTeX mode
+
+`OBJECT 4` and the mark of tag 6 work in engine 1 too, in render mode 0;
+before 1.7 they were ignored there. The fields are those of 1.3:
+
+    number u32, 4 u8, handle u32, attr bytes, resources bytes, index i32,
+    width sp, height sp, depth sp, resources number u32, immediate flag,
+    list<mark>
+
+- The form's origin is its reference point: the marks have h to the right
+  and v down from there. Tag 6's (h, v) is where the origin goes. (Engine 0
+  keeps 1.3's coordinates.)
+- `handle` is not used: 0. `attr` holds dictionary entries, without
+  `<< >>`; `resources` the entries of further resources. `index` is the *n*
+  of /Fm*n*; no two forms of a job, and no image with 1.5's resource prefix
+  1, may have the same one.
+- The resources number is 0 (the /Resources are inside the form's
+  dictionary) or a number of the job that nothing else has.
+- A form is written when a page in the range or a written form shows it
+  with tag 6, when `immediate` is 1, or when something names it as `n 0 R`:
+  an object of the job, SETTINGS' catalog, names, info or pages attributes,
+  a page's attributes, an annotation or a special of those pages, or a
+  written form. `immediate` is a hint only. It is written once.
+- It is written with `/Type/XObject /Subtype/Form /FormType 1`, `/BBox
+  [0 -depth width height]`, `/Matrix [1 0 0 1 0 0]`, then `attr`, whose
+  entries replace these except /Type and /Subtype. /Length, /Filter and
+  /DecodeParms in it are dropped; its /Resources are merged with the
+  form's own.
+- The content starts in black. Colors, coordinates (`pdf:bcontent`) and
+  saves in it do not reach the page, nor the page's the form. Every tag 4
+  color stack starts at its initial value.
+- Marks: all but tags 7, 8 and 9, which are ignored. `pdf:ann` and
+  `pdf:dest` in a tag 3 are dropped. A `pdf:put @resources` is for the
+  form's resources.
+- It is shown as `q 1 0 0 1 x y cm /Fmn Do Q`. To scale or turn it: tag 4
+  save, setmatrix at the same (h, v), tag 6, restore.
+- Marks inside a tag 6 are ignored: a form's marks are its OBJECT 4's.
+  A tag 6 of an object that is no form, or was not sent, shows nothing.
+- ERROR 14: a form that shows itself, also through others; forms more than
+  32 deep; an `attr` or `resources` that are not dictionary entries; a
+  resources number that is not free.
+
+## 2. Specials in XeTeX mode (tag 3)
+
+- `n 0 R` inside `pdf:put`, `pdf:obj` and `pdf:stream` is object *n* of
+  the job. One that is over the job's highest number, or has another
+  generation than 0, is null.
+- Two `pdf:put @resources` for one category are merged also when one gives
+  it as `n 0 R` (an object of kind 1 that is a dictionary); the first entry
+  of a name stays.
+- `pdf:content ops` writes `q 1 0 0 1 x y cm ops Q`, (x, y) the
+  current point; no `cm` at (0, 0).
+- `@name` is as in 1.6: known from its `pdf:obj` or `pdf:stream` on.

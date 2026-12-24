@@ -23,4 +23,6 @@ mod ntpf_tests;
 #[cfg(test)]
 mod ntpf16_tests;
 #[cfg(test)]
+mod ntpf17_tests;
+#[cfg(test)]
 mod image_tests;

@@ -24,7 +24,7 @@ pub(crate) enum PdfObject {
     /// \pdfximage: the image and its scaled size; `index` is the n of /Im.
     Image { image: Arc<crate::pdf::image::Image>, attr: Vec<u8>, index: i32, size: [i32; 3] },
     /// \pdfxform; `index` is the n of /Fm.
-    Form { handle: u32, attr: Vec<u8>, resources: Vec<u8>, index: i32, size: [i32; 3] },
+    Form { attr: Vec<u8>, resources: Vec<u8>, index: i32, size: [i32; 3] },
     /// An object written as it is, as an outline's action and title.
     Direct(Vec<u8>),
     /// NTPF 1.3: an outline's or the open action's action, written as a

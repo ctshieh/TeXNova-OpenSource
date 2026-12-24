@@ -191,6 +191,11 @@ pub struct Document {
     /// NTPF 1.3: the last page is not written; its marks are the
     /// immediate forms no page shows, written after the pages.
     pub(crate) form_page: bool,
+    /// NTPF 1.7: XeTeX mode's forms, on that last page, and specials that
+    /// name the job's objects.
+    pub(crate) xetex_forms: bool,
+    /// The forms written even when nothing names them.
+    pub(crate) immediate_forms: Vec<i32>,
     /// The most bytes of the PDF the caller can take.
     pub(crate) most: Option<u64>,
 }
@@ -1123,6 +1128,12 @@ pub(crate) fn xetex_records(
     let mut records = Records::write_objects(&mut pdf, settings, true)?;
     let mut imports = image::Imports::default();
     let mut stacks = ColorStacks::new(settings);
+    let mut write_images = |pdf: &mut Pdf, records: &mut Records, imports: &mut image::Imports, objects: &[i32]| {
+        let resources = Resources { images: objects.to_vec(), ..Resources::default() };
+        XObjects { written: &mut records.written, imports }
+            .write(pdf, &resources, settings, document, &[], &HashMap::new(), &[], &[], &mut stacks)?;
+        Ok::<_, PdfError>(image_names(settings, objects))
+    };
     let mut written_pages = Vec::new();
     let mut first_page = None;
     // xdvipdfmx's sizes are in bp; sp_per_bp is dvi2pts' inverse.
@@ -1137,22 +1148,23 @@ pub(crate) fn xetex_records(
         };
         let number = records.page_object(&mut pdf, index as i32 + 1);
         first_page.get_or_insert(number);
-        let resources = Resources { images: out.images.clone(), ..Resources::default() };
-        XObjects { written: &mut records.written, imports: &mut imports }
-            .write(&mut pdf, &resources, settings, document, &[], &HashMap::new(), &[], &[], &mut stacks)?;
-        let images = out
-            .images
-            .iter()
-            .filter_map(|&object| match settings.object(object) {
-                Some(PdfObject::Image { image, index, .. }) => Some((image_name(image, *index), object as u32)),
-                _ => None,
-            })
-            .collect();
+        let images = write_images(&mut pdf, &mut records, &mut imports, &out.shown.images)?;
         let annots = records.write_page(&mut pdf, pages[index].marks(), paper, number)?;
         written_pages.push(xdv::doc::PreludePage {
             object: number as u32,
             annots: annots.into_iter().map(|annot| annot as u32).collect(),
             images,
+        });
+    }
+    write_images(&mut pdf, &mut records, &mut imports, &interp.written_images)?;
+    let mut forms = Vec::new();
+    for &object in &interp.written_forms {
+        // By write_document, with the fonts.
+        records.written[object as usize - 1] = true;
+        forms.push(xdv::doc::PreludeForm {
+            object,
+            images: image_names(settings, interp.forms.get(&object).map_or(&[], |form| &form.shown.images)),
+            resources: document.numbering.as_ref().and_then(|numbering| numbering.form_resources.get(&object)).map(|&number| number as u32),
         });
     }
     let numbered = document.numbering.is_some();
@@ -1167,12 +1179,22 @@ pub(crate) fn xetex_records(
         data: pdf.data,
         offsets: pdf.offsets,
         pages: written_pages,
+        forms,
         catalog: catalog.into_bytes(),
         info: settings.info.clone(),
         info_omit_date: document.info_omit_date,
         producer: document.xetex_producer.clone(),
         pages_attr: document.pages_attr.clone(),
     }))
+}
+
+/// The resource names of the job's images, and their objects.
+fn image_names(settings: &PdfSettings, objects: &[i32]) -> Vec<(String, u32)> {
+    let name = |&object: &i32| match settings.object(object) {
+        Some(PdfObject::Image { image, index, .. }) => Some((image_name(image, *index), object as u32)),
+        _ => None,
+    };
+    objects.iter().filter_map(name).collect()
 }
 
 /// pdfTeX's page tree over the leaves the job numbered: parents of six

@@ -86,6 +86,16 @@ impl Marks {
         self
     }
 
+    /// Tag 10: glyphs of the NATIVE font `key`, each with its offset.
+    pub(crate) fn native(&mut self, h: i32, v: i32, key: u64, glyphs: &[(u16, i32)]) -> &mut Self {
+        self.count += 1;
+        self.out.u8(10).u32(h as u32).u32(v as u32).u64(key).u32(glyphs.len() as u32);
+        for &(glyph, x) in glyphs {
+            self.out.u16(glyph).u16(0).u32(x as u32).u32(0);
+        }
+        self
+    }
+
     pub(crate) fn form(&mut self, h: i32, v: i32, object: i32, inner: &Marks) -> &mut Self {
         self.count += 1;
         self.out.u8(6).u32(h as u32).u32(v as u32).u32(object as u32);

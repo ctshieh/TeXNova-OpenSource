@@ -66,6 +66,39 @@ pub(crate) enum Op<'a> {
     /// \pdfsave and \pdfrestore.
     Save,
     Restore,
+    /// NTPF 1.7's tag 6: the job's form with its origin at (h, v).
+    Form { h: i32, v: i32, object: i32 },
+}
+
+/// NTPF 1.7: an OBJECT 4, its marks as operations around its origin.
+pub(crate) struct Form<'a> {
+    pub ops: Vec<Op<'a>>,
+    pub index: i32,
+    pub size: [i32; 3],
+    pub attr: &'a [u8],
+    pub resources: &'a [u8],
+}
+
+pub(crate) type Forms<'a> = std::collections::BTreeMap<i32, Form<'a>>;
+
+/// What content shows: resources its specials put, and the job's images
+/// and forms, in the order first shown.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Shown {
+    pub resources: Dict,
+    pub images: Vec<i32>,
+    pub forms: Vec<i32>,
+}
+
+/// A form's content, ready to be written.
+#[derive(Clone, Debug)]
+pub(crate) struct FormOut {
+    pub content: Vec<u8>,
+    pub fonts: Vec<usize>,
+    pub shown: Shown,
+    pub index: i32,
+    /// Its dictionary but for /Resources.
+    pub dict: Dict,
 }
 
 #[derive(Clone, Debug)]
@@ -96,12 +129,9 @@ pub(crate) struct PageOut {
     pub content: Vec<u8>,
     pub fonts: Vec<usize>,
     pub media_box: [f64; 4],
-    /// Resources the page's specials added (pdf:put @resources).
-    pub resources: Dict,
+    pub shown: Shown,
     /// TeX's origin from the top left, in bp.
     pub origin: (f64, f64),
-    /// The job's images the page shows, in the order first shown.
-    pub images: Vec<i32>,
 }
 
 /// What a XeTeX-mode NTPF job writes before its fonts and pages, as the
@@ -116,6 +146,8 @@ pub(crate) struct Prelude {
     /// The pages of the range: each one's number, /Annots and images
     /// (resource name, object).
     pub pages: Vec<PreludePage>,
+    /// NTPF 1.7: the forms to write.
+    pub forms: Vec<PreludeForm>,
     /// The catalog's entries after /Pages.
     pub catalog: Vec<u8>,
     /// \pdfinfo's text, and \pdfinfoomitdate.
@@ -125,6 +157,13 @@ pub(crate) struct Prelude {
     pub producer: Option<Vec<u8>>,
     /// \pdfpagesattr's text.
     pub pages_attr: Vec<u8>,
+}
+
+pub(crate) struct PreludeForm {
+    pub object: i32,
+    pub images: Vec<(String, u32)>,
+    /// The job's number for its /Resources.
+    pub resources: Option<u32>,
 }
 
 pub(crate) struct PreludePage {
@@ -159,6 +198,13 @@ pub(crate) struct Interp {
     /// m, \mag / 1000.
     mag: f64,
     pub specials: super::specials::Specials,
+    /// The forms made so far, by object.
+    pub forms: std::collections::BTreeMap<i32, FormOut>,
+    /// What is wrong with a form.
+    pub error: Option<String>,
+    /// NTPF 1.7: the forms to write, and the images something names.
+    pub written_forms: Vec<i32>,
+    pub written_images: Vec<i32>,
 }
 
 impl Interp {
@@ -179,6 +225,10 @@ impl Interp {
             first_paper: None,
             mag,
             specials: super::specials::Specials::default(),
+            forms: Default::default(),
+            error: None,
+            written_forms: Vec::new(),
+            written_images: Vec::new(),
         }
     }
 
@@ -326,7 +376,7 @@ impl Interp {
     }
 
     /// One page: bop, the operations, eop.
-    pub fn page(&mut self, ops: &[Op<'_>], tfm: &[TfmFace], native: &[NativeFace]) {
+    pub fn page(&mut self, ops: &[Op<'_>], tfm: &[TfmFace], native: &[NativeFace], forms: &Forms<'_>) {
         // As xdvipdfmx: the page starts at D; its specials, in
         // order, change it (and D: a papersize, or anything on page 1).
         let first = self.first_paper.is_none();
@@ -347,8 +397,81 @@ impl Interp {
         let m = [1.0, 0.0, 0.0, 1.0, offsets.0, size.1 - offsets.1];
         let colors = self.specials.color_ops();
         self.dev.bop(&m, &colors);
-        let mut resources = Dict::new();
-        let mut images = Vec::new();
+        let mut shown = Shown::default();
+        self.run(ops, tfm, native, forms, &mut shown, (-offsets.0, offsets.1 - size.1));
+        self.dev.eop();
+        self.dev.raw(b"\n");
+        let page_fonts = std::mem::take(&mut self.dev.page_fonts);
+        let fonts = self.pdf_fonts(&page_fonts);
+        self.pages.push(PageOut {
+            content: std::mem::take(&mut self.dev.content),
+            fonts,
+            media_box: [0.0, 0.0, size.0, size.1],
+            shown,
+            origin: offsets,
+        });
+    }
+
+    /// The PDF fonts of these device fonts, each once.
+    fn pdf_fonts(&self, page_fonts: &[usize]) -> Vec<usize> {
+        let mut fonts = Vec::new();
+        for &dev in page_fonts {
+            let font = self.dev.fonts[dev].font_id;
+            if !fonts.contains(&font) {
+                fonts.push(font);
+            }
+        }
+        fonts
+    }
+
+    /// NTPF 1.7: a form's content, made once, where it is first shown. The
+    /// server has checked that forms do not nest without end.
+    pub fn form(&mut self, object: i32, tfm: &[TfmFace], native: &[NativeFace], forms: &Forms<'_>) {
+        let Some(form) = forms.get(&object).filter(|_| !self.forms.contains_key(&object)) else { return };
+        let outer = self.dev.begin_form();
+        let state = self.specials.enter_form();
+        let colors = self.specials.color_ops();
+        self.dev.raw(&colors);
+        let mut shown = Shown::default();
+        let mut attr = self.entries(form.attr, object, "attr");
+        for (key, value) in self.entries(form.resources, object, "resources").0 {
+            self.specials.put_resource(&mut shown.resources, &key, value);
+        }
+        if let Some(value) = attr.get("Resources").cloned() {
+            for (key, value) in self.specials.category(&value).0 {
+                self.specials.put_resource(&mut shown.resources, &key, value);
+            }
+        }
+        // What the writer says itself.
+        for key in ["Resources", "Length", "Filter", "DecodeParms", "Type", "Subtype"] {
+            attr.remove(key);
+        }
+        self.run(&form.ops, tfm, native, forms, &mut shown, (0.0, 0.0));
+        let (content, dev_fonts) = self.dev.end_form(outer);
+        self.specials.leave_form(state);
+        let fonts = self.pdf_fonts(&dev_fonts);
+        let bp = |sp: i32| Obj::Num(super::sfnt::round_to(f64::from(sp) * self.dev.dvi2pts, 0.001));
+        let [width, height, depth] = form.size;
+        let mut dict = Dict::new();
+        dict.set("Type", Obj::name("XObject"));
+        dict.set("Subtype", Obj::name("Form"));
+        dict.set("FormType", Obj::Num(1.0));
+        dict.set("BBox", Obj::Array(vec![Obj::Num(0.0), bp(depth.saturating_neg()), bp(width), bp(height)]));
+        dict.set("Matrix", Obj::Array([1.0, 0.0, 0.0, 1.0, 0.0, 0.0].map(Obj::Num).to_vec()));
+        dict.merge(&attr);
+        self.forms.insert(object, FormOut { content, fonts, shown, index: form.index, dict });
+    }
+
+    fn entries(&mut self, source: &[u8], object: i32, field: &str) -> Dict {
+        self.specials.entries(source).unwrap_or_else(|| {
+            self.error.get_or_insert_with(|| format!("form {object}: {field} is not a dictionary's entries"));
+            Dict::new()
+        })
+    }
+
+    /// The operations of a page or form; `corner` is where a literal
+    /// without a position goes.
+    fn run(&mut self, ops: &[Op<'_>], tfm: &[TfmFace], native: &[NativeFace], forms: &Forms<'_>, shown: &mut Shown, corner: (f64, f64)) {
         for op in ops {
             match op {
                 &Op::Char { h, v, font, code } => {
@@ -384,13 +507,13 @@ impl Interp {
                         self.dev.set_rule(h, v.saturating_neg(), width, height);
                     }
                 }
-                Op::Special { h, v, text } => self.specials.exec(&mut self.dev, *h, *v, text, &mut resources),
+                Op::Special { h, v, text } => self.specials.exec(&mut self.dev, *h, *v, text, &mut shown.resources),
                 Op::Literal { at, mode, text } => {
                     // pdf:literal: a literal set at the current point is
                     // written between translations to it and back.
                     let (x, y) = match *at {
                         Some((h, v)) => (f64::from(h) * self.dev.dvi2pts, -f64::from(v) * self.dev.dvi2pts),
-                        None => (-offsets.0, offsets.1 - size.1),
+                        None => corner,
                     };
                     let mut moved = false;
                     match *mode {
@@ -429,29 +552,27 @@ impl Interp {
                     self.dev.graphics_mode();
                     self.dev.raw(b"\n");
                     self.dev.raw(text);
-                    if !images.contains(object) {
-                        images.push(*object);
+                    if !shown.images.contains(object) {
+                        shown.images.push(*object);
+                    }
+                }
+                &Op::Form { h, v, object } => {
+                    let Some(form) = forms.get(&object) else { continue };
+                    self.form(object, tfm, native, forms);
+                    let (ox, oy) = self.specials.origin();
+                    let mut text = b" q 1 0 0 1 ".to_vec();
+                    super::obj::dtoa(f64::from(h) * self.dev.dvi2pts - ox, 3, &mut text);
+                    text.push(b' ');
+                    super::obj::dtoa(-f64::from(v) * self.dev.dvi2pts - oy, 3, &mut text);
+                    text.extend_from_slice(format!(" cm /Fm{} Do Q", form.index).as_bytes());
+                    self.dev.graphics_mode();
+                    self.dev.raw(&text);
+                    if !shown.forms.contains(&object) {
+                        shown.forms.push(object);
                     }
                 }
             }
         }
-        self.dev.eop();
-        self.dev.raw(b"\n");
-        let mut fonts = Vec::new();
-        for &dev in &self.dev.page_fonts {
-            let font = self.dev.fonts[dev].font_id;
-            if !fonts.contains(&font) {
-                fonts.push(font);
-            }
-        }
-        self.pages.push(PageOut {
-            content: std::mem::take(&mut self.dev.content),
-            fonts,
-            media_box: [0.0, 0.0, size.0, size.1],
-            resources,
-            origin: offsets,
-            images,
-        });
     }
 }
 
@@ -899,7 +1020,7 @@ pub(crate) fn simple_tounicode(fullname: &str, encoding: &[Option<String>], used
 /// The PDF of pages `range`, or the font that cannot be embedded and why:
 /// a page must not show text in a font missing from its resources.
 pub(crate) fn write_document(
-    interp: &Interp,
+    interp: &mut Interp,
     agl: &super::agl::GlyphList,
     range: std::ops::Range<usize>,
     clock: Option<&crate::clock::JobClock>,
@@ -920,6 +1041,11 @@ pub(crate) fn write_document(
             shown[font] = true;
         }
     }
+    for object in &interp.written_forms {
+        for &font in interp.forms.get(object).map_or(&[][..], |form| &form.fonts) {
+            shown[font] = true;
+        }
+    }
     let mut refs = vec![None; interp.fonts.len()];
     for (index, font) in interp.fonts.iter().enumerate() {
         if shown[index] {
@@ -935,6 +1061,8 @@ pub(crate) fn write_document(
             }
         }
     }
+    // Each form's n of /Fm⟨n⟩.
+    let indices: HashMap<i32, i32> = interp.forms.iter().map(|(&object, form)| (object, form.index)).collect();
     // The specials' named objects, numbered now.
     let user: Vec<u32> = interp.specials.objects.iter().map(|_| pdf.alloc()).collect();
     for (index, value) in interp.specials.objects.iter().enumerate() {
@@ -947,40 +1075,28 @@ pub(crate) fn write_document(
             None => pdf.object(user[index], &value),
         }
     }
+    for written in prelude.map_or(&[][..], |prelude| &prelude.forms) {
+        let Some(form) = interp.forms.remove(&written.object) else { continue };
+        let resources = Obj::Dict(resources_dict(interp, &form.shown, &form.fonts, &written.images, &refs, &user, &indices));
+        let mut dict = resolved(&form.dict, &user);
+        match written.resources {
+            Some(number) => {
+                pdf.object(number, &resources);
+                dict.set("Resources", Obj::Ref(number));
+            }
+            None => dict.set("Resources", resources),
+        }
+        pdf.stream(written.object as u32, dict, &form.content, true);
+    }
     let mut kids = Vec::new();
     let paper = interp.first_paper.unwrap_or(interp.paper);
     let media = [0.0, 0.0, paper.width, paper.height];
-    for (index, page) in interp.pages[range].iter().enumerate() {
+    for (index, page) in std::mem::take(&mut interp.pages)[range].iter().enumerate() {
         let written = prelude.and_then(|prelude| prelude.pages.get(index));
         let content = pdf.alloc();
         pdf.stream(content, Dict::new(), &page.content, true);
-        let mut font_dict = Dict::new();
-        for &font in &page.fonts {
-            if let Some(reference) = refs[font] {
-                font_dict.set(&interp.fonts[font].resource, Obj::Ref(reference));
-            }
-        }
-        let mut resources = match resolve_user(&Obj::Dict(page.resources.clone()), &user) {
-            Obj::Dict(dict) => dict,
-            _ => Dict::new(),
-        };
-        if !font_dict.0.is_empty() {
-            resources.set("Font", Obj::Dict(font_dict));
-        }
-        if let Some(written) = written.filter(|written| !written.images.is_empty()) {
-            let mut xobjects = match resources.get("XObject") {
-                Some(Obj::Dict(dict)) => dict.clone(),
-                _ => Dict::new(),
-            };
-            for (name, object) in &written.images {
-                xobjects.set(name, Obj::Ref(*object));
-            }
-            resources.set("XObject", Obj::Dict(xobjects));
-        }
-        resources.set(
-            "ProcSet",
-            Obj::Array(["PDF", "Text", "ImageC", "ImageB", "ImageI"].iter().map(|name| Obj::name(name)).collect()),
-        );
+        let images = written.map_or(&[][..], |written| &written.images);
+        let resources = resources_dict(interp, &page.shown, &page.fonts, images, &refs, &user, &indices);
         let resources_ref = pdf.alloc();
         pdf.object(resources_ref, &Obj::Dict(resources));
         let mut dict = Dict::new();
@@ -1028,6 +1144,57 @@ pub(crate) fn write_document(
     }
     write_with(&mut pdf, info, &Obj::Dict(info_dict), prelude.map_or(&[], |prelude| &prelude.info));
     Ok(pdf.finish(catalog, Some(info), [0; 16]))
+}
+
+/// The /Resources of a page or form.
+fn resources_dict(
+    interp: &mut Interp,
+    shown: &Shown,
+    fonts: &[usize],
+    images: &[(String, u32)],
+    refs: &[Option<u32>],
+    user: &[u32],
+    indices: &HashMap<i32, i32>,
+) -> Dict {
+    // NTPF 1.7: what the specials put stays beside the fonts and images.
+    let merges = interp.specials.job.is_some();
+    let mut own = |key: &str| match shown.resources.get(key) {
+        Some(value) if merges => resolved(&interp.specials.category(value), user),
+        Some(Obj::Dict(dict)) if key == "XObject" => resolved(dict, user),
+        _ => Dict::new(),
+    };
+    let mut font_dict = own("Font");
+    let mut xobjects = own("XObject");
+    let mut resources = resolved(&shown.resources, user);
+    let written = fonts.iter().filter_map(|&font| Some((font, refs[font]?)));
+    let mut any = false;
+    for (font, reference) in written {
+        font_dict.set(&interp.fonts[font].resource, Obj::Ref(reference));
+        any = true;
+    }
+    if any {
+        resources.set("Font", Obj::Dict(font_dict));
+    }
+    if !images.is_empty() || !shown.forms.is_empty() {
+        for object in &shown.forms {
+            if let Some(index) = indices.get(object) {
+                xobjects.set(&format!("Fm{index}"), Obj::Ref(*object as u32));
+            }
+        }
+        for (name, object) in images {
+            xobjects.set(name, Obj::Ref(*object));
+        }
+        resources.set("XObject", Obj::Dict(xobjects));
+    }
+    resources.set(
+        "ProcSet",
+        Obj::Array(["PDF", "Text", "ImageC", "ImageB", "ImageI"].iter().map(|name| Obj::name(name)).collect()),
+    );
+    resources
+}
+
+fn resolved(dict: &Dict, user: &[u32]) -> Dict {
+    Dict(dict.0.iter().map(|(key, value)| (key.clone(), resolve_user(value, user))).collect())
 }
 
 /// A dictionary with `extra`, raw entries, before its closing `>>`.
