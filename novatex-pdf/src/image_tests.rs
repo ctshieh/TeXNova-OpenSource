@@ -31,7 +31,7 @@ fn png(size: (u32, u32), depth: u8, color: u8, interlace: u8, more: &[(&[u8; 4],
 }
 
 /// A PDF of these objects, the first its catalog, without an xref.
-fn pdf(objects: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn pdf(objects: &[Vec<u8>]) -> Vec<u8> {
     let mut out = b"%PDF-1.5\n".to_vec();
     for (index, object) in objects.iter().enumerate() {
         out.extend(format!("{} 0 obj\n", index + 1).bytes());
@@ -381,6 +381,10 @@ fn a_protected_pdf_is_an_error() {
             let (code, fields) = image_job(xetex, &file, "./a.pdf").run().pop().unwrap().unwrap_err();
             assert!(code == 9 && fields[0].contains("this PDF is protected"), "{fields:?}");
         }
+        // Cut off before the trailer: only the dictionary itself is left.
+        let cut = format!("{}9 0 obj\n<< /Filter /Standard /V 1 /O (o) /U (u) >>\nendobj\n", &plain[..plain.find("trailer").unwrap()]);
+        let (code, fields) = image_job(xetex, cut.as_bytes(), "./a.pdf").run().pop().unwrap().unwrap_err();
+        assert!(code == 9 && fields[0].contains("this PDF is protected"), "{fields:?}");
         image_job(xetex, &with("/Encrypt null"), "./a.pdf").pdf();
     }
 }

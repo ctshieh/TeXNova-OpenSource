@@ -927,6 +927,13 @@ impl Contents {
                     }
                 }
                 if let Ok(Obj::Dict(dict)) = object {
+                    // Nor does anything name an encryption dictionary when
+                    // the file ends before its trailer.
+                    if matches!(dict.get(b"Filter"), Some(Obj::Name(name)) if name.as_ref() == b"Standard")
+                        && [b"O", b"U"].iter().all(|key| matches!(dict.get(*key), Some(Obj::Str(_))))
+                    {
+                        self.trailer.0.push((b"Encrypt".as_slice().into(), Obj::Ref(number, 0)));
+                    }
                     if matches!(dict.get(b"Type"), Some(Obj::Name(name)) if name.as_ref() == b"Catalog") {
                         root = Some(number);
                     }
