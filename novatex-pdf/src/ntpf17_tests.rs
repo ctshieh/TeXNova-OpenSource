@@ -131,7 +131,7 @@ fn contents(pdf: &[u8]) -> Vec<String> {
     pages.map(|(text, _)| words(&objects[&number_after(text, "/Contents").unwrap()].1)).collect()
 }
 
-/// The font 7, Latin Modern at 10pt, from blob 1.
+/// The font 7, Latin Modern at 10pt, from blob 1 (or the font that is).
 fn send_native(job: &mut Job) {
     let mut w = Writer::default();
     w.u64(7).bytes(b"lmroman10-regular.otf").u32(0);
@@ -1050,4 +1050,28 @@ fn dictionaries_are_merged_once() {
     assert!(all.values().any(|(text, _)| text.contains("/K1x19999") && text.contains("/K2x0 ") && text.contains("/K2x19999")));
     // 2000 merges of 40000 entries take minutes.
     assert!(began.elapsed().as_secs() < 60, "{:?}", began.elapsed());
+}
+
+/// Helvetica Neue's ligatures by their glyphs, in a job; without the font
+/// of macOS there is nothing to test.
+#[test]
+fn helvetica_neue_ligatures_if_installed() {
+    let Ok(font) = std::fs::read("/System/Library/Fonts/HelveticaNeue.ttc") else { return };
+    let face = ttf_parser::Face::parse(&font, 0).unwrap();
+    let codes = ['A', '\u{FB01}', '\u{FB00}', '\u{FB03}', '\u{FB04}'];
+    let glyphs = codes.map(|code| face.glyph_index(code).unwrap().0);
+    let mut job = job(5, b"", None);
+    job.blob(1, &font);
+    send_native(&mut job);
+    let mut marks = Marks::default();
+    for (index, &glyph) in glyphs.iter().enumerate() {
+        marks.native(index as i32 * 20 * PT, 50 * PT, 7, &[(glyph, 0)]);
+    }
+    page(&mut job, 0, &marks, false);
+    job.render(0, 0, 1);
+    let all = objects(&job.pdf());
+    let (_, cmap) = all.values().find(|(_, data)| data.contains("beginbfchar")).unwrap();
+    for (glyph, code) in glyphs.iter().zip(codes) {
+        assert!(cmap.contains(&format!("<{glyph:04X}> <{:04X}>", code as u32)), "{code}: {cmap}");
+    }
 }

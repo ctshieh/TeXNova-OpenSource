@@ -506,13 +506,17 @@ mod tests {
 
     /// A font of six glyphs, with A as glyph 1 in its cmap, without GSUB.
     fn font(post: &[u8]) -> Vec<u8> {
+        // Format 4: A, and the end.
+        font_with(&[0, 1, 3, 1, 0, 12, 4, 32, 0, 4, 4, 1, 0, 0x41, 0xFFFF, 0, 0x41, 0xFFFF, 1u16.wrapping_sub(0x41), 1, 0, 0], post)
+    }
+
+    /// The same with this cmap.
+    fn font_with(cmap: &[u16], post: &[u8]) -> Vec<u8> {
         let words = |words: &[u16]| -> Vec<u8> { words.iter().flat_map(|word| word.to_be_bytes()).collect() };
         let mut maxp = vec![0; 32];
         maxp[1] = 1;
         maxp[5] = 6;
-        // Format 4: A, and the end.
-        let cmap = words(&[0, 1, 3, 1, 0, 12, 4, 32, 0, 4, 4, 1, 0, 0x41, 0xFFFF, 0, 0x41, 0xFFFF, 1u16.wrapping_sub(0x41), 1, 0, 0]);
-        let tables = [(b"cmap", cmap), (b"head", vec![0; 54]), (b"hhea", vec![0; 36]), (b"maxp", maxp), (b"post", post.to_vec())];
+        let tables = [(b"cmap", words(cmap)), (b"head", vec![0; 54]), (b"hhea", vec![0; 36]), (b"maxp", maxp), (b"post", post.to_vec())];
         let mut out = words(&[0, 1, tables.len() as u16, 0, 0, 0]);
         out[..4].copy_from_slice(&[0, 1, 0, 0]);
         let mut at = 12 + 16 * tables.len();
@@ -523,6 +527,44 @@ mod tests {
         }
         out.extend(tables.into_iter().flat_map(|(_, data)| data));
         out
+    }
+
+    /// A font of Helvetica Neue's shape: one subtable (0, 1) of format 4,
+    /// the ligatures behind an idRangeOffset. Names go before the codes of
+    /// presentation forms, so a wrong name would win.
+    #[test]
+    fn ligatures_of_a_unicode_1_1_cmap() {
+        let mut cmap = vec![0, 1, 0, 1, 0, 12, 4, 50, 0, 6, 4, 1, 2];
+        cmap.extend([0x41, 0xFB04, 0xFFFF, 0, 0x41, 0xFB00, 0xFFFF]);
+        cmap.extend([1u16.wrapping_sub(0x41), 0, 1, 0, 4, 0]);
+        // ff, fi, no fl, ffi, ffl.
+        cmap.extend([3, 2, 0, 4, 5]);
+        let mut post = vec![0; 32];
+        post[1] = 2;
+        // Glyph 1 is A, 2 the standard name fi, 3 to 5 the last strings.
+        for word in [6u16, 0, 36, 192, 261, 262, 263] {
+            post.extend_from_slice(&word.to_be_bytes());
+        }
+        for name in ["one", "two", "afii10017", "uniFB00", "uniFB03", "uniFB04"] {
+            post.push(name.len() as u8);
+            post.extend_from_slice(name.as_bytes());
+        }
+        let agl = GlyphList::new(&["one;0031\ntwo;0032\nafii10017;0410\nfi;FB01\n"]);
+        let used = (1..6).fold(UsedGlyphs::new(), |mut used, gid| {
+            used.insert(gid);
+            used
+        });
+        // By the names, and without names by the cmap.
+        for format in [2, 3] {
+            post[1] = format;
+            let font = font_with(&cmap, &post);
+            let info = GlyphInfo { gid_to_cid: Vec::new(), cff_name: None };
+            let text = String::from_utf8(native(&Sfnt::open(&font, 0).unwrap(), "F", &used, &info, Some(&agl)).unwrap()).unwrap();
+            for line in ["<0001> <0041>", "<0002> <FB01>", "<0003> <FB00>", "<0004> <FB03>", "<0005> <FB04>"] {
+                let range = line == "<0004> <FB03>" || line == "<0005> <FB04>";
+                assert!(text.contains(line) || (range && text.contains("<0004> <0005> <FB03>")), "{format}: {line}: {text}");
+            }
+        }
     }
 
     /// Glyphs that only the post table names take the name its index gives,
