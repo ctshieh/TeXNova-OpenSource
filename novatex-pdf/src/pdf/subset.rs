@@ -102,10 +102,11 @@ fn count(data: &[u8], at: usize) -> Option<(usize, std::ops::Range<usize>, usize
 /// Where the entries of a list are looked for that begin with `mark`: at one
 /// on the rest of the line, else on the lines after it, without comments.
 fn first_entry(data: &[u8], at: usize, mark: &[u8]) -> usize {
+    let next_line = rest_of_line(data, at);
     let mut position = at;
     loop {
         let (word, after) = token(data, position);
-        if word.is_empty() || data[word.clone()].starts_with(b"%") || data[at..word.start].iter().any(|byte| matches!(byte, b'\n' | b'\r')) {
+        if word.is_empty() || word.start >= next_line || data[word.clone()].starts_with(b"%") {
             break;
         }
         if data[word.clone()].starts_with(mark) {
@@ -113,7 +114,7 @@ fn first_entry(data: &[u8], at: usize, mark: &[u8]) -> usize {
         }
         position = after;
     }
-    position = rest_of_line(data, at);
+    position = next_line;
     while data.get(skip_space(data, position)) == Some(&b'%') {
         position = rest_of_line(data, position);
     }
@@ -237,6 +238,10 @@ impl Program {
         };
         let at = find(&private, b"/CharStrings", 0)?;
         let (_, count, after_count) = count(&private, at + 12)?;
+        // Subsets are written in this order.
+        if subrs.as_ref().is_some_and(|(_, _, end)| *end > count.start) {
+            return None;
+        }
         let begin = find(&private, b"begin", after_count)? + 5;
         let mut position = first_entry(&private, begin, b"/");
         let mut entries = Vec::new();

@@ -1585,6 +1585,27 @@ fn a_program_in_unusual_writing() {
     assert!(matches!(program_job(false, false, &clear, &private).run().pop().unwrap(), Err((13, _))));
 }
 
+/// Long lines where the lists begin, and a long notice.
+#[test]
+fn a_program_with_long_lines() {
+    let (clear, private) = made_up_program();
+    let list = b"/CharStrings 2 dict dup begin\r";
+    let at = private.windows(list.len()).position(|part| part == list).unwrap();
+    let words = b"a ".repeat(1_000_000);
+    let start = std::time::Instant::now();
+    let list_with = |words: &[u8]| [&private[..at], b"/Subrs 0 array ", words, b"\r", &list[..list.len() - 1], b" ", words, b"\r", &private[at + list.len()..]].concat();
+    program_job(false, false, &clear, &list_with(&words)).pdf();
+    // The glyphs on the line of the /Subrs are not found: named, no panic.
+    let one_line = [&private[..at], b"/Subrs 0 array ", &private[at..]].concat();
+    assert!(matches!(program_job(false, false, &clear, &one_line).run().pop().unwrap(), Err((13, _))));
+    // Some fonts have the whole licence there.
+    let clear = String::from_utf8_lossy(&clear).replace("Nobody", &"Nobody ".repeat(20_000)).into_bytes();
+    for xetex in [false, true] {
+        program_job(xetex, false, &clear, &private).pdf();
+    }
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
 /// The map's font for one of an included file, damaged.
 #[test]
 fn a_damaged_program_for_a_picture_is_named() {

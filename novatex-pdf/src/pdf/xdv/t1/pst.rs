@@ -355,7 +355,6 @@ fn getxpair(buf: &[u8], cur: &mut usize) -> i32 {
 }
 
 const PST_NAME_LEN_MAX: usize = 127;
-const PST_STRING_LEN_MAX: usize = 4096;
 
 /// pst_parse_name.
 fn parse_name(buf: &[u8], pos: &mut usize) -> Tok {
@@ -453,7 +452,8 @@ fn esctouc(buf: &[u8], pos: &mut usize) -> (u8, bool) {
     }
 }
 
-/// pst_string_parse_literal.
+/// pst_string_parse_literal, of any length: some fonts have their licence
+/// as /Notice. (xdvipdfmx ends at one of 32767 bytes.)
 fn parse_literal(buf: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
     let mut cur = *pos;
     if cur + 2 > buf.len() || buf[cur] != b'(' {
@@ -463,7 +463,7 @@ fn parse_literal(buf: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut balance = 1;
     let mut c = 0;
-    while cur < buf.len() && out.len() < PST_STRING_LEN_MAX && balance > 0 {
+    while cur < buf.len() && balance > 0 {
         c = buf[cur];
         cur += 1;
         match c {
@@ -507,7 +507,7 @@ fn parse_hex(buf: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
     }
     cur += 1;
     let mut out = Vec::new();
-    while cur < buf.len() && out.len() < PST_STRING_LEN_MAX {
+    while cur < buf.len() {
         skip_white_spaces(buf, &mut cur);
         if at(buf, cur) == b'>' {
             break;
