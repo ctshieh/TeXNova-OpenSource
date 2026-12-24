@@ -271,7 +271,10 @@ impl Job {
 
     /// Every reply: the PDFs of DONE, or the ERROR's code and fields.
     pub(crate) fn run(&self) -> Vec<Result<Vec<u8>, (u8, Vec<String>)>> {
-        let mut server = Server::new();
+        self.run_on(Server::new())
+    }
+
+    pub(crate) fn run_on(&self, mut server: Server) -> Vec<Result<Vec<u8>, (u8, Vec<String>)>> {
         let mut replies = Vec::new();
         for (kind, payload) in &self.messages {
             match server.handle(*kind, payload.clone()) {

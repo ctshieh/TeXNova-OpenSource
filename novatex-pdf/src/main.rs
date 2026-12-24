@@ -2,6 +2,7 @@
 //! `novatex-pdf`: NovaTeX's PDF backend.
 //!
 //!     novatex-pdf --serve              NTPF on stdin, replies on stdout
+//!       --max-pdf-bytes <n>            ERROR 6 for a PDF over n bytes
 //!     novatex-pdf job.ntpf -o out.pdf  an NTPF stream recorded to a file
 //!     novatex-pdf job.xdv -o out.pdf   an XDV file (fonts via kpsewhich)
 
@@ -11,7 +12,7 @@ use std::process::ExitCode;
 use novatex_pdf_backend::{server, wire};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: novatex-pdf --serve | novatex-pdf <in.ntpf|in.xdv> -o <out.pdf>");
+    eprintln!("usage: novatex-pdf --serve [--max-pdf-bytes <n>] | novatex-pdf <in.ntpf|in.xdv> -o <out.pdf>");
     ExitCode::from(2)
 }
 
@@ -22,11 +23,19 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args.first().map(String::as_str) == Some("--serve") {
+        let most = match &args[1..] {
+            [] => None,
+            [flag, value] if flag == "--max-pdf-bytes" => match value.parse::<u64>() {
+                Ok(most) if most > 0 => Some(most),
+                _ => return usage(),
+            },
+            _ => return usage(),
+        };
         let stdin = io::stdin();
         let stdout = io::stdout();
         let mut input = BufReader::with_capacity(1 << 20, stdin.lock());
         let mut output = BufWriter::new(stdout.lock());
-        return match server::serve(&mut input, &mut output) {
+        return match server::serve_up_to(&mut input, &mut output, most) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
             Err(error) => {
@@ -73,10 +82,13 @@ fn render_recorded(bytes: &[u8]) -> Result<Vec<u8>, String> {
         match server.handle(kind, payload) {
             server::Step::Continue => {}
             server::Step::Quit => break,
-            server::Step::Reply(wire::DONE, payload) => {
+            server::Step::Reply(wire::DONE, mut payload) => {
                 let mut r = wire::Reader::new(&payload);
                 if r.u8().map_err(|e| e.0)? == 0 {
-                    last = Some(r.bytes().map_err(|e| e.0)?.to_vec());
+                    let length = r.bytes().map_err(|e| e.0)?.len();
+                    payload.truncate(5 + length);
+                    payload.drain(..5);
+                    last = Some(payload);
                 }
             }
             server::Step::Reply(wire::ERROR, payload) => {

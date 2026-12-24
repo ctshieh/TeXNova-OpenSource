@@ -314,7 +314,7 @@ impl Drop for Level {
 /// The most bytes one cross-reference or object stream unpacks to, and all
 /// of a file's together: a file of 100 MB has a few of them, of less than
 /// a megabyte each.
-const MAX_STRUCTURE: usize = 1 << 28;
+pub(crate) const MAX_STRUCTURE: usize = 1 << 28;
 const MAX_STRUCTURES: usize = 1 << 32;
 /// The bytes of unpacked object streams kept for their other objects.
 const KEPT_STREAMS: usize = 1 << 27;
@@ -324,7 +324,7 @@ const KEPT_STREAMS: usize = 1 << 27;
 const MAX_ENTRIES: usize = 1 << 23;
 const SPARE_ENTRIES: usize = 1 << 16;
 
-const TOO_LONG: ReadError = ReadError("a compressed stream unpacks to too much data");
+pub(crate) const TOO_LONG: ReadError = ReadError("a compressed stream unpacks to too much data");
 const STRUCTURE_TOO_LONG: ReadError = ReadError("the file's object or cross-reference streams unpack to too much data");
 
 /// An unpacked object stream: where each of its objects starts.
@@ -952,8 +952,14 @@ struct Inherited {
 
 /// A stream's data with its filters applied. Supports FlateDecode (with
 /// PNG and TIFF predictors), ASCIIHexDecode and ASCII85Decode.
+#[cfg(test)]
 pub(crate) fn decode_stream(dict: &Dict, raw: &[u8], file: Option<&PdfFile>) -> Result<Vec<u8>> {
-    let data = decode_within(dict, raw, file, inflate::limit(raw.len()));
+    decode_up_to(dict, raw, file, usize::MAX)
+}
+
+/// The same; an error for more than `most` bytes, or than inflate::limit.
+pub(crate) fn decode_up_to(dict: &Dict, raw: &[u8], file: Option<&PdfFile>, most: usize) -> Result<Vec<u8>> {
+    let data = decode_within(dict, raw, file, inflate::limit(raw.len()).min(most));
     if let (Some(file), Err(TOO_LONG)) = (file, &data) {
         let _ = file.over.set(TOO_LONG);
     }

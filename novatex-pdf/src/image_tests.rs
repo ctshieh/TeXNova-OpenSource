@@ -3,6 +3,7 @@
 
 use crate::ntpf16_tests::{error, fuzz};
 use crate::ntpf_tests::{image_job, md5_hex, one_image, stream_object, Job};
+use crate::server::{Server, Step};
 use crate::wire;
 
 fn zlib(data: &[u8]) -> Vec<u8> {
@@ -241,6 +242,25 @@ fn large_files() {
     println!("bomb: {} bytes", file.len());
     let (code, fields) = timed("bomb", image_job(false, &file, "./a.pdf")).unwrap_err();
     assert!(code == 9 && fields[0].contains("unpacks to too much data (image object 1)"), "{fields:?}");
+    // A predictor's row of 10^9 bytes.
+    let parms = "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 1000000000 >>";
+    timed("columns", image_job(false, &page_file(stream(parms, &zlib(&[2; 100])), 1), "./a.pdf")).unwrap_err();
+    // 5000 objects at the place of one stream of 1 MB: a PDF of 5 GB.
+    let mut file = b"%PDF-1.4\n".to_vec();
+    let names: String = (5..5005).map(|number| format!("/X{number} {number} 0 R ")).collect();
+    let page = format!("<< /Type /Page /MediaBox [0 0 10 10] /Contents 4 0 R /Resources << /XObject << {names} >> >> >>");
+    let mut offsets = Vec::new();
+    for body in [b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(), page.into_bytes(), stream("", b"0 g"), stream("", &vec![b' '; 1_000_000])] {
+        offsets.push(file.len());
+        file.extend([format!("{} 0 obj\n", offsets.len()).as_bytes(), &body, b"\nendobj\n"].concat());
+    }
+    let xref = file.len();
+    file.extend("xref\n0 5005\n0000000000 65535 f \n".bytes());
+    for number in 1..5005 {
+        file.extend(format!("{:010} 00000 n \n", offsets[number.min(5) - 1]).bytes());
+    }
+    file.extend(format!("trailer\n<< /Root 1 0 R /Size 5005 >>\nstartxref\n{xref}\n%%EOF\n").bytes());
+    assert_eq!(timed("one place", image_job(false, &file, "./a.pdf")), Err((6, Vec::new())));
     // 1 MiB of blanks, 3000 times.
     let file = page_file(stream("/Filter /FlateDecode", &zlib(&vec![b' '; 1 << 20])), 3000);
     let (code, fields) = timed("repeated", image_job(false, &file, "./a.pdf")).unwrap_err();
@@ -265,4 +285,47 @@ fn malformed_recorded_jobs_are_errors() {
         }
         fuzz(&Job { messages }, rounds);
     }
+}
+
+/// `--max-pdf-bytes`: ERROR 6, in a DONE message or a file, and the next
+/// job is served.
+#[test]
+fn the_caller_can_lower_the_ceiling() {
+    let srgb: &[(&[u8; 4], &[u8])] = &[(b"sRGB", b"\0")];
+    let rows = vec![0; 3001 * 1000];
+    let png = png((1000, 1000), 8, 2, 0, srgb, &zlib(&rows));
+    let page = page_file(stream("/Filter /FlateDecode", &zlib(&vec![b' '; 1_000_000])), 3);
+    let small = page_file(stream("", b"0 g"), 1);
+    for (xetex, name, data) in [(false, "./a.png", &png), (true, "./a.png", &png), (false, "./a.pdf", &page), (true, "./a.pdf", &page)] {
+        let job = image_job(xetex, data, name);
+        let whole = job.run().pop().unwrap().unwrap().len() as u64;
+        let run = |max: u64| job.run_on(Server::with_max_pdf(Some(max))).pop().unwrap();
+        // XeTeX mode compresses the picture, but unpacks it first.
+        let needs = if xetex && name == "./a.png" { 3_100_000 } else { whole };
+        assert_eq!(run(needs).unwrap().len() as u64, whole);
+        assert_eq!(run(2_900_000), Err((6, Vec::new())), "{name}");
+        assert_eq!(run(1000), Err((6, Vec::new())), "{name}");
+    }
+    let file = std::env::temp_dir().join(format!("novatex-pdf-ceiling-{}.pdf", std::process::id()));
+    let mut server = Server::with_max_pdf(Some(2_900_000));
+    for (data, done) in [(&page, false), (&small, true)] {
+        let job = image_job(false, data, "./a.pdf");
+        for (kind, payload) in &job.messages {
+            let payload = if *kind == wire::RENDER {
+                // mode, range, a file, range glyphs.
+                let mut w = wire::Writer::default();
+                w.u8(0).u32(0).u32(1).u8(1).bytes(file.to_str().unwrap().as_bytes()).u8(0);
+                w.out
+            } else {
+                payload.clone()
+            };
+            if let Step::Reply(kind, payload) = server.handle(*kind, payload) {
+                if kind != wire::HELLO_REPLY {
+                    assert_eq!((kind, payload[0]), if done { (wire::DONE, 1) } else { (wire::ERROR, 6) });
+                }
+            }
+        }
+        assert_eq!(file.exists(), done);
+    }
+    std::fs::remove_file(file).unwrap();
 }

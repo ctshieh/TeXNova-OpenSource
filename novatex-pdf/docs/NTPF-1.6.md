@@ -152,3 +152,19 @@ ERROR 2.
     interlace method PNG does not have is an ERROR 9 too.
 - A PDF over 4 GiB in a DONE message, or in XeTeX mode, is ERROR 6; written
   to a file in pdfTeX mode it may have 10^10 - 1 bytes.
+- The caller can set a lower ceiling when it starts the server:
+
+      novatex-pdf --serve --max-pdf-bytes <n>
+
+  - n is a decimal number of bytes, 1 or more. A PDF over n bytes is
+    ERROR 6 (no fields), in both engine modes, in a DONE message or written
+    to a file; no file is written then.
+  - It is checked before memory is taken for a picture, an included
+    stream or an object. The process goes on and takes the next job.
+  - Without the option the limits above hold. n does not raise them.
+  - Any other argument after `--serve` ends the process with status 2. A
+    backend from before this option ignores it.
+  - n is a size, not a memory total: a job takes its messages and the
+    PDF; beside them at most the pixels of one picture again (an alpha
+    channel or interlaced rows; in XeTeX mode every decoded picture) or
+    one included page's contents.

@@ -1116,7 +1116,7 @@ pub(crate) fn xetex_records(
     }
     let mut pdf = Pdf::with_header(xdv::obj::HEADER);
     // Offsets of 32 bits.
-    pdf.most = u64::from(u32::MAX);
+    pdf.most = document.most.unwrap_or(u64::MAX).min(u64::from(u32::MAX));
     for _ in &settings.objects {
         pdf.reserve();
     }
@@ -2579,11 +2579,16 @@ impl Pdf {
     }
 
     /// Refuses `more` bytes before memory is taken for a PDF too large.
-    fn room(&self, more: usize) -> Result<(), PdfError> {
-        if self.data.len() as u64 + more as u64 > self.most {
+    pub(crate) fn room(&self, more: usize) -> Result<(), PdfError> {
+        if more > self.left() {
             return Err(PdfError::SizeLimit);
         }
         Ok(())
+    }
+
+    /// The bytes the PDF can still take.
+    pub(crate) fn left(&self) -> usize {
+        self.most.saturating_sub(self.data.len() as u64) as usize
     }
 
     fn start(&mut self, id: usize) -> Result<(), PdfError> {

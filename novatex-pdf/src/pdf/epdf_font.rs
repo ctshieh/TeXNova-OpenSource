@@ -217,7 +217,7 @@ pub(crate) fn replaced_font(
         Some(Obj::Real(value, _)) => value.round() as i32,
         _ => 0,
     };
-    let builtin = type1.and_then(|(dict, raw)| reader::decode_stream(&dict, &raw, Some(file)).ok()).map(|program| builtin_encoding(&program));
+    let builtin = type1.and_then(|(dict, raw)| reader::decode_up_to(&dict, &raw, Some(file), reader::MAX_STRUCTURE).ok()).map(|program| builtin_encoding(&program));
     let encoding = gfx_encoding(file, &font, builtin);
     let charset = match descriptor.get(b"CharSet").and_then(|value| file.resolve(value).ok()) {
         Some(Obj::Str(text)) => Some(

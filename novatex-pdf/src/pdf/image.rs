@@ -713,9 +713,11 @@ fn write_png(
             head.extend_from_slice(format!("/SMask {smask} 0 R\n").as_bytes());
         }
     }
+    let alpha_size = if color_channels < channels_out { (width * alpha_depth).div_ceil(8) * height } else { 0 };
     // The rows go into the PDF one by one; only what is compressed again,
     // and the alpha channel, waits in memory of its own.
     let size = (width * color_channels * depth_out).div_ceil(8) * height;
+    pdf.room(size + alpha_size)?;
     let mut samples_apart = Vec::new();
     let color = if options.compress {
         samples_apart.reserve_exact(size);
@@ -723,7 +725,7 @@ fn write_png(
     } else {
         pdf.open_stream(number, &head, size)?
     };
-    let mut alpha = Vec::with_capacity(if color_channels < channels_out { (width * alpha_depth).div_ceil(8) * height } else { 0 });
+    let mut alpha = Vec::with_capacity(alpha_size);
     let key: Vec<u16> = match &info.transparency {
         Some(trns) if info.color_type != 3 => trns.chunks(2).map(|pair| u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)])).collect(),
         _ => Vec::new(),
@@ -1114,7 +1116,11 @@ fn write_pdf_page(
             let most = inflate::limit(image.data.len());
             for (index, item) in items.iter().enumerate() {
                 if let Ok(Obj::Stream(dict, raw)) = file.resolve(item) {
-                    let data = reader::decode_stream(&dict, &raw, Some(file)).map_err(fail)?;
+                    let left = pdf.left().saturating_sub(body.len());
+                    let data = reader::decode_up_to(&dict, &raw, Some(file), left).map_err(|error| match error {
+                        reader::TOO_LONG if left < inflate::limit(raw.len()) => PdfError::SizeLimit,
+                        error => fail(error),
+                    })?;
                     if body.is_empty() {
                         body = data;
                     } else {

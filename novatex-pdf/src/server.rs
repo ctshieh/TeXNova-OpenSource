@@ -135,6 +135,8 @@ pub struct Server {
     minor: u16,
     /// Type 1 programs parsed by earlier jobs, by their blobs' bytes.
     programs: Programs,
+    /// The most bytes of a PDF, as the caller set it.
+    max_pdf: Option<u64>,
 }
 
 /// Parsed Type 1 programs (pdf::Type1Program) kept from job to job, by
@@ -153,6 +155,12 @@ pub enum Step {
 impl Server {
     pub fn new() -> Self {
         Self { minor: 1, ..Self::default() }
+    }
+
+    /// A server whose PDFs have at most `max_pdf` bytes, written to a file
+    /// or not; a larger one is ERROR 6 before memory is taken for it.
+    pub fn with_max_pdf(max_pdf: Option<u64>) -> Self {
+        Self { max_pdf, ..Self::new() }
     }
 
     /// A message or field of minor version `minor` or later.
@@ -295,12 +303,12 @@ impl Server {
                 // NTPF 1.2: a preview's fonts carry the range's glyphs only.
                 let range_glyphs = if r.is_empty() { false } else { r.bool()? };
                 // DONE holds a flag, a length and the PDF.
-                let most = sink.is_none().then_some(u64::from(u32::MAX) - 5);
+                let most = [self.max_pdf, sink.is_none().then_some(u64::from(u32::MAX) - 5)].into_iter().flatten().min();
                 let mut pdf = self.render(mode, start..end, range_glyphs, most)?;
-                // DONE holds a flag, a length and the PDF; XeTeX mode's
-                // cross-reference stream has 32-bit offsets.
+                // XeTeX mode's cross-reference stream has 32-bit offsets.
                 let xetex = self.job.settings.as_ref().is_some_and(|settings| settings.first() == Some(&ENGINE_XETEX));
-                if (sink.is_none() || xetex) && pdf.len() as u64 > u64::from(u32::MAX) - 5 {
+                let most = if xetex { most.unwrap_or(u64::MAX).min(u64::from(u32::MAX)) } else { most.unwrap_or(u64::MAX) };
+                if pdf.len() as u64 > most {
                     return Err(PdfError::SizeLimit.into());
                 }
                 let mut w = Writer::default();
@@ -565,7 +573,12 @@ impl Server {
 
 /// Serves NTPF on a byte stream until QUIT or the end of input.
 pub fn serve(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
-    let mut server = Server::new();
+    serve_up_to(input, output, None)
+}
+
+/// `serve` with Server::with_max_pdf.
+pub fn serve_up_to(input: &mut impl Read, output: &mut impl Write, max_pdf: Option<u64>) -> io::Result<()> {
+    let mut server = Server::with_max_pdf(max_pdf);
     while let Some((kind, payload)) = wire::read_message(input)? {
         let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.handle(kind, payload)))
             .unwrap_or_else(|panic| {
