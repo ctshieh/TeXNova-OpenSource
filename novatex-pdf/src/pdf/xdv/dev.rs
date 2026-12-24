@@ -1,4 +1,6 @@
 //! pdfdev.c: page content for text, rules and the graphics state.
+//! Positions are 32-bit, as there; sums that leave that range, which no
+//! page TeX ships has, stay at its end.
 
 use super::obj::{dtoa, escape_string};
 
@@ -215,8 +217,8 @@ impl Device {
     }
 
     fn start_string(&mut self, xpos: i32, ypos: i32, slant: f64, extend: f64, rotate: i32) {
-        let delx = xpos - self.ts.ref_x;
-        let dely = ypos - self.ts.ref_y;
+        let delx = xpos.saturating_sub(self.ts.ref_x);
+        let dely = ypos.saturating_sub(self.ts.ref_y);
         let mut buf = Vec::new();
         let (error_delx, error_dely);
         match rotate {
@@ -249,8 +251,8 @@ impl Device {
                 error_dely = self.sprint_bp(&mut buf, desired_dely);
             }
             WMODE_HD => {
-                let desired_delx = -((-(f64::from(dely) + f64::from(delx) * slant) / extend) as i32);
-                let desired_dely = -delx;
+                let desired_delx = ((-(f64::from(dely) + f64::from(delx) * slant) / extend) as i32).saturating_neg();
+                let desired_dely = delx.saturating_neg();
                 buf.push(b' ');
                 let ey = self.sprint_bp(&mut buf, desired_delx);
                 buf.push(b' ');
@@ -259,8 +261,8 @@ impl Device {
                 error_dely = -ey;
             }
             WMODE_VD => {
-                let desired_delx = -delx;
-                let desired_dely = -(((f64::from(dely) + f64::from(delx) * slant) / extend) as i32);
+                let desired_delx = delx.saturating_neg();
+                let desired_dely = (((f64::from(dely) + f64::from(delx) * slant) / extend) as i32).saturating_neg();
                 buf.push(b' ');
                 let ex = self.sprint_bp(&mut buf, desired_delx);
                 buf.push(b' ');
@@ -280,8 +282,8 @@ impl Device {
         self.out(&buf);
         let open: &[u8] = if self.ts.is_mb { b" Td[<" } else { b" Td[(" };
         self.out(open);
-        self.ts.ref_x = xpos - error_delx;
-        self.ts.ref_y = ypos - error_dely;
+        self.ts.ref_x = xpos.saturating_sub(error_delx);
+        self.ts.ref_y = ypos.saturating_sub(error_dely);
         self.ts.offset = 0;
     }
 
@@ -351,13 +353,13 @@ impl Device {
         let text_xorigin = self.ts.ref_x;
         let text_yorigin = self.ts.ref_y;
         let (delh, delv) = match self.ts.dir_mode {
-            0 => (text_xorigin + self.ts.offset - xpos, ypos - text_yorigin),
-            1 => (ypos - text_yorigin + self.ts.offset, xpos - text_xorigin),
-            _ => (ypos + text_yorigin + self.ts.offset, xpos + text_xorigin),
+            0 => (text_xorigin.saturating_add(self.ts.offset).saturating_sub(xpos), ypos.saturating_sub(text_yorigin)),
+            1 => (ypos.saturating_sub(text_yorigin).saturating_add(self.ts.offset), xpos.saturating_sub(text_xorigin)),
+            _ => (ypos.saturating_add(text_yorigin).saturating_add(self.ts.offset), xpos.saturating_add(text_xorigin)),
         };
         let word_space_max = (3.0 * extend * f64::from(sptsize)) as i32;
         let kern;
-        if self.ts.force_reset || delv.abs() > self.min_bp_val || delh.abs() > word_space_max {
+        if self.ts.force_reset || delv.saturating_abs() > self.min_bp_val || delh.saturating_abs() > word_space_max {
             self.text_mode();
             kern = 0;
         } else {
@@ -368,9 +370,9 @@ impl Device {
             let rotate = self.ts.rotate;
             self.string_mode(xpos, ypos, slant, extend, rotate);
         } else if kern != 0 {
-            self.ts.offset -= (f64::from(kern) * extend * (f64::from(sptsize) / 1000.0)) as i32;
+            self.ts.offset = self.ts.offset.saturating_sub((f64::from(kern) * extend * (f64::from(sptsize) / 1000.0)) as i32);
             buf.push(if self.ts.is_mb { b'>' } else { b')' });
-            let value = if wmode { -kern } else { kern };
+            let value = if wmode { kern.saturating_neg() } else { kern };
             buf.extend_from_slice(value.to_string().as_bytes());
             buf.push(if self.ts.is_mb { b'<' } else { b'(' });
         }
@@ -382,7 +384,7 @@ impl Device {
             escape_string(string, &mut buf);
         }
         self.out(&buf);
-        self.ts.offset += width;
+        self.ts.offset = self.ts.offset.saturating_add(width);
     }
 
     /// pdf_dev_reset_fonts.
@@ -501,9 +503,9 @@ impl Device {
             }
             buf.extend_from_slice(b" re f");
         } else if width > height {
-            self.sprint_line(&mut buf, height, (xpos, ypos + height / 2), (xpos + width, ypos + height / 2));
+            self.sprint_line(&mut buf, height, (xpos, ypos.saturating_add(height / 2)), (xpos.saturating_add(width), ypos.saturating_add(height / 2)));
         } else {
-            self.sprint_line(&mut buf, width, (xpos + width / 2, ypos), (xpos + width / 2, ypos + height));
+            self.sprint_line(&mut buf, width, (xpos.saturating_add(width / 2), ypos), (xpos.saturating_add(width / 2), ypos.saturating_add(height)));
         }
         buf.extend_from_slice(b" Q");
         self.out(&buf);
@@ -530,17 +532,8 @@ fn sprint_matrix_plain(buf: &mut Vec<u8>, m: &[f64; 6]) {
 
 /// sqxfw (numbers.c): a scaled size times a fix_word.
 pub(crate) fn sqxfw(sq: i32, fw: i32) -> i32 {
-    let mut sign = 1;
-    let (mut sq, mut fw) = (sq, fw);
-    if sq < 0 {
-        sign = -sign;
-        sq = -sq;
-    }
-    if fw < 0 {
-        sign = -sign;
-        fw = -fw;
-    }
-    let (sq, fw) = (sq as u32, fw as u32);
+    let negative = (sq < 0) != (fw < 0);
+    let (sq, fw) = (sq.unsigned_abs(), fw.unsigned_abs());
     let a = sq >> 16;
     let b = sq & 0xffff;
     let c = fw >> 16;
@@ -556,9 +549,9 @@ pub(crate) fn sqxfw(sq: i32, fw: i32) -> i32 {
     let mut result = (e.wrapping_add(g).wrapping_add(i).wrapping_add(1 << 3) >> 4) as i32;
     result = result.wrapping_add(((f + h + k) << 12) as i32);
     result = result.wrapping_add((j << 28) as i32);
-    if sign > 0 {
-        result
+    if negative {
+        result.wrapping_neg()
     } else {
-        -result
+        result
     }
 }

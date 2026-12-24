@@ -2265,7 +2265,7 @@ fn engine_1_writes_records_of_a_range() {
 // NTPF 1.5 and XeTeX mode as the XDV driver writes it: recorded streams
 // (tests/fixtures/ntpf15), each as 1.4 and 1.5 jobs.
 
-fn fixture15(name: &str) -> Job {
+pub(crate) fn fixture15(name: &str) -> Job {
     let data = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ntpf15").join(name)).unwrap();
     let mut input = &data[..];
     let mut messages = Vec::new();

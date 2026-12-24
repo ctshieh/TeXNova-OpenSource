@@ -358,7 +358,7 @@ impl Interp {
                     if let FontKind::Type1 { used, .. } | FontKind::Bitmap { used, .. } = &mut self.fonts[font_id].kind {
                         used[usize::from(code)] = true;
                     }
-                    self.dev.set_string(h, -v, &[code], width, dev);
+                    self.dev.set_string(h, v.saturating_neg(), &[code], width, dev);
                 }
                 Op::Glyphs { h, v, font, glyphs } => {
                     let (dev, advances, _rgba) = match self.locate_native(native, *font) {
@@ -376,12 +376,12 @@ impl Interp {
                             }
                             FontKind::Type1 { .. } | FontKind::Bitmap { .. } => gid,
                         };
-                        self.dev.set_string(h + x, -v - y, &code.to_be_bytes(), advance, dev);
+                        self.dev.set_string(h.saturating_add(x), v.saturating_neg().saturating_sub(y), &code.to_be_bytes(), advance, dev);
                     }
                 }
                 &Op::Rule { h, v, width, height } => {
                     if width > 0 && height > 0 {
-                        self.dev.set_rule(h, -v, width, height);
+                        self.dev.set_rule(h, v.saturating_neg(), width, height);
                     }
                 }
                 Op::Special { h, v, text } => self.specials.exec(&mut self.dev, *h, *v, text, &mut resources),

@@ -153,12 +153,12 @@ fn collect<'m>(
                 let Some(&font) = tfm_index.get(&crate::pdf::font_address(glyph.font)) else {
                     return Err(PdfError::MissingFont);
                 };
-                ops.push(Op::Char { h: h + drift, v, font, code: glyph.code });
+                ops.push(Op::Char { h: h.saturating_add(drift), v, font, code: glyph.code });
                 let set = super::dev::sqxfw(tfm[font].size, tfm[font].fix_widths[usize::from(glyph.code)]);
-                drift += set - glyph.font.glyph(glyph.code).map_or(0, |metrics| metrics.width);
+                drift = drift.saturating_add(set.saturating_sub(glyph.font.glyph(glyph.code).map_or(0, |metrics| metrics.width)));
             }
-            &Mark::Rule { h, v, width, height, .. } => ops.push(Op::Rule { h: h + drift, v, width, height }),
-            Mark::Special { h, v, text } => ops.push(Op::Special { h: *h + drift, v: *v, text }),
+            &Mark::Rule { h, v, width, height, .. } => ops.push(Op::Rule { h: h.saturating_add(drift), v, width, height }),
+            Mark::Special { h, v, text } => ops.push(Op::Special { h: h.saturating_add(drift), v: *v, text }),
             Mark::NativeGlyphs { h, v, word } => {
                 let font = match native_index.get(&word.font) {
                     Some(&font) => font,
@@ -180,12 +180,12 @@ fn collect<'m>(
                     }
                 };
                 let glyphs = word.glyphs.iter().map(|glyph| (glyph.x, glyph.y, glyph.id)).collect();
-                ops.push(Op::Glyphs { h: *h + drift, v: *v, font, glyphs });
+                ops.push(Op::Glyphs { h: h.saturating_add(drift), v: *v, font, glyphs });
             }
             // Placed as the pdfTeX-mode writer places it; the page's origin
             // is TeX's (0, 0), y upwards.
             &Mark::Image { h, v, object, width, height } => {
-                if let Some(text) = settings.and_then(|settings| crate::pdf::image_placement(settings, object, width, height, i64::from(h + drift), -i64::from(v), true)) {
+                if let Some(text) = settings.and_then(|settings| crate::pdf::image_placement(settings, object, width, height, i64::from(h.saturating_add(drift)), -i64::from(v), true)) {
                     ops.push(Op::Image { object, text });
                 }
             }
@@ -193,7 +193,7 @@ fn collect<'m>(
             Mark::Annotation(_) | Mark::Destination(_) => {}
             // NTPF's tag 4, as the pdfTeX-mode writer writes it.
             Mark::Pdf { h, v, whatsit } => {
-                let at = Some((*h + drift, *v));
+                let at = Some((h.saturating_add(drift), *v));
                 match whatsit {
                     PdfWhatsit::Literal { mode, text } => ops.push(Op::Literal { at, mode: *mode, text: text.to_vec() }),
                     PdfWhatsit::ColorStack { stack, command, text } => {
@@ -203,7 +203,7 @@ fn collect<'m>(
                     }
                     PdfWhatsit::SetMatrix(text) => {
                         let m = crate::pdf::set_matrix(text)?;
-                        ops.push(Op::Transform { h: *h + drift, v: *v, m });
+                        ops.push(Op::Transform { h: h.saturating_add(drift), v: *v, m });
                     }
                     PdfWhatsit::Save => ops.push(Op::Save),
                     PdfWhatsit::Restore => ops.push(Op::Restore),

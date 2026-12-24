@@ -243,3 +243,23 @@ fn large_files() {
     let (code, fields) = timed("repeated", image_job(false, &file, "./a.pdf")).unwrap_err();
     assert!(code == 9 && fields[0].contains("the page's contents unpack"), "{fields:?}");
 }
+
+/// The recorded XeTeX-mode streams, and those NTPF_FUZZ names (one file a
+/// line; NTPF_ROUNDS each).
+#[test]
+fn malformed_recorded_jobs_are_errors() {
+    for name in ["e1-images-15.ntpf", "e1-images-14.ntpf", "e1-links-15.ntpf", "e1-action0-15.ntpf"] {
+        fuzz(&crate::ntpf_tests::fixture15(name), 1000);
+    }
+    let Some(list) = std::env::var_os("NTPF_FUZZ") else { return };
+    let rounds = std::env::var("NTPF_ROUNDS").map_or(300, |rounds| rounds.parse().unwrap());
+    for path in std::fs::read_to_string(list).unwrap().lines() {
+        println!("{path}");
+        let mut input = &std::fs::read(path).unwrap()[..];
+        let mut messages = Vec::new();
+        while let Some(message) = wire::read_message(&mut input).unwrap() {
+            messages.push(message);
+        }
+        fuzz(&Job { messages }, rounds);
+    }
+}

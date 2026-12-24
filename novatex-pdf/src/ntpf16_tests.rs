@@ -856,9 +856,7 @@ fn a_job_after_another_equals_the_job_alone() {
 }
 
 /// Changes one byte, cuts or lengthens one message, many times over: every
-/// RENDER ends in a PDF or an ERROR, never in a panic. A debug build also
-/// stops where XeTeX mode's positions wrap round, as the XDV driver's do;
-/// those rounds count only with `cargo test --release`.
+/// RENDER ends in a PDF or an ERROR, never in a panic.
 pub(crate) fn fuzz(job: &Job, rounds: usize) {
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let mut random = |below: usize| {
@@ -892,7 +890,7 @@ pub(crate) fn fuzz(job: &Job, rounds: usize) {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| changed.run()));
         if let Err(panic) = result {
             let message = panic.downcast_ref::<&str>().map(|text| (*text).to_owned()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
-            assert!(cfg!(debug_assertions) && message.ends_with("with overflow"), "round {round} panicked: {message}");
+            panic!("round {round} panicked: {message}");
         }
     }
 }

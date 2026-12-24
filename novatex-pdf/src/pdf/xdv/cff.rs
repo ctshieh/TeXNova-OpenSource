@@ -799,7 +799,7 @@ pub(crate) struct CffFont<'a> {
 
 impl<'a> CffFont<'a> {
     fn cursor(&self, at: usize) -> Cursor<'a> {
-        Cursor { data: self.data, pos: self.offset + at }
+        Cursor { data: self.data, pos: self.offset.saturating_add(at) }
     }
 
     /// cff_open: Header, Name INDEX, Top DICT INDEX and String INDEX.
