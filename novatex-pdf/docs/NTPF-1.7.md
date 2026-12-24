@@ -164,18 +164,21 @@ filters of single streams, /EncryptMetadata false) and V 5 with R 5 and 6
 - Only the empty user password counts: a file whose owner password is empty
   but whose user password is not is refused, as by pdfTeX.
 
-## 6. Errors of pictures that are over a limit
+## 6. Errors of pictures
 
-In every minor version. An ERROR 9 for a limit of this back end, of which
-pdfTeX has no message, names the file as OBJECT 3 gave it. Its text is
+In every minor version. The one field of every ERROR 9 names the picture,
+by the file name and the number of its OBJECT 3:
 
-    <what>: <file name>                       in OBJECT 3
-    <what>: <file name> (image object <n>)    in RENDER
+    <what>: <file name> (image object <n>)
 
-`<what>` has the word "too" ("too much data", "too many filters", "too much
-memory", "too long to read", "page tree too large"). Control characters in
-the name are spaces, and bytes that are not UTF-8 are U+FFFD. The texts of
-other errors are what they were.
+- `<what>` is the text that was the whole field before, as in "PDF
+  inclusion: missing endstream". More can come.
+- Control characters in the name are spaces, and bytes that are not UTF-8
+  are U+FFFD. A name can have ": " or "(image object" in it: read the number
+  from the end, and the name from the producer's own list.
+- `<what>` has the word "too" for a limit of this back end, of which pdfTeX
+  has no message, and for no other error: "too much data", "too many
+  filters", "too much memory", "too long to read", "page tree too large".
 
 ## 7. Type 1 fonts
 

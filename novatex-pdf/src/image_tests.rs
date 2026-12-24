@@ -140,7 +140,7 @@ fn a_png_that_lies_about_its_size_is_refused() {
     // One bit a pixel becomes 16 with a transparent color.
     assert!(message(&png((60_000, 60_000), 1, 0, 0, &[(b"tRNS", &[0, 1])], &data)).contains("Not enough image data"));
     for (size, depth, color, interlace) in [((0, 1), 8, 0, 0), ((1, 1_000_001), 8, 0, 0), ((1 << 31, 1), 8, 0, 0), ((1, 1), 0, 0, 0), ((1, 1), 255, 0, 0), ((1, 1), 4, 2, 0), ((1, 1), 8, 5, 0), ((1, 1), 8, 3, 0), ((1, 1), 8, 0, 2)] {
-        assert_eq!(message(&png(size, depth, color, interlace, srgb, &data)), "libpng: internal error");
+        assert_eq!(message(&png(size, depth, color, interlace, srgb, &data)), "libpng: internal error: ./a.png (image object 1)");
     }
     // A blank page is well below Flate's own ratio.
     let blank = png((4000, 4000), 8, 2, 0, srgb, &zlib(&vec![0; 12_001 * 4000]));
@@ -1085,4 +1085,66 @@ fn work_is_counted_when_it_is_done() {
     for (what, file, expected) in cases {
         bounded(what, crate::ntpf_tests::mapped_image_job(&file, b""), expected);
     }
+}
+
+/// NTPF 1.7, part 6: with several pictures in a job, an error names the
+/// damaged one, whether it is found when the object is read or when it is
+/// written, and whichever place the picture has.
+#[test]
+fn an_error_names_the_damaged_picture_of_two() {
+    let page = |contents: Vec<u8>| {
+        pdf(&[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /MediaBox [0 0 10 10] /Contents 4 0 R >>".to_vec(),
+            contents,
+        ])
+    };
+    let whole = page(stream("", b"0 g"));
+    // Found when the picture is written.
+    let cut = page(b"<< /Length 3 >>\nstream\n0 g".to_vec());
+    let pixel = png((1, 1), 8, 2, 0, &[], &zlib(&[0; 4]));
+    // pdfTeX copies chunks up to IEND, XeTeX's driver needs none.
+    const UNENDED: &str = "writepng: reading chunk type failed";
+    let damaged: [(&[u8], &str, &str); 6] = [
+        (&cut, "b\u{7}\u{fc}.pdf", "missing endstream"),
+        (b"%PDF-1.4\n", "b.pdf", ""),
+        (&pixel[..40], "b.png", ""),
+        (&pixel[..pixel.len() - 13], "b.png", UNENDED),
+        (b"\xff\xd8\xff\xe0", "b.jpg", ""),
+        (b"none of them", "b.pdf", ""),
+    ];
+    for xetex in [false, true] {
+        for (data, name, what) in damaged {
+            if xetex && what == UNENDED {
+                continue;
+            }
+            for bad in [1, 2] {
+                let mut job = Job::new(4);
+                job.blob(4, &whole).blob(5, data);
+                job.settings(crate::ntpf_tests::Settings::default());
+                if xetex {
+                    let at = job.messages.iter().position(|(kind, _)| *kind == wire::SETTINGS).unwrap();
+                    job.messages[at].1[0] = 1;
+                }
+                let mut marks = crate::ntpf_tests::Marks::default();
+                for number in [1, 2] {
+                    let (blob, name) = if number == bad { (5, name) } else { (4, "a.pdf") };
+                    crate::ntpf_tests::image14(&mut job, number, blob, name, &[], 0, 0);
+                    marks.image(0, 100 * crate::ntpf_tests::PT, number as i32, 6_578_176, 6_578_176);
+                }
+                job.page(0, &marks, None);
+                job.render(0, 0, 1);
+                let reply = job.run().pop().unwrap();
+                let Err((code, fields)) = reply else { panic!("{xetex} {name} {what}: a PDF") };
+                let text = &fields[0];
+                let end = format!(": {} (image object {bad})", name.replace('\u{7}', " "));
+                assert!(code == 9 && text.contains(what) && text.ends_with(&end), "{xetex} {name}: {code} {text}");
+            }
+        }
+    }
+    // The map's font for a font of the picture is written after them all.
+    let font = crate::ntpf_tests::mapped_image_job(&fonts_at_one_place(1, 1, &stream("", b"a"), "", ""), b"");
+    let (code, text) = error(&font);
+    assert_eq!((code, text.as_str()), (9, "invalid Type 1 font file: included.pdf (image object 1)"));
 }

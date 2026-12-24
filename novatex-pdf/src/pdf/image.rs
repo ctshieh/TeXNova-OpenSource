@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::inflate;
 use super::reader::{self, Dict, Files, Obj, PdfFile};
-use super::{Pdf, PdfError};
+use super::{Pdf, PdfError, PdfObject};
 
 /// pdftex.web's pdf_box_spec_media … pdf_box_spec_art.
 pub const BOX_MEDIA: u8 = 1;
@@ -96,6 +96,8 @@ pub(crate) struct PngInfo {
     /// copy test).
     blocks_copy: bool,
     idat: Vec<(usize, usize)>,
+    /// An IEND chunk ends the file.
+    ended: bool,
 }
 
 impl ImageKind {
@@ -142,30 +144,32 @@ pub(crate) fn read_image(
         b'j' => read_jpeg(data, colorspace),
         _ => read_pdf(data, page, page_name, colorspace, page_box, font_lookup, files),
     };
-    match image {
-        Ok(image) => Ok(Image { path: name.to_vec(), ..image }),
-        Err(text) if is_limit(&text) => Err(with_path(&text, name)),
-        Err(text) => Err(text),
-    }
+    image.map(|image| Image { path: name.to_vec(), ..image })
 }
 
-/// Whether an image's error is a limit of this program, of which pdfTeX has
-/// no message: all of them say that something is too much, many, long, ....
-fn is_limit(text: &str) -> bool {
-    text.contains(" too ")
-}
-
-/// NTPF 1.7: the producer can say which file it is.
-fn with_path(text: &str, path: &[u8]) -> String {
+/// The text of an image's error: which file it is, and the object's number.
+pub(crate) fn located(text: &str, path: &[u8], object: usize) -> String {
     let path: String = String::from_utf8_lossy(path).chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    format!("{text}: {path}")
+    format!("{text}: {path} (image object {object})")
 }
 
-/// An error in writing the image, in RENDER; a limit with the file and the
-/// object's number.
-pub(crate) fn located(error: PdfError, image: &Image, object: impl std::fmt::Display) -> PdfError {
+/// The error of a replaced font's program, written after the pictures: it
+/// names the first one that has the font.
+pub(crate) fn font_error(text: &str, font: &Arc<MapFont>, objects: &[PdfObject]) -> PdfError {
+    let picture = objects.iter().enumerate().find_map(|(at, object)| match object {
+        PdfObject::Image { image, .. } => match &image.kind {
+            ImageKind::Pdf(included) if included.fonts.iter().any(|other| Arc::ptr_eq(&other.font, font)) => Some((image, at + 1)),
+            _ => None,
+        },
+        _ => None,
+    });
+    PdfError::Image(picture.map_or_else(|| text.to_owned(), |(image, number)| located(text, &image.path, number)))
+}
+
+/// `located` for an error in writing the image.
+pub(crate) fn write_error(error: PdfError, image: &Image, object: usize) -> PdfError {
     match error {
-        PdfError::Image(text) if is_limit(&text) => PdfError::Image(format!("{} (image object {object})", with_path(&text, &image.path))),
+        PdfError::Image(text) => PdfError::Image(located(&text, &image.path, object)),
         error => error,
     }
 }
@@ -200,7 +204,10 @@ fn read_png(data: Arc<[u8]>, colorspace: i32) -> Result<Image, String> {
                 y_res = (0.0254 * f64::from(y)).round() as i32;
             }
             b"IDAT" => info.idat.push((at + 8, length)),
-            b"IEND" => break,
+            b"IEND" => {
+                info.ended = true;
+                break;
+            }
             _ => {}
         }
         at += 12 + length;
@@ -218,6 +225,8 @@ fn read_png(data: Arc<[u8]>, colorspace: i32) -> Result<Image, String> {
         || !depths.contains(&info.bit_depth)
         || info.interlace > 1
         || (info.color_type == 3 && info.palette.len() < 3)
+        // png_read_info stops at the first.
+        || info.idat.is_empty()
     {
         return Err(fail());
     }
@@ -669,7 +678,11 @@ fn write_png(
         && info.gamma.is_none_or(|gamma| gamma == 100_000)
         && !info.blocks_copy
     {
-        // copy_png: the IDAT data with a PNG predictor.
+        // copy_png: the IDAT data with a PNG predictor. It reads chunks up to
+        // IEND, which XeTeX's driver does not.
+        if !info.ended && !options.compress {
+            return Err(PdfError::Image("writepng: reading chunk type failed".to_owned()));
+        }
         head.extend_from_slice(
             format!(
                 "/Width {}\n/Height {}\n/BitsPerComponent {}\n/ColorSpace ",

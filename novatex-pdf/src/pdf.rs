@@ -745,14 +745,14 @@ fn write_pages(
                 }
                 Some((group, source)) if source != 0 && !pdf.is_written(group) => {
                     if let Some(PdfObject::Image { image, .. }) = settings.object(source as i32) {
-                        image::write_page_group(&mut pdf, &mut imports, group, image).map_err(|error| image::located(error, image, source))?;
+                        image::write_page_group(&mut pdf, &mut imports, group, image).map_err(|error| image::write_error(error, image, source as usize))?;
                     }
                 }
                 _ => {}
             }
         }
     }
-    imports.fonts.finish(&mut pdf)?;
+    imports.fonts.finish(&mut pdf, &settings.objects)?;
     if let Some(number) = stacks.space_font {
         write_space_font(&mut pdf, number)?;
     }
@@ -1189,7 +1189,7 @@ pub(crate) fn xetex_records(
     pdf.preset.extend(spare);
     imports.flush(&mut pdf)?;
     pdf.preset.clear();
-    imports.fonts.finish(&mut pdf)?;
+    imports.fonts.finish(&mut pdf, &settings.objects)?;
     let catalog = records.catalog_entries(&mut pdf, settings)?;
     Ok(Some(xdv::doc::Prelude {
         data: pdf.data,
@@ -1449,7 +1449,7 @@ impl XObjects<'_> {
                         pdf.preset.extend(numbers);
                     }
                     image::write_image(pdf, self.imports, object as usize, image, attr, document.image_options)
-                        .map_err(|error| image::located(error, image, object))?;
+                        .map_err(|error| image::write_error(error, image, object as usize))?;
                     let spare: Vec<usize> = pdf.preset.drain(..).collect();
                     pdf.spare.extend(spare);
                 }

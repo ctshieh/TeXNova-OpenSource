@@ -307,6 +307,28 @@ impl Job {
         self.run_on(Server::new())
     }
 
+    /// NTPF 1.7, part 6: whichever test it is, an ERROR 9 names a picture
+    /// that the job has, by its file and number.
+    fn names_a_picture(&self, fields: &[String]) {
+        let named = self.messages.iter().filter(|(kind, _)| *kind == wire::OBJECT).any(|(_, payload)| {
+            let mut r = Reader::new(payload);
+            let mut picture = || {
+                let number = r.u32().ok()?;
+                if r.u8().ok()? != 3 {
+                    return None;
+                }
+                r.bytes().ok()?;
+                for _ in 0..4 {
+                    r.i32().ok()?;
+                }
+                let name: String = String::from_utf8_lossy(r.bytes().ok()?).chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+                Some(format!(": {name} (image object {number})"))
+            };
+            picture().is_some_and(|end| fields[0].len() > end.len() && fields[0].ends_with(&end))
+        });
+        assert!(named && fields.len() == 1, "ERROR 9 names no picture: {fields:?}");
+    }
+
     pub(crate) fn run_on(&self, mut server: Server) -> Vec<Result<Vec<u8>, (u8, Vec<String>)>> {
         let mut replies = Vec::new();
         for (kind, payload) in &self.messages {
@@ -319,7 +341,10 @@ impl Job {
                 Step::Reply(wire::ERROR, payload) => {
                     let mut r = Reader::new(&payload);
                     let code = r.u8().unwrap();
-                    let fields = (0..r.count().unwrap()).map(|_| r.str().unwrap().to_owned()).collect();
+                    let fields: Vec<String> = (0..r.count().unwrap()).map(|_| r.str().unwrap().to_owned()).collect();
+                    if code == 9 {
+                        self.names_a_picture(&fields);
+                    }
                     replies.push(Err((code, fields)));
                 }
                 _ => {}

@@ -424,12 +424,12 @@ impl EpdfFonts {
     /// write_fontdescriptor for each replaced font: the whole program,
     /// its name object, and metrics from the program's FontBBox, as
     /// writefont.c has them for a font without TFM metrics.
-    pub(crate) fn finish(&mut self, pdf: &mut Pdf) -> Result<(), PdfError> {
+    pub(crate) fn finish(&mut self, pdf: &mut Pdf, objects: &[super::PdfObject]) -> Result<(), PdfError> {
         let mut tags = std::collections::HashSet::new();
         let glyphs = std::mem::take(&mut self.glyphs);
         for ((font, fd, name, stem_v), glyphs) in std::mem::take(&mut self.descriptors).into_iter().zip(glyphs) {
             let (segments, [length1, length2, length3]) =
-                super::type1::parse_pfb(&font.program).map_err(|_| PdfError::Image("invalid Type 1 font file".to_owned()))?;
+                super::type1::parse_pfb(&font.program).map_err(|_| super::image::font_error("invalid Type 1 font file", &font, objects))?;
             let clear = String::from_utf8_lossy(segments[0]);
             let words: Vec<&str> = clear
                 .split(|c: char| c.is_ascii_whitespace() || matches!(c, '{' | '}' | '[' | ']'))

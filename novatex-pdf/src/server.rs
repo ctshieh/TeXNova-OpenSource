@@ -1496,7 +1496,7 @@ fn with_form_marks<'t>(marks: &[Mark<'t>], forms: &OwnMarks<'t>) -> Vec<Mark<'t>
 fn decode_object<'p>(payload: &'p [u8], server: &Server, files: &Files) -> Result<(PdfObject, Vec<usize>, Option<(bool, &'p [u8])>), Failure> {
     let mut form_marks = None;
     let mut r = Reader::new(payload);
-    r.u32()?;
+    let own_number = r.u32()? as usize;
     let mut numbers = Vec::new();
     let object = match r.u8()? {
         1 => {
@@ -1534,7 +1534,7 @@ fn decode_object<'p>(payload: &'p [u8], server: &Server, files: &Files) -> Resul
             }
             let lookup = |asked: &[u8]| lookups.iter().find(|(name, _)| *name == asked).and_then(|(_, found)| found.clone());
             let mut image = pdf::image::read_image(name, data, page, named, colorspace, page_box, &lookup, files)
-                .map_err(|message| Failure { code: code::IMAGE, fields: vec![message] })?;
+                .map_err(|text| Failure { code: code::IMAGE, fields: vec![pdf::image::located(&text, name, own_number)] })?;
             if !r.is_empty() || server.minor >= 3 {
                 for _ in 0..r.count()? {
                     numbers.push(r.u32()? as usize);
