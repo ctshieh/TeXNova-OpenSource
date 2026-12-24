@@ -145,10 +145,13 @@ filters of single streams, /EncryptMetadata false) and V 5 with R 5 and 6
   that /Encrypt names an encryption dictionary among the file's objects. A
   damaged file without encryption that has an encrypted PDF attached as it
   is can so be refused by mistake.
-- The exception: a file with a sound cross-reference table whose newest
-  section has neither /Encrypt nor a /Prev to one that does, and whose table
-  leaves the encryption dictionary out or whose old /Encrypt is a direct
-  dictionary, is copied as it is. An attached PDF looks the same.
+- The exceptions: a file with a sound cross-reference table whose newest
+  section has neither /Encrypt nor a /Prev to one that does is copied as it
+  is, still encrypted, when one of these holds:
+  - its table leaves the encryption dictionary out, or the old /Encrypt is
+    a direct dictionary (an attached PDF looks the same);
+  - the old name is written with an escape, as /Encr#79pt;
+  - the file has the name /Encrypt in more than 1024 places before.
 - A /Crypt filter that is not the first of its stream's filters is left out
   when it names the filter that streams have anyway; if it names another,
   or there are two, that is the first of these errors.
