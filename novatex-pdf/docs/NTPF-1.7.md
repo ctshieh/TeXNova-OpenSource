@@ -195,3 +195,8 @@ In every minor version, in both modes.
   embedded the second kind as it was, with letters missing.
 - So is one with a glyph name that needs an escape in a PDF: a name with a
   delimiter, `#`, `\` or a byte that is not printable ASCII.
+- pdfTeX mode: /FontBBox, /ItalicAngle and /StemV of a program are cut to
+  integers, as by pdfTeX (up to 1.6 the angle was rounded and the others
+  kept their decimals). /StemV is the last /StdVW that starts a line, and
+  without one a third of the period's width (it was 0). The /CharSet of a
+  subset has the parts of its accented letters (seac), too.

@@ -82,7 +82,7 @@ struct ParsedProgram {
     name: (u32, u32),
     bbox: [f64; 4],
     italic_angle: f64,
-    stem_v: f64,
+    stem_v: Option<f64>,
     names: [Option<NamePlace>; 256],
     encoding_name: Option<(u32, u32)>,
 }
@@ -301,7 +301,7 @@ impl<'a> Type1Font<'a> {
             });
         }
         let name = in_clear(parsed.name);
-        let (bbox, italic_angle, stem_v) = (parsed.bbox, parsed.italic_angle, parsed.stem_v);
+        let (bbox, italic_angle) = (parsed.bbox, parsed.italic_angle);
         // divide_scaled(x, pdf_font_size, 3): thousandths of the size as
         // pdf_use_font stores it, rounded to 6 decimals of a bp and back
         // to sp (655358 for 10pt), which moves values just under a half.
@@ -309,6 +309,8 @@ impl<'a> Type1Font<'a> {
         let thousandths = |value: i32| super::divide_scaled(i64::from(value), size, 3).0 as f64;
         let height = |code: u8| font.glyph(code).map_or(0, |metrics| metrics.height);
         let depth = |code: u8| font.glyph(code).map_or(0, |metrics| metrics.depth);
+        // Without /StdVW a third of the period's width.
+        let stem_v = parsed.stem_v.unwrap_or_else(|| thousandths(font.glyph(b'.').map_or(0, |metrics| metrics.width) / 3));
         Ok(Self {
             font,
             name,
@@ -351,13 +353,15 @@ impl<'a> Type1Font<'a> {
             .filter(|name| valid_name(name))
             .ok_or(FontResourceError::InvalidPfb)?;
         let number = |word: &str| word.parse::<f64>().ok().filter(|value| value.is_finite());
+        // writet1.c keeps these numbers as integers (and 0 without a sign).
+        let whole = |value: f64| value.trunc() + 0.0;
         let bbox = after("/FontBBox")
             .and_then(|rest| {
-                let values: Vec<f64> = rest.iter().take(4).filter_map(|word| number(word)).collect();
+                let values: Vec<f64> = rest.iter().take(4).filter_map(|word| number(word)).map(whole).collect();
                 <[f64; 4]>::try_from(values).ok()
             })
             .ok_or(FontResourceError::InvalidPfb)?;
-        let italic_angle = after("/ItalicAngle").and_then(|rest| number(rest.first()?)).unwrap_or(0.0).round();
+        let italic_angle = after("/ItalicAngle").and_then(|rest| number(rest.first()?)).map_or(0.0, whole);
         let mut names: [Option<&str>; 256] = [None; 256];
         let standard = encoding.is_none() && words.windows(3).any(|window| matches!(window, ["/Encoding", "StandardEncoding", "def"]));
         match encoding {
@@ -390,7 +394,7 @@ impl<'a> Type1Font<'a> {
         if super::subset::is_cut_short(&private) {
             return Err(FontResourceError::InvalidPfb);
         }
-        let stem_v = std_vw(&private).unwrap_or(0.0);
+        let stem_v = std_vw(&private);
         let offset = |part: &str, base: &[u8]| {
             let start = part.as_ptr() as usize - base.as_ptr() as usize;
             (start as u32, (start + part.len()) as u32)
@@ -591,16 +595,10 @@ fn decrypt_eexec(data: &[u8]) -> Vec<u8> {
 }
 
 fn std_vw(private: &[u8]) -> Option<f64> {
-    let index = private.windows(6).position(|window| window == b"/StdVW")?;
-    let rest = &private[index + 6..];
-    let text: String = rest
-        .iter()
-        .take(40)
-        .map(|&byte| byte as char)
-        .skip_while(|c| !(c.is_ascii_digit() || *c == '-' || *c == '.'))
-        .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '.')
-        .collect();
-    text.parse().ok()
+    let line = private.split(|byte| matches!(byte, b'\n' | b'\r')).filter_map(|line| line.trim_ascii_start().strip_prefix(b"/StdVW")).last()?;
+    let number = line.split(|byte| byte.is_ascii_whitespace() || b"[]{}".contains(byte)).find(|word| !word.is_empty())?;
+    let value: f64 = std::str::from_utf8(number).ok()?.parse().ok()?;
+    (value.is_finite() && value.abs() <= 1e6).then(|| value.trunc())
 }
 
 /// The program as a .pfb file with one part each of clear text, encrypted

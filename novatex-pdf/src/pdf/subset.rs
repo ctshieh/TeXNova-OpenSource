@@ -216,6 +216,12 @@ impl Program {
         })
     }
 
+    /// The glyphs' names and charstrings, as the file has them.
+    #[cfg(test)]
+    pub(crate) fn glyphs(&self) -> std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+        self.charstrings.1.iter().rev().map(|entry| (entry.key.clone(), self.private[entry.data.clone()].to_vec())).collect()
+    }
+
     fn charstring(&self, data: &std::ops::Range<usize>) -> Vec<u8> {
         let bytes = &self.private[data.clone()];
         match self.len_iv {
@@ -341,7 +347,13 @@ impl Program {
             let code = self.charstring(&entry.data);
             self.mark(&code, &mut subrs, &mut accents);
         }
+        // The parts of an accented letter (seac) are in the /CharSet too, but
+        // the tag is of the glyphs shown.
+        let mut listed = shown.clone();
         for name in accents {
+            if entries.iter().any(|entry| entry.key == name.as_bytes()) {
+                listed.insert(name);
+            }
             if wanted.insert(name.as_bytes().to_vec()) {
                 if let Some(entry) = entries.iter().find(|entry| entry.key == name.as_bytes()) {
                     let code = self.charstring(&entry.data);
@@ -413,7 +425,7 @@ impl Program {
         let clear = subset_encoding(clear, codes);
         let mut plain = vec![0; 4];
         plain.extend_from_slice(&out);
-        let charset = shown.iter().map(|name| format!("/{name}")).collect();
+        let charset = listed.iter().map(|name| format!("/{name}")).collect();
         // writet1.c ends the program at the encrypted part: no trailer.
         let private = encrypt(&plain, EEXEC_KEY);
         let lengths = [clear.len(), private.len(), 0];
@@ -516,7 +528,7 @@ pub(crate) fn md5(input: &[u8]) -> [u8; 16] {
 }
 
 /// Adobe StandardEncoding, which `seac` names its parts by.
-pub(super) fn standard_encoding(code: u8) -> Option<&'static str> {
+pub(crate) fn standard_encoding(code: u8) -> Option<&'static str> {
     const LOW: [&str; 95] = [
         "space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand", "quoteright", "parenleft", "parenright",
         "asterisk", "plus", "comma", "hyphen", "period", "slash", "zero", "one", "two", "three", "four", "five", "six", "seven",
