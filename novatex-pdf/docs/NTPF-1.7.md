@@ -225,7 +225,8 @@ In every minor version, in both modes.
 - The same holds for a map font that replaces one of an included PDF; it is
   ERROR 9 with the picture's name.
 - So is one with a glyph name that needs an escape in a PDF: a name with a
-  delimiter, `#`, `\` or a byte that is not printable ASCII.
+  delimiter, `#`, `\` or an ASCII control character, or one that is not
+  UTF-8. Other names beyond ASCII are written as they are, as by pdfTeX.
 - pdfTeX mode: /FontBBox, /ItalicAngle and /StemV of a program are cut to
   integers, as by pdfTeX (up to 1.6 the angle was rounded and the others
   kept their decimals). /StemV is the last /StdVW that starts a line, and

@@ -53,7 +53,9 @@ fn objects(pdf: &[u8]) -> BTreeMap<usize, &[u8]> {
 /// object; white space between words is one space.
 fn value(objects: &BTreeMap<usize, &[u8]>, object: &[u8], key: &str) -> Option<String> {
     let end = [&b"endobj"[..], b"stream"].iter().filter_map(|end| find(object, end, 0)).min()?;
-    let text: String = object[..end].iter().map(|&byte| char::from(byte)).collect();
+    // A name can have any bytes: a character for each, here and below.
+    let read = |part: &[u8]| part.iter().map(|&byte| char::from(byte)).collect::<String>();
+    let text = read(&object[..end]);
     let is_key = |at: &usize| text[..*at].ends_with('/') && !text[at + key.len()..].starts_with(|c: char| c.is_ascii_alphanumeric());
     let place = text.match_indices(key).map(|(at, _)| at).find(is_key)?;
     let rest = text[place + key.len()..].trim_start();
@@ -67,7 +69,7 @@ fn value(objects: &BTreeMap<usize, &[u8]>, object: &[u8], key: &str) -> Option<S
     if let [number, "0", "R"] = words[..] {
         let object = objects.get(&number.parse().ok()?)?;
         let end = find(object, b"endobj", 0)?;
-        return Some(String::from_utf8_lossy(&object[..end]).trim().trim_matches(['[', ']']).split_ascii_whitespace().collect::<Vec<_>>().join(" "));
+        return Some(read(&object[..end]).trim().trim_matches(['[', ']']).split_ascii_whitespace().collect::<Vec<_>>().join(" "));
     }
     Some(words.join(" "))
 }
@@ -159,11 +161,15 @@ fn names(file: &[u8]) -> Option<(Vec<String>, Vec<u8>)> {
     Some((glyphs, codes))
 }
 
+/// Whether a file begins as a Type 1 font does. (cm-unicode's Fontmap.CMU.pfb
+/// is a list of fonts for Ghostscript.)
+fn is_type1(file: &Path) -> bool {
+    let data = std::fs::read(file).unwrap();
+    data.starts_with(&[0x80, 1]) || data.starts_with(b"%!")
+}
+
 fn compare(dir: &Path, file: &Path) -> Vec<String> {
     let data = std::fs::read(file).unwrap();
-    if data.is_empty() {
-        return Vec::new();
-    }
     let Some((glyphs, codes)) = names(&data) else { return vec!["no glyphs found".to_owned()] };
     let metrics = tfm("ecrm1000", None);
     std::fs::write(dir.join("ecrm.tfm"), need("ecrm1000.tfm")).unwrap();
@@ -235,6 +241,8 @@ fn every_type1_font_as_pdftex() {
         font_files(Path::new(dir), &mut files);
     }
     files.sort();
+    let (files, others): (Vec<_>, Vec<_>) = files.into_iter().partition(|file| is_type1(file));
+    println!("{} files left out, which are not Type 1 fonts: {others:?}", others.len());
     assert!(!files.is_empty(), "no font files in {dirs}");
     let next = std::sync::atomic::AtomicUsize::new(0);
     let bad = std::sync::Mutex::new(Vec::new());

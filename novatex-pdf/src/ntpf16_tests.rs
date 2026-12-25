@@ -1509,9 +1509,41 @@ fn characters_without_a_name_are_notdef() {
     let long = [&b"/E [ "[..], &b"/A ".repeat(257), b"] def"].concat();
     assert!(show(&clear, Some(&long), b"A").is_err());
     let at = clear.windows(10).position(|part| part == b"dup 65 /A ").unwrap();
-    for (name, taken) in [("pedal.*", true), ("a#41", false), ("a\\", false), ("a(", false), ("a\u{e9}", false)] {
+    for (name, taken) in [("pedal.*", true), ("a#41", false), ("a\\", false), ("a(", false), ("a\u{7f}", false), ("a\u{e9}", true), ("a\u{e9}#41", false)] {
         clear.splice(at.., format!("dup 65 /{name} put\rreadonly def\r/FontBBox {{0 0 500 700}} readonly def\rcurrentfile eexec\r").bytes());
         assert_eq!(show(&clear, None, b"A").is_ok(), taken, "{name}");
+    }
+}
+
+/// Gudea-Italic has a glyph `C\u{92}rculo0`: an encoding file with this name
+/// was refused. pdfTeX writes such a name as it is.
+#[test]
+fn a_glyphs_name_can_be_beyond_ascii() {
+    let name = "C\u{92}rculo0";
+    let (clear, private) = made_up_program();
+    let replace = |data: &[u8], old: &[u8], new: String| {
+        let at = data.windows(old.len()).position(|part| part == old).unwrap();
+        [&data[..at], new.as_bytes(), &data[at + old.len()..]].concat()
+    };
+    let private = replace(&private, b"/A ", format!("/{name} "));
+    let own = replace(&clear, b"dup 65 /A ", format!("dup 65 /{name} "));
+    let zeros = [&b"0".repeat(512)[..], b"\rcleartomark\r"].concat();
+    let encoding = format!("/E [ {}/{name}] def", "/.notdef ".repeat(65));
+    for (clear, encoding) in [(&clear, Some(encoding.as_bytes())), (&own, None)] {
+        let program = pfb(&[(1, clear), (2, &eexec(&private, 55665)), (1, &zeros)]);
+        let pdf = font_file_job(false, false, &program, encoding, b"A").pdf();
+        let (dictionary, stream) = crate::ntpf_tests::stream_object(&pdf, 3);
+        let length1 = dictionary.split("/Length1 ").nth(1).unwrap().split_ascii_whitespace().next().unwrap().parse().unwrap();
+        let subset = crate::pdf::inflate::inflate_zlib(&stream, true, 1 << 20).unwrap();
+        let glyphs = crate::pdf::subset::Program::parse(&[&subset], [length1, subset.len() - length1, 0]).unwrap().glyphs();
+        assert_eq!(glyphs.into_keys().collect::<Vec<_>>(), [b".notdef", name.as_bytes()]);
+        let pdf = text(pdf);
+        assert!(pdf.contains(&format!("/CharSet (/{name})")), "{pdf}");
+        // The program's own encoding stays in it.
+        let coded = [format!("/Differences [65 /{name} ]"), format!("dup 65 /{name} put\n")];
+        assert!(if encoding.is_some() { pdf.contains(&coded[0]) } else { text(subset).contains(&coded[1]) }, "{pdf}");
+        assert!(font_file_job(false, true, &program, encoding, b"A").run().pop().unwrap().is_ok());
+        assert!(text(font_file_job(true, false, &program, encoding, b"A").pdf()).contains("/Type1C"));
     }
 }
 

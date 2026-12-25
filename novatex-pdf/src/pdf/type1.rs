@@ -429,7 +429,7 @@ impl<'a> Type1Font<'a> {
                     }
                     if let ["dup", code, glyph, "put", ..] = tokens[at..] {
                         if let (Ok(code), Some(glyph)) = (code.parse::<u8>(), glyph.strip_prefix('/')) {
-                            if !valid_name(glyph) {
+                            if !valid_glyph_name(glyph) {
                                 return Err(FontResourceError::InvalidPfb);
                             }
                             names[usize::from(code)] = Some(glyph);
@@ -611,7 +611,7 @@ fn encoding_vector<'a>(text: &'a str, names: &mut [Option<&'a str>; 256]) -> Res
                 if code >= 256 {
                     return Err(FontResourceError::InvalidPfb);
                 }
-                if !valid_name(glyph) {
+                if !valid_glyph_name(glyph) {
                     return Err(FontResourceError::InvalidPfb);
                 }
                 if glyph != ".notdef" {
@@ -812,6 +812,12 @@ fn parse_character<'a>(
 /// musical font feta20 has a glyph `pedal.*`.)
 fn valid_name(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic() && !b"()<>[]{}/%#\\".contains(&byte))
+}
+
+/// A glyph's name can have letters beyond ASCII, too, which pdfTeX writes as
+/// they are: Gudea-Italic has a glyph `C\u{92}rculo0`.
+fn valid_glyph_name(value: &str) -> bool {
+    !value.is_empty() && value.split(|c: char| !c.is_ascii()).all(|part| part.is_empty() || valid_name(part))
 }
 
 /// Unicode glyph-name mappings supplied by the host, normally TeX Live's
