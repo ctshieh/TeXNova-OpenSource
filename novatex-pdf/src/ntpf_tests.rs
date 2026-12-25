@@ -856,7 +856,7 @@ fn fixture(name: &str) -> Vec<u8> {
 }
 
 /// A probe the job writes at once: `(probe)`.
-fn probe(job: &mut Job, number: u32) {
+pub(crate) fn probe(job: &mut Job, number: u32) {
     let mut w = Writer::default();
     w.u32(number).u8(1).u8(1).bytes(b"(probe)").u8(0).bytes(b"");
     job.send(wire::OBJECT, w);
@@ -894,13 +894,13 @@ pub(crate) fn included(job: &mut Job, number: u32, blob: u32, names: &[&str], nu
 }
 
 /// TYPE1's 1.3 fields: no \pdfnobuiltintounicode, the map's file name.
-fn type1_file(file: &str) -> Vec<u8> {
+pub(crate) fn type1_file(file: &str) -> Vec<u8> {
     let mut w = Writer::default();
     w.u8(0).u8(1).bytes(file.as_bytes());
     w.out
 }
 
-fn font_file_objects(job: &mut Job, file: &str, descriptor: u32, name: u32) {
+pub(crate) fn font_file_objects(job: &mut Job, file: &str, descriptor: u32, name: u32) {
     let mut w = Writer::default();
     w.bytes(file.as_bytes()).u32(descriptor).u32(name);
     job.send(wire::FONT_FILE_OBJECTS, w);
@@ -938,7 +938,7 @@ fn doc_same_page(minor: u16) -> Job {
 
 /// A font dictionary's /FontDescriptor, /Encoding and /BaseFont numbers
 /// (0 when direct or absent).
-fn font_refs(pdf: &str, dict: usize) -> [usize; 3] {
+pub(crate) fn font_refs(pdf: &str, dict: usize) -> [usize; 3] {
     let text = object_text(pdf, dict).split_whitespace().collect::<Vec<_>>().join(" ");
     ["/FontDescriptor", "/Encoding", "/BaseFont"].map(|key| {
         text.split(&format!("{key} ")).nth(1).and_then(|rest| {

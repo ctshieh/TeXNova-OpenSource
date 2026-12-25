@@ -230,7 +230,7 @@ In every minor version, in both modes.
   an encoding file that has a byte that is not UTF-8 anywhere, also in a
   comment, all names beyond ASCII are refused.
 - Of the names in the /CharSet of an included PDF's font that a map font
-  replaces, only those of glyphs that the map font has are used and written.
+  replaces, those that would be refused in an encoding file are left out.
 - pdfTeX mode: /FontBBox, /ItalicAngle and /StemV of a program are cut to
   integers, as by pdfTeX (up to 1.6 the angle was rounded and the others
   kept their decimals). /StemV is the last /StdVW that starts a line, and

@@ -456,12 +456,11 @@ impl EpdfFonts {
                 return Err(super::image::font_error("damaged Type 1 font file", &font, objects));
             }
             let subset = glyphs.zip(program).map(|(glyphs, program)| {
-                // The included PDF's /CharSet can have any text: only names of
-                // glyphs that the program has go out.
-                let known = program.glyph_names();
+                // The included PDF's /CharSet can have any text: only names
+                // that need no escape go out. As in pdfTeX one that the
+                // program lacks counts for the tag and is listed.
                 let names: Vec<String> = glyphs
                     .into_iter()
-                    .filter(|name| known.contains(name.as_slice()))
                     .filter_map(|name| String::from_utf8(name).ok())
                     .filter(|name| super::type1::valid_glyph_name(name))
                     .collect();

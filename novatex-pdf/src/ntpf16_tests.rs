@@ -1547,12 +1547,9 @@ fn a_glyphs_name_can_be_beyond_ascii() {
     }
 }
 
-/// An included PDF whose font CMR10 has this /CharSet, with this /MediaBox;
-/// the map's CMR10 is the made-up program with an A.
-fn replaced_font_job(charset: &str, media_box: &str) -> Job {
-    let (clear, private) = made_up_program();
-    let zeros = [&b"0".repeat(512)[..], b"\rcleartomark\r"].concat();
-    let picture = crate::image_tests::pdf(&[
+/// A PDF whose font CMR10 has this /CharSet, with this /MediaBox.
+fn picture_with_a_font(charset: &str, media_box: &str) -> Vec<u8> {
+    crate::image_tests::pdf(&[
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
         format!("<< /Type /Page /Parent 2 0 R /MediaBox [{media_box}] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>").into_bytes(),
@@ -1560,10 +1557,22 @@ fn replaced_font_job(charset: &str, media_box: &str) -> Job {
         b"<< /Type /Font /Subtype /Type1 /BaseFont /CMR10 /FontDescriptor 6 0 R >>".to_vec(),
         format!("<< /Type /FontDescriptor /FontName /CMR10 /CharSet ({charset}) /FontFile 7 0 R >>").into_bytes(),
         crate::image_tests::stream("", b"%!"),
-    ]);
+    ])
+}
+
+/// The made-up program under this /FontName.
+fn program_named(name: &str) -> Vec<u8> {
+    let (clear, private) = made_up_program();
+    let at = clear.windows(7).position(|part| part == b"/MadeUp").unwrap();
+    let clear = [&clear[..at], b"/", name.as_bytes(), &clear[at + 7..]].concat();
+    pfb(&[(1, &clear), (2, &eexec(&private, 55665)), (1, &[&b"0".repeat(512)[..], b"\rcleartomark\r"].concat())])
+}
+
+/// That PDF as a picture; the map's CMR10 is the made-up program with an A.
+fn replaced_font_job(charset: &str, media_box: &str) -> Job {
     let mut job = Job::new(2);
     job.settings(Settings::default());
-    job.blob(1, &pfb(&[(1, &clear), (2, &eexec(&private, 55665)), (1, &zeros)])).blob(3, &picture);
+    job.blob(1, &program_named("MadeUp")).blob(3, &picture_with_a_font(charset, media_box));
     crate::ntpf_tests::included(&mut job, 1, 3, &["CMR10"], Some(&[]), None);
     let mut marks = Marks::default();
     marks.image(0, 10 * PT, 1, 6_578_176, 6_578_176);
@@ -1575,13 +1584,43 @@ fn replaced_font_job(charset: &str, media_box: &str) -> Job {
 /// them ended the string, and more keys could follow.
 #[test]
 fn a_pictures_charset_cannot_write_keys() {
-    let plain = text(replaced_font_job("/A", "0 0 100 100").pdf());
+    let written = |charset: &str| text(replaced_font_job(charset, "0 0 100 100").pdf());
+    let plain = written("/A");
     assert!(plain.contains("/CharSet (/A)\n"), "{plain}");
-    for charset in ["/A/B\\)/Evil 1 /Z\\(", "/A/B/Evil#20x", "/A/A\\)", "/A/\\\\", "/A/\\201", "/A/A B", "/A/>>"] {
-        assert_eq!(text(replaced_font_job(charset, "0 0 100 100").pdf()), plain, "{charset}");
+    // The last begins with a blank, no name for pdfTeX either.
+    for charset in ["/A/B\\)", "/A/B\\)/Z\\(", "/A/B#20x", "/A/\\\\", "/A/\\201", "/A/B C", "/A/>>", " /A"] {
+        assert_eq!(written(charset), plain, "{charset}");
     }
-    let none = text(replaced_font_job("/A\\)/Evil 1 /Z\\(", "0 0 100 100").pdf());
+    let none = written("/A\\)/Evil 1 /Z\\(");
     assert!(none.contains("/CharSet ()\n") && !none.contains("Evil"), "{none}");
+    // pdfTeX lists a glyph that the map font lacks.
+    assert!(written("/A/Foo").contains("/CharSet (/A/Foo)\n"));
+}
+
+/// A font of the document that shares a replaced font's descriptor has its
+/// /FontName, escaped the same way.
+#[test]
+fn a_shared_font_name_is_escaped() {
+    for (name, escaped) in [("MadeUp", "MadeUp"), ("C>>/E", "C#3E#3E#2FE"), ("C()#2", "C#28#29#232")] {
+        let mut job = Job::new(3);
+        job.settings(Settings { numbering: Some((15, None)), ..Settings::default() });
+        job.blob(1, &program_named(name)).blob(2, &program_named("MadeUp")).blob(3, &picture_with_a_font("/A", "0 0 100 100"));
+        job.font(7, &plain_font(5 * PT), &[6, 7]);
+        job.type1(7, 2, None, None, false, &crate::ntpf_tests::type1_file("made.pfb"));
+        crate::ntpf_tests::font_file_objects(&mut job, "made.pfb", 9, 14);
+        crate::ntpf_tests::included(&mut job, 1, 3, &["CMR10"], Some(&[]), Some(&[[5, 11, 10, 9, 14]]));
+        for number in [2, 8, 12, 13, 15] {
+            crate::ntpf_tests::probe(&mut job, number);
+        }
+        job.page_object(4, 1);
+        let mut marks = Marks::default();
+        marks.glyph(0, 10 * PT, 7, b'A').image(0, 10 * PT, 1, 6_578_176, 6_578_176);
+        job.page(0, &marks, Some((3, 5, Some(7)))).render(0, 0, 1);
+        let pdf = text(job.pdf());
+        let ends = |key: &str| pdf.matches(key).count();
+        assert_eq!(crate::ntpf_tests::font_refs(&pdf, 6)[0], 9, "{pdf}");
+        assert_eq!([ends(&format!("+{escaped} /FontDescriptor 9 0 R")), ends(&format!("+{escaped}\n/Flags"))], [1, 1], "{pdf}");
+    }
 }
 
 /// A side of the box that is no finite number was written as `inf`.
