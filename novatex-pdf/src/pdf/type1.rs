@@ -816,7 +816,7 @@ fn valid_name(value: &str) -> bool {
 
 /// A glyph's name can have letters beyond ASCII, too, which pdfTeX writes as
 /// they are: Gudea-Italic has a glyph `C\u{92}rculo0`.
-fn valid_glyph_name(value: &str) -> bool {
+pub(super) fn valid_glyph_name(value: &str) -> bool {
     !value.is_empty() && value.split(|c: char| !c.is_ascii()).all(|part| part.is_empty() || valid_name(part))
 }
 

@@ -865,7 +865,7 @@ fn probe(job: &mut Job, number: u32) {
 /// OBJECT 3 of page 1 of `blob`, CMR10 and CMBX10 found in the map as
 /// cmr10.pfb (blob 1) and cmbx10.pfb (blob 2); `numbers` its 1.1 list,
 /// `fonts` (1.3) its replaced fonts' numbers.
-fn included(job: &mut Job, number: u32, blob: u32, names: &[&str], numbers: Option<&[u32]>, fonts: Option<&[[u32; 5]]>) {
+pub(crate) fn included(job: &mut Job, number: u32, blob: u32, names: &[&str], numbers: Option<&[u32]>, fonts: Option<&[[u32; 5]]>) {
     let mut w = Writer::default();
     let size = 6_578_176; // 100bp
     w.u32(number).u8(3).bytes(b"").u32(number).u32(size).u32(size).u32(0);

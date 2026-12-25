@@ -310,7 +310,7 @@ pub(crate) struct EpdfFonts {
     /// The glyphs marked in each descriptor's font, None once one use
     /// had no /CharSet; in `descriptors` order.
     glyphs: Vec<Option<std::collections::BTreeSet<Vec<u8>>>>,
-    /// NTPF 1.3: each written descriptor's /FontName, by its number, for
+    /// NTPF 1.3: each written descriptor's /FontName as written, by its number, for
     /// the document's fonts that share it.
     pub(crate) font_names: std::collections::HashMap<usize, Vec<u8>>,
 }
@@ -456,7 +456,15 @@ impl EpdfFonts {
                 return Err(super::image::font_error("damaged Type 1 font file", &font, objects));
             }
             let subset = glyphs.zip(program).map(|(glyphs, program)| {
-                let names: Vec<String> = glyphs.iter().filter_map(|name| String::from_utf8(name.clone()).ok()).collect();
+                // The included PDF's /CharSet can have any text: only names of
+                // glyphs that the program has go out.
+                let known = program.glyph_names();
+                let names: Vec<String> = glyphs
+                    .into_iter()
+                    .filter(|name| known.contains(name.as_slice()))
+                    .filter_map(|name| String::from_utf8(name).ok())
+                    .filter(|name| super::type1::valid_glyph_name(name))
+                    .collect();
                 let shown: std::collections::BTreeSet<&str> =
                     names.iter().map(String::as_str).filter(|name| *name != ".notdef").collect();
                 let builtin = builtin_encoding(&font.program);
@@ -486,9 +494,9 @@ impl EpdfFonts {
                     (font.ps_name.clone(), String::new())
                 }
             };
-            self.font_names.insert(fd, ps_name_bytes.clone());
             let mut ps_name = Vec::new();
             reader::write_name(&ps_name_bytes, &mut ps_name);
+            self.font_names.insert(fd, ps_name[1..].to_vec());
             pdf.object_bytes(name, &ps_name)?;
             let mut text = b"<<\n/Type /FontDescriptor\n/FontName ".to_vec();
             text.extend_from_slice(&ps_name);

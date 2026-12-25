@@ -1094,6 +1094,10 @@ fn write_pdf_page(
     }
     let rect = page_rect(page, included.page_box);
     let real = |value: f64| -> String {
+        // A number of hundreds of digits in the file.
+        if !value.is_finite() {
+            return "0".to_owned();
+        }
         let text = format!("{value:.8}");
         let text = text.trim_end_matches('0').trim_end_matches('.');
         if text == "-0" { "0".to_owned() } else { text.to_owned() }

@@ -1547,6 +1547,50 @@ fn a_glyphs_name_can_be_beyond_ascii() {
     }
 }
 
+/// An included PDF whose font CMR10 has this /CharSet, with this /MediaBox;
+/// the map's CMR10 is the made-up program with an A.
+fn replaced_font_job(charset: &str, media_box: &str) -> Job {
+    let (clear, private) = made_up_program();
+    let zeros = [&b"0".repeat(512)[..], b"\rcleartomark\r"].concat();
+    let picture = crate::image_tests::pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [{media_box}] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>").into_bytes(),
+        crate::image_tests::stream("", b"BT /F1 10 Tf (A) Tj ET"),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /CMR10 /FontDescriptor 6 0 R >>".to_vec(),
+        format!("<< /Type /FontDescriptor /FontName /CMR10 /CharSet ({charset}) /FontFile 7 0 R >>").into_bytes(),
+        crate::image_tests::stream("", b"%!"),
+    ]);
+    let mut job = Job::new(2);
+    job.settings(Settings::default());
+    job.blob(1, &pfb(&[(1, &clear), (2, &eexec(&private, 55665)), (1, &zeros)])).blob(3, &picture);
+    crate::ntpf_tests::included(&mut job, 1, 3, &["CMR10"], Some(&[]), None);
+    let mut marks = Marks::default();
+    marks.image(0, 10 * PT, 1, 6_578_176, 6_578_176);
+    job.page(0, &marks, None).render(0, 0, 1);
+    job
+}
+
+/// The names in a picture's /CharSet were written as they came: a `)` among
+/// them ended the string, and more keys could follow.
+#[test]
+fn a_pictures_charset_cannot_write_keys() {
+    let plain = text(replaced_font_job("/A", "0 0 100 100").pdf());
+    assert!(plain.contains("/CharSet (/A)\n"), "{plain}");
+    for charset in ["/A/B\\)/Evil 1 /Z\\(", "/A/B/Evil#20x", "/A/A\\)", "/A/\\\\", "/A/\\201", "/A/A B", "/A/>>"] {
+        assert_eq!(text(replaced_font_job(charset, "0 0 100 100").pdf()), plain, "{charset}");
+    }
+    let none = text(replaced_font_job("/A\\)/Evil 1 /Z\\(", "0 0 100 100").pdf());
+    assert!(none.contains("/CharSet ()\n") && !none.contains("Evil"), "{none}");
+}
+
+/// A side of the box that is no finite number was written as `inf`.
+#[test]
+fn a_pictures_box_has_numbers() {
+    let pdf = text(replaced_font_job("/A", &format!("0 0 1{} 100", "0".repeat(400))).pdf());
+    assert!(pdf.contains("/BBox [0 0 0 100]"), "{pdf}");
+}
+
 /// Letters would be missing, or the whole job fail for one font.
 #[test]
 fn a_program_cut_short_is_named() {

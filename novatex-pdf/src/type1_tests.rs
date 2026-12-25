@@ -4,7 +4,7 @@
 //!     NOVATEX_TYPE1_FONTS=/usr/local/texlive/2026/texmf-dist \
 //!         cargo test --release every_type1_font -- --include-ignored --nocapture
 //!
-//! (More folders: with a colon. About an hour for the 9187 files of TeX Live
+//! (More folders: with a colon. About an hour for the 8137 files of TeX Live
 //! 2026.) Each file is embedded three ways: a subset by an encoding file of
 //! its glyphs, a subset by its own encoding, and whole. The program, the
 //! encoding, the widths and the descriptor have to be pdfTeX's.
@@ -168,6 +168,13 @@ fn is_type1(file: &Path) -> bool {
     data.starts_with(&[0x80, 1]) || data.starts_with(b"%!")
 }
 
+/// Whether a file that is left out is a text with nothing of a Type 1 font.
+fn is_other_text(file: &Path) -> bool {
+    let data = std::fs::read(file).unwrap();
+    let text = data.iter().all(|byte| byte.is_ascii_graphic() || byte.is_ascii_whitespace());
+    text && [&b"%!"[..], b"FontName", b"eexec"].iter().all(|mark| find(&data, mark, 0).is_none())
+}
+
 fn compare(dir: &Path, file: &Path) -> Vec<String> {
     let data = std::fs::read(file).unwrap();
     let Some((glyphs, codes)) = names(&data) else { return vec!["no glyphs found".to_owned()] };
@@ -243,6 +250,8 @@ fn every_type1_font_as_pdftex() {
     files.sort();
     let (files, others): (Vec<_>, Vec<_>) = files.into_iter().partition(|file| is_type1(file));
     println!("{} files left out, which are not Type 1 fonts: {others:?}", others.len());
+    let doubtful: Vec<_> = others.iter().filter(|file| !is_other_text(file)).collect();
+    assert!(doubtful.is_empty(), "not a font's beginning, but no other text: {doubtful:?}");
     assert!(!files.is_empty(), "no font files in {dirs}");
     let next = std::sync::atomic::AtomicUsize::new(0);
     let bad = std::sync::Mutex::new(Vec::new());
