@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! NTPF 1.8: the compress level and the PDF version of SETTINGS.
+
+use crate::image_tests::{page_file, stream};
+use crate::ntpf16_tests::{bitmap_blob, error, fuzz, plain_font, send_bitmaps};
+use crate::ntpf17_tests::{fake_space, objects, send_form, FormObject};
+use crate::ntpf_tests::{image14, md5_hex, need, stream_object, tfm, Job, Marks, Settings, PT};
+use crate::pdf::inflate::inflate_zlib;
+use crate::server::{Server, Step};
+use crate::wire::{self, Writer};
+
+/// SETTINGS of a job of `minor`, with 1.8's fields if it has them.
+fn settings(job: &mut Job, minor: u16, format: [u8; 3], settings: Settings<'_>) {
+    job.settings(settings);
+    let payload = &mut job.messages.last_mut().unwrap().1;
+    // No numbers, no ID; no banner, no producer.
+    payload.extend_from_slice(&[0; 5]);
+    payload.extend_from_slice(&[0; 5]);
+    if minor >= 8 {
+        payload.extend_from_slice(&format);
+    }
+}
+
+fn settings_at(job: &Job) -> usize {
+    job.messages.iter().position(|(kind, _)| *kind == wire::SETTINGS).unwrap()
+}
+
+const RAW: &[u8] = b"<x>the job's own data</x><x>the job's own data</x><x>the job's own data</x>";
+const HEX: &[u8] = b"41414141414141414141414141414141414141414141414141414141414141414141414141414141>";
+
+fn send_stream(job: &mut Job, number: u32, data: &[u8], attr: &[u8]) {
+    let mut w = Writer::default();
+    w.u32(number).u8(1).u8(1).bytes(data).u8(1).bytes(attr);
+    job.send(wire::OBJECT, w);
+}
+
+/// A PDF page as picture `number`.
+fn send_page(job: &mut Job, number: u32, file: &[u8]) {
+    job.blob(100 + number, file);
+    image14(job, number, 100 + number, "./a.pdf", &[], 0, 0);
+    // 1.5's fields.
+    job.messages.last_mut().unwrap().1.extend_from_slice(&[0, 0]);
+}
+
+/// Two raw streams, three forms (the second one's text has a filter's
+/// name), two included pages (contents in one stream and in an array), a
+/// bitmap font and a fake space, on two pages.
+fn mixed_job(minor: u16, format: [u8; 3]) -> Job {
+    let mut job = Job::new(minor);
+    settings(&mut job, minor, format, Settings::default());
+    send_stream(&mut job, 1, RAW, b"/Type /Metadata");
+    send_stream(&mut job, 2, HEX, b"/Filter /ASCIIHexDecode");
+    let mut inner = Marks::default();
+    for index in 0..30 {
+        inner.rule(index * PT, 0, PT / 2, PT);
+    }
+    send_form(&mut job, 3, &FormObject { index: 1, ..FormObject::default() }, &inner);
+    send_form(&mut job, 4, &FormObject { index: 2, attr: b"/Filter []", ..FormObject::default() }, &inner);
+    let mut short = Marks::default();
+    short.rule(0, 0, PT, PT);
+    send_form(&mut job, 5, &FormObject { index: 3, ..FormObject::default() }, &short);
+    let content = "q 1 0 0 rg 1 1 3 3 re f Q\n".repeat(8);
+    send_page(&mut job, 6, &page_file(stream("", content.as_bytes()), 3));
+    let one = String::from_utf8_lossy(&page_file(stream("", content.as_bytes()), 1)).replace("[4 0 R ]", " 4 0 R  ").into_bytes();
+    send_page(&mut job, 7, &one);
+    let font = plain_font(5 * PT);
+    job.font(1, &font, &[0, 41]).blob(2, &bitmap_blob(&[(b'A', 64, 40, 1, 40, vec![true; 64 * 40]), (b'B', 0, 0, 0, 0, Vec::new()), (b'C', 1, 1, -3, -4, vec![true])]));
+    send_bitmaps(&mut job, 1, 600, 2);
+    for page in 0..2 {
+        let mut marks = Marks::default();
+        for line in 0..20 {
+            marks.text(0, line * 5 * PT, 1, &font, b"ABCABCAACBAB");
+        }
+        fake_space(&mut marks, 90 * PT, 95 * PT);
+        for (form, inner) in [(3, &inner), (4, &inner), (5, &short)] {
+            marks.form(0, 50 * PT, form, inner);
+        }
+        marks.image(0, 60 * PT, 6, 10 * PT, 10 * PT).image(20 * PT, 60 * PT, 7, 10 * PT, 10 * PT);
+        job.page(page, &marks, None);
+    }
+    job
+}
+
+fn mixed(minor: u16, format: [u8; 3]) -> Vec<u8> {
+    let mut job = mixed_job(minor, format);
+    job.render(0, 0, 2);
+    job.record(&format!("mixed-{minor}-{}-{}{}", format[0], format[1], format[2]));
+    job.pdf()
+}
+
+/// `pdf` from its first object to its cross-reference table, with every
+/// /FlateDecode stream unpacked: what no compress level changes. The
+/// lengths written are checked and left out.
+fn plain(pdf: &[u8]) -> Vec<u8> {
+    let find = |from: usize, needle: &[u8]| pdf[from..].windows(needle.len()).position(|w| w == needle).map(|at| from + at);
+    let mut out = Vec::new();
+    let mut from = find(0, b"\n1 0 obj").unwrap();
+    while let Some(start) = find(from, b">>\nstream\n") {
+        let head = String::from_utf8_lossy(&pdf[from..start]).into_owned();
+        let (before, length) = head.rsplit_once("/Length ").unwrap();
+        let data = &pdf[start + 10..][..length.trim().parse().unwrap()];
+        from = start + 10 + data.len();
+        assert!(pdf[from..].starts_with(b"\nendstream\nendobj\n"));
+        let filter = ["/Filter /FlateDecode ", "/Filter /FlateDecode\n"].iter().find(|filter| before.ends_with(**filter));
+        out.extend_from_slice(before.strip_suffix(*filter.unwrap_or(&"")).unwrap().as_bytes());
+        match filter {
+            Some(_) => out.extend(inflate_zlib(data, false, 1 << 26).unwrap()),
+            None => out.extend_from_slice(data),
+        }
+    }
+    out.extend_from_slice(&pdf[from..find(from, b"\nxref\n").unwrap()]);
+    out
+}
+
+/// The cross-reference table names the place of each object.
+fn check_table(pdf: &[u8]) {
+    let text: String = pdf.iter().map(|&byte| char::from(byte & 0x7f)).collect();
+    let table = text.rfind("\nxref\n").unwrap() + 1;
+    assert!(text.ends_with(&format!("startxref\n{table}\n%%EOF\n")));
+    for (number, line) in text[table..].lines().skip(2).take_while(|line| line.ends_with(' ')).enumerate().skip(1) {
+        let offset: usize = line[..10].parse().unwrap();
+        assert!(line.contains(" f ") || text[offset..].starts_with(&format!("{number} 0 obj\n")), "{number}");
+    }
+}
+
+fn flate(pdf: &[u8]) -> usize {
+    pdf.windows(12).filter(|w| *w == b"/FlateDecode").count()
+}
+
+#[test]
+fn a_level_compresses_what_the_backend_makes() {
+    let none = mixed(8, [0, 1, 5]);
+    assert_eq!(flate(&none), 0);
+    check_table(&none);
+    for level in 1..=9 {
+        let pdf = mixed(8, [level, 1, 5]);
+        check_table(&pdf);
+        assert!(pdf.len() < none.len() * 3 / 4, "{level}: {} of {}", pdf.len(), none.len());
+        assert!(plain(&pdf) == plain(&none), "level {level}");
+        let all = objects(&pdf);
+        let packed = |found: &dyn Fn(&str, &str) -> bool| {
+            let found: Vec<bool> = all.values().filter(|(text, data)| found(text, data)).map(|(text, _)| text.contains("/Filter /FlateDecode")).collect();
+            assert!(!found.is_empty());
+            found
+        };
+        // The pages, the long form, the joined contents, a character, the
+        // space font's /ToUnicode.
+        assert_eq!(packed(&|_, data| data.contains("/Fm1 Do")), [true, true]);
+        assert_eq!(packed(&|text, _| text.contains("/Form") && text.contains("[0 0 39.851 12.951]")), [true, false, false]);
+        assert_eq!(packed(&|_, data| data.matches("1 1 3 3 re").count() == 24), [true]);
+        assert_eq!(packed(&|_, data| data.contains("begincmap")), [true]);
+        assert_eq!(packed(&|_, data| data.contains("/W 64")), [true]);
+        assert_eq!(packed(&|_, data| data.contains("/W 1\n")), [false]);
+        // Copied, or too short.
+        assert_eq!(packed(&|_, data| data.matches("1 1 3 3 re").count() == 8), [false]);
+        assert_eq!(packed(&|_, data| data == "333 0 0 0 0 0 d1\nendstream\n"), [false]);
+    }
+}
+
+/// \pdfobj stream: as sent, whatever the level.
+#[test]
+fn raw_streams_stay_as_sent() {
+    for level in [0, 9] {
+        let pdf = mixed(8, [level, 1, 7]);
+        assert_eq!(stream_object(&pdf, 1), ("<< /Type /Metadata /Length 72 >>\n".to_owned().replace("72", &RAW.len().to_string()), RAW.to_vec()));
+        assert_eq!(stream_object(&pdf, 2), (format!("<< /Filter /ASCIIHexDecode /Length {} >>\n", HEX.len()), HEX.to_vec()));
+        // Nor a second filter for a form with one.
+        assert_eq!(stream_object(&pdf, 4).0.matches("/Filter").count(), 1);
+        // No stream has two.
+        assert!(objects(&pdf).values().all(|(text, _)| text.matches("/Filter").count() <= 1));
+    }
+}
+
+#[test]
+fn the_header_is_the_jobs_version() {
+    let base = mixed(8, [9, 1, 5]);
+    for (version, text) in [([1, 4], "1.4"), ([1, 7], "1.7"), ([2, 0], "2.0"), ([1, 0], "1.0"), ([9, 9], "9.9")] {
+        let pdf = mixed(8, [9, version[0], version[1]]);
+        assert!(pdf.starts_with(format!("%PDF-{text}\n%\u{0}").trim_end_matches('\u{0}').as_bytes()));
+        assert!(pdf[8..] == base[8..], "{text}");
+    }
+}
+
+/// Jobs of 1.7: the bytes of the 1.7 backend, and nothing read of 1.8.
+#[test]
+fn a_job_of_1_7_is_as_before() {
+    let pdf = mixed(7, [0; 3]);
+    assert!(pdf.starts_with(b"%PDF-1.5\n"));
+    assert_eq!(md5_hex(&pdf), "7901e92c7a38d84f90e67c978ddbc3b7");
+    // Its Type 3 characters were compressed at every level.
+    assert!(flate(&pdf) > 0);
+    let mut job = mixed_job(7, [0; 3]);
+    let at = settings_at(&job);
+    job.messages[at].1.extend_from_slice(&[10, 0, 99]);
+    job.render(0, 0, 2);
+    assert!(job.pdf() == pdf);
+}
+
+#[test]
+fn values_out_of_range_are_errors() {
+    for xetex in [false, true] {
+        let run = |format: [u8; 3]| {
+            let mut job = mixed_job(8, format);
+            let at = settings_at(&job);
+            job.messages[at].1[0] = u8::from(xetex);
+            job.render(0, 0, 2);
+            job
+        };
+        for format in [[10, 1, 5], [255, 1, 5], [0, 0, 5], [0, 10, 0], [0, 1, 10], [9, 255, 255]] {
+            assert_eq!(error(&run(format)).0, 14, "{format:?}");
+        }
+        for format in [[0, 1, 0], [9, 9, 9]] {
+            assert!(run(format).run().pop().unwrap().is_ok(), "{format:?}");
+        }
+    }
+}
+
+/// Each of 1.8's fields, and 1.1's and 1.4's before them, is required.
+#[test]
+fn a_truncated_settings_is_an_error() {
+    let whole = mixed_job(8, [9, 1, 7]);
+    let at = settings_at(&whole);
+    for missing in 1..=13 {
+        let mut job = mixed_job(8, [9, 1, 7]);
+        let length = whole.messages[at].1.len();
+        job.messages[at].1.truncate(length - missing);
+        job.render(0, 0, 2);
+        assert_eq!(error(&job).0, 14, "{missing}");
+    }
+}
+
+/// XeTeX mode writes the same file whatever the fields are.
+#[test]
+fn xetex_mode_ignores_the_fields() {
+    let run = |minor, format| {
+        let mut job = Job::new(minor);
+        settings(&mut job, minor, format, Settings::default());
+        let at = settings_at(&job);
+        job.messages[at].1[0] = 1;
+        send_stream(&mut job, 1, RAW, b"/Type /Metadata");
+        let mut marks = Marks::default();
+        for line in 0..20 {
+            marks.rule(0, line * 5 * PT, 90 * PT, PT);
+        }
+        job.page(0, &marks, None);
+        job.render(0, 0, 1).render(1, 0, 1);
+        job.run().into_iter().map(Result::unwrap).collect::<Vec<_>>()
+    };
+    let before = run(7, [0; 3]);
+    assert!(before[0].starts_with(b"%PDF-1.7\n"));
+    for format in [[0, 1, 4], [9, 2, 0]] {
+        assert!(run(8, format) == before);
+    }
+}
+
+/// Mode 1 and a range of a preview follow the fields too.
+#[test]
+fn other_renders_follow_the_fields() {
+    let run = |level| {
+        let mut job = mixed_job(8, [level, 2, 0]);
+        let mut w = Writer::default();
+        w.u8(0).u32(1).u32(2).u8(0).u8(1);
+        job.send(wire::RENDER, w);
+        job.render(1, 0, 2);
+        job.run().into_iter().map(|pdf| pdf.unwrap()).collect::<Vec<_>>()
+    };
+    for (none, best) in run(0).iter().zip(&run(9)) {
+        assert!(none.starts_with(b"%PDF-2.0\n") && best.starts_with(b"%PDF-2.0\n"));
+        assert_eq!(flate(none), 0);
+        assert!(flate(best) > 0 && plain(best) == plain(none));
+    }
+}
+
+/// What earlier renders compressed is used again, for its data and level
+/// only: a server's later renders are those of a new one.
+#[test]
+fn kept_streams_change_nothing() {
+    let mut server = Server::new();
+    let mut render = |mut job: Job| {
+        job.render(0, 0, 2);
+        let mut last = None;
+        for (kind, payload) in job.messages {
+            if let Step::Reply(wire::DONE, reply) = server.handle(kind, payload) {
+                last = Some(reply[5..][..u32::from_le_bytes(reply[1..5].try_into().unwrap()) as usize].to_vec());
+            }
+        }
+        last.unwrap()
+    };
+    for level in [9, 9, 1, 0, 1] {
+        assert!(render(mixed_job(8, [level, 1, 5])) == mixed(8, [level, 1, 5]), "{level}");
+        assert!(render(mixed_job(7, [0; 3])) == mixed(7, [0; 3]));
+    }
+}
+
+/// The ceiling is for the bytes written.
+#[test]
+fn the_ceiling_counts_compressed_bytes() {
+    let mut job = mixed_job(8, [9, 1, 5]);
+    job.render(0, 0, 2);
+    let pdf = job.pdf();
+    let run = |most: usize| job.run_on(Server::with_max_pdf(Some(most as u64))).pop().unwrap();
+    assert!(run(pdf.len()) == Ok(pdf.clone()));
+    for most in [pdf.len() - 1, pdf.len() / 2, 100, 1] {
+        assert_eq!(run(most), Err((6, Vec::new())), "{most}");
+    }
+}
+
+#[test]
+fn damaged_jobs_do_not_panic() {
+    let mut job = mixed_job(8, [9, 2, 0]);
+    job.render(0, 0, 2);
+    fuzz(&job, 600);
+}
+
+/// cmr10 through the map with \pdfgentounicode: programs as before at
+/// every level, /ToUnicode by the level.
+#[test]
+#[ignore = "needs TeX Live"]
+fn tounicode_follows_the_level_and_fonts_do_not() {
+    let r10 = tfm("cmr10", None);
+    let run = |minor, level| {
+        let mut job = Job::new(minor);
+        job.blob(1, &need("cmr10.pfb"));
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = (b'A'..=b'Z').map(|code| (vec![code], format!("{code:04X}").into_bytes())).collect();
+        settings(&mut job, minor, [level, 1, 5], Settings { gen_to_unicode: true, glyph_unicode: &pairs, ..Settings::default() });
+        job.font(1, &r10, &[0, 1]);
+        job.type1(1, 1, None, Some("cmr10"), false, b"\0\0");
+        let mut marks = Marks::default();
+        for line in 1..9 {
+            marks.text(0, line * 10 * PT, 1, &r10, b"HAMBURG");
+        }
+        job.page(0, &marks, None);
+        job.render(0, 0, 1).render(1, 0, 1);
+        job.record(&format!("tounicode-{minor}-{level}"));
+        job.run().into_iter().map(Result::unwrap).collect::<Vec<_>>()
+    };
+    let (old, none, best) = (run(7, 0), run(8, 0), run(8, 9));
+    // Level 0 at 1.5 is what 1.7 wrote, but for Type 3 characters.
+    assert!(old == none);
+    for (none, best) in none.iter().zip(&best) {
+        assert_eq!(flate(none), 1);
+        assert!(plain(none) == plain(best));
+    }
+    assert_eq!(flate(&best[0]), 3);
+    let program = |pdf: &[u8]| {
+        let number = *objects(pdf).iter().find(|(_, (text, _))| text.contains("/Length1")).unwrap().0;
+        stream_object(pdf, number)
+    };
+    assert!(program(&none[0]) == program(&best[0]));
+}
+
+/// Timing (not a check): RENDER of whole jobs of 4 and 320 pages and of
+/// one page, at levels 0, 1, 6 and 9.
+/// `cargo test --release -- --ignored level_cost --nocapture`
+#[test]
+#[ignore = "needs TeX Live; a timing"]
+fn level_cost() {
+    let r10 = tfm("cmr10", None);
+    let mut state = 1u32;
+    let mut random = |below: u32| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 8) % below
+    };
+    let letters = b"eeeeeeeeeeeetttttttttaaaaaaaaooooooooiiiiiiinnnnnnnsssssshhhhhhrrrrrrddddllllcccuuummmwwffggyyppbbvk";
+    let words: Vec<Vec<u8>> = (0..3000).map(|_| (0..2 + random(9)).map(|_| letters[random(100) as usize]).collect()).collect();
+    for count in [4u32, 320] {
+        let pages: Vec<Marks> = (0..count)
+            .map(|_| {
+                let mut marks = Marks::default();
+                for line in 1..46 {
+                    let (mut h, gap) = (0, 3 * PT + random(PT as u32) as i32);
+                    while h < 330 * PT {
+                        h = marks.text(h, 12 * line * PT, 1, &r10, &words[random(3000) as usize]) + gap;
+                    }
+                }
+                marks
+            })
+            .collect();
+        for level in [0, 1, 6, 9] {
+            let mut job = Job::new(8);
+            job.blob(1, &need("cmr10.pfb"));
+            settings(&mut job, 8, [level, 1, 5], Settings::default());
+            job.font(1, &r10, &[0, 1]);
+            job.type1(1, 1, None, Some("cmr10"), false, b"\0\0");
+            for (index, marks) in pages.iter().enumerate() {
+                job.page(index as u32, marks, None);
+            }
+            job.render(0, 0, count).record(&format!("text-{count}-{level}"));
+            job.messages.pop();
+            let mut server = Server::new();
+            for (kind, payload) in &job.messages {
+                server.handle(*kind, payload.clone());
+            }
+            for (first, end) in [(2, 3), (0, count)] {
+                let mut render = Writer::default();
+                render.u8(0).u32(first).u32(end).u8(0).u8(u8::from(first > 0));
+                let (mut first_time, mut best, mut size) = (None, f64::MAX, 0);
+                for _ in 0..9 {
+                    let start = std::time::Instant::now();
+                    match server.handle(wire::RENDER, render.out.clone()) {
+                        Step::Reply(wire::DONE, reply) => size = reply.len(),
+                        _ => panic!("no PDF"),
+                    }
+                    let time = start.elapsed().as_secs_f64() * 1000.0;
+                    first_time.get_or_insert(time);
+                    best = best.min(time);
+                }
+                eprintln!("{count} pages, {first}..{end}, level {level}: {:.2} ms, again {best:.2} ms, {size} bytes", first_time.unwrap());
+            }
+        }
+    }
+}

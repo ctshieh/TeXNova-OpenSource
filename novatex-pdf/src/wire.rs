@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 
 pub const MAGIC: &[u8; 4] = b"NTPF";
 pub const MAJOR: u16 = 1;
-pub const MINOR: u16 = 7;
+pub const MINOR: u16 = 8;
 
 // Engine → backend.
 pub const HELLO: u8 = 0x01;

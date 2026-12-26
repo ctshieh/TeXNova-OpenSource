@@ -321,7 +321,7 @@ fn a_program_with_standard_encoding_as_pdftex() {
 }
 
 /// Code, width, height, left, top and pixels.
-type Bitmap = (u8, usize, usize, i32, i32, Vec<bool>);
+pub(crate) type Bitmap = (u8, usize, usize, i32, i32, Vec<bool>);
 
 /// A PK file's characters (pktype.web's format).
 fn glyphs_of_pk(pk: &[u8]) -> Vec<Bitmap> {
@@ -427,7 +427,7 @@ fn glyphs_of_pk(pk: &[u8]) -> Vec<Bitmap> {
 }
 
 /// BITMAP_FONT's blob.
-fn bitmap_blob(glyphs: &[Bitmap]) -> Vec<u8> {
+pub(crate) fn bitmap_blob(glyphs: &[Bitmap]) -> Vec<u8> {
     let mut w = Writer::default();
     w.u32(glyphs.len() as u32);
     for (code, width, height, left, top, pixels) in glyphs {
@@ -441,7 +441,7 @@ fn bitmap_blob(glyphs: &[Bitmap]) -> Vec<u8> {
     w.out
 }
 
-fn send_bitmaps(job: &mut Job, font: u32, dpi: u32, blob: u32) {
+pub(crate) fn send_bitmaps(job: &mut Job, font: u32, dpi: u32, blob: u32) {
     let mut w = Writer::default();
     w.u32(font).u32(dpi).u32(blob);
     job.send(wire::BITMAP_FONT, w);

@@ -20,14 +20,14 @@ fn job(minor: u16, catalog: &[u8], last: Option<u32>) -> Job {
     job
 }
 
-struct FormObject<'a> {
-    attr: &'a [u8],
-    resources: &'a [u8],
-    index: u32,
-    size: [i32; 3],
+pub(crate) struct FormObject<'a> {
+    pub(crate) attr: &'a [u8],
+    pub(crate) resources: &'a [u8],
+    pub(crate) index: u32,
+    pub(crate) size: [i32; 3],
     /// The /Resources' own number, or 0.
-    number: u32,
-    immediate: bool,
+    pub(crate) number: u32,
+    pub(crate) immediate: bool,
 }
 
 impl Default for FormObject<'_> {
@@ -37,7 +37,7 @@ impl Default for FormObject<'_> {
 }
 
 /// OBJECT 4 with its 1.3 fields.
-fn send_form(job: &mut Job, number: u32, form: &FormObject<'_>, marks: &Marks) {
+pub(crate) fn send_form(job: &mut Job, number: u32, form: &FormObject<'_>, marks: &Marks) {
     let mut w = Writer::default();
     w.u32(number).u8(4).u32(0).bytes(form.attr).bytes(form.resources).u32(form.index);
     for size in form.size {
@@ -620,7 +620,7 @@ fn spacing(marks: &mut Marks, kind: u8) {
     });
 }
 
-fn fake_space(marks: &mut Marks, h: i32, v: i32) {
+pub(crate) fn fake_space(marks: &mut Marks, h: i32, v: i32) {
     whatsit(marks, h, v, |w| {
         w.u8(8).u32(0);
     });

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::pdf::reader::Files;
 use crate::clock::JobClock;
@@ -170,6 +170,8 @@ pub struct Server {
     minor: u16,
     /// Type 1 programs parsed by earlier jobs, by their blobs' bytes.
     programs: Programs,
+    /// NTPF 1.8: streams compressed for earlier renders.
+    packed: Arc<Mutex<pdf::packed::PackedStreams>>,
     /// The most bytes of a PDF, as the caller set it.
     max_pdf: Option<u64>,
 }
@@ -619,7 +621,7 @@ impl Server {
                 // Before NTPF 1.6 this mode knew no virtual fonts.
                 let vfs = if self.minor >= 6 { tables.virtual_resources(&base_lists) } else { Vec::new() };
                 let pages = crate::vf::expand_pages(&pages, &vfs).map_err(PdfError::VirtualFont)?;
-                Ok(pdf::write_named(&pages, &type1, &unicode, settings.paper, tables.font_names())?)
+                Ok(pdf::write_named(&pages, &type1, &unicode, settings.paper, tables.font_names(), settings.format)?)
             }
             MODE_DOCUMENT => {
                 let font_attrs = self
@@ -656,6 +658,16 @@ impl Server {
                     xetex_forms,
                     immediate_forms: if xetex_forms { immediate } else { Vec::new() },
                     most,
+                    format: settings.format,
+                    packed: settings.format.map(|format| {
+                        if self.packed.is_poisoned() {
+                            self.packed = Arc::default();
+                        }
+                        if let Ok(mut packed) = self.packed.lock() {
+                            packed.start(format.level);
+                        }
+                        self.packed.clone()
+                    }),
                     shared_descriptors: tables
                         .type1
                         .iter()
@@ -746,6 +758,8 @@ struct Settings {
     numbering: Option<(usize, Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)>,
     /// NTPF 1.4: the /Producer text, also in a job that numbers nothing.
     producer: Option<Vec<u8>>,
+    /// NTPF 1.8: how the file is written, in pdfTeX mode.
+    format: Option<pdf::FileFormat>,
 }
 
 fn decode_settings(payload: &[u8], server: &Server) -> Result<Settings, Failure> {
@@ -799,7 +813,7 @@ fn decode_settings(payload: &[u8], server: &Server) -> Result<Settings, Failure>
     }
     // NTPF 1.1: the job numbers objects as pdfTeX does.
     let mut given_producer = None;
-    let numbering = if r.is_empty() {
+    let numbering = if r.is_empty() && server.minor < 8 {
         None
     } else {
         let last = r.u32()? as usize;
@@ -833,8 +847,23 @@ fn decode_settings(payload: &[u8], server: &Server) -> Result<Settings, Failure>
         given_producer.clone_from(&producer);
         (last != 0).then_some((last, id, banner, producer))
     };
+    // NTPF 1.8, read and checked in both engines; the XDV driver's rules
+    // hold in XeTeX mode.
+    let format = if server.minor >= 8 {
+        let (level, major, minor) = (r.u8()?, r.u8()?, r.u8()?);
+        if level > 9 {
+            return Err(Failure::protocol(format!("compress level {level} is not 0 to 9")));
+        }
+        if !(1..=9).contains(&major) || minor > 9 {
+            return Err(Failure::protocol(format!("PDF version {major}.{minor} is not 1.0 to 9.9")));
+        }
+        (!xetex).then_some(pdf::FileFormat { level, version: (major, minor) })
+    } else {
+        None
+    };
     Ok(Settings {
         producer: given_producer,
+        format,
         numbering,
         xetex,
         paper,

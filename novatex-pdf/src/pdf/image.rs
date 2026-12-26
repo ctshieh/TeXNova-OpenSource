@@ -1200,7 +1200,8 @@ fn write_pdf_page(
                     return Err(PdfError::Image("PDF inclusion: the page's contents unpack to too much data".to_owned()));
                 }
             }
-            pdf.raw_stream(number, &head, &body)?;
+            // Joined here, so the backend's own, as pdfTeX takes it.
+            pdf.own_raw_stream(number, head, &body)?;
         }
         _ => pdf.raw_stream(number, &head, b"")?,
     }

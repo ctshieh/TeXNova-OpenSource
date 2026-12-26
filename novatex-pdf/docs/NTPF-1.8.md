@@ -1,0 +1,42 @@
+# NTPF 1.8
+
+NTPF 1.8 is NTPF 1.7 (NTPF-1.7.md) plus the parts below. HELLO_REPLY says
+minor version 8. A job of minor version 7 or earlier has the same messages,
+replies and PDF as from a 1.7 backend.
+
+## 1. SETTINGS: how the file is written
+
+In a job of minor version 8 SETTINGS ends with three more required fields,
+after those of 1.4, in both engines:
+
+| Field | Type | Meaning |
+|---|---|---|
+| compress level | `u8` | 0 to 9: `\pdfcompresslevel`, brought into that range, as it is when the first page is shipped out |
+| major version | `u8` | the PDF version's first number, 1 to 9 |
+| minor version | `u8` | its second number, 0 to 9 |
+
+A value out of its range is ERROR 14, and so is a SETTINGS that lacks one of
+the three. The fields before them are required too: a job that numbers
+nothing sends a `last` of 0, no ID, no banner and an empty producer.
+
+- **Engine 0 (pdfTeX mode).** The file starts with `%PDF-<major>.<minor>`.
+  Nothing else in the file depends on the version.
+- With a level above 0 the streams that the backend makes itself are written
+  with /FlateDecode, each only when that makes the file shorter, its
+  `/Filter` entry included: page contents, form contents, /ToUnicode maps,
+  the contents of Type 3 characters, and the contents of an included PDF
+  page that are an array of streams, which the backend joins into one. With
+  level 0 these are written as they are. (Before 1.8 Type 3 characters were
+  compressed in every job, the others in none.) A form whose attr names a
+  /Filter or /DecodeParms is written as it is.
+- Font programs, bitmap pictures and all else of an included PDF file are
+  written as before at every level. So contents in one stream are copied
+  with the filters they have.
+- A `\pdfobj` stream is the job's own data: it is written as sent, at every
+  level, and never gets a second filter. (Packages set level 0 around such an
+  object, for example XMP metadata, and the message does not carry that.)
+- **Engine 1 (XeTeX mode).** The three fields are read and checked, and
+  otherwise ignored: the XDV driver's rules hold.
+- RENDER mode 1 and the renders of a page range follow the same rules. The
+  bytes of a PDF do not depend on earlier renders.
+- The marks, numbers, lengths of the lists and all replies are those of 1.7.

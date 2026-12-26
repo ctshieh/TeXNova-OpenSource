@@ -6,6 +6,7 @@ pub(crate) mod inflate;
 mod crypt;
 pub(crate) mod bitmap;
 mod deflate;
+pub(crate) mod packed;
 pub(crate) mod reader;
 pub(crate) mod subset;
 mod type1;
@@ -16,7 +17,7 @@ pub use xdv::gen2::set_glyph_lists;
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::io::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::expand::pdf::{ext_xn_over_d, ObjectKey, PdfObject};
 use crate::expand::PdfSettings;
@@ -201,6 +202,20 @@ pub struct Document {
     pub(crate) immediate_forms: Vec<i32>,
     /// The most bytes of the PDF the caller can take.
     pub(crate) most: Option<u64>,
+    /// NTPF 1.8, pdfTeX mode: how the file is written.
+    pub(crate) format: Option<FileFormat>,
+    /// The streams earlier renders compressed.
+    pub(crate) packed: Option<Arc<Mutex<packed::PackedStreams>>>,
+}
+
+/// NTPF 1.8: SETTINGS' last three fields. A job without them has
+/// `%PDF-1.5` and compresses only fonts and Type 3 characters.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileFormat {
+    /// \pdfcompresslevel, 0 to 9.
+    pub(crate) level: u8,
+    /// The PDF version: 1 to 9, 0 to 9.
+    pub(crate) version: (u8, u8),
 }
 
 /// NTPF 1.3: each font's resource name /F⟨n⟩ and expansion, by the
@@ -300,16 +315,17 @@ pub fn write(
     if pages.is_empty() {
         return Ok(Vec::new());
     }
-    write_named(pages, fonts, unicode, paper, None)
+    write_named(pages, fonts, unicode, paper, None, None)
 }
 
-/// As `write`, with NTPF 1.3's font names.
+/// As `write`, with NTPF 1.3's font names and 1.8's file format.
 pub(crate) fn write_named(
     pages: &[Page<'_>],
     fonts: &[Type1Font<'_>],
     unicode: &GlyphUnicode<'_>,
     paper: Paper,
     names: Option<FontNames>,
+    format: Option<FileFormat>,
 ) -> Result<Vec<u8>, PdfError> {
     if paper.width < 0 || paper.height < 0 {
         return Err(PdfError::InvalidPaperSize);
@@ -317,7 +333,7 @@ pub(crate) fn write_named(
     if pages.is_empty() {
         return Ok(Vec::new());
     }
-    let document = Document { names, ..Document::default() };
+    let document = Document { names, format, ..Document::default() };
     write_pages(pages, 0..pages.len(), fonts, unicode, &document, |_| Ok(paper), paper.derives_size(), false)
 }
 
@@ -486,7 +502,8 @@ fn write_pages(
     if let Some(page) = form_page {
         fonts_shown(page.marks(), &indices, &base, &mut needed, &mut seen_forms);
     }
-    let mut pdf = Pdf::new();
+    let mut pdf = Pdf::new(document.format);
+    pdf.packed.clone_from(&document.packed);
     pdf.most = document.most.map_or(MAX_PDF, |most| most.min(MAX_PDF));
     // The job's object numbers are pdfTeX's: objects 1..=n are its own.
     let settings = &document.settings;
@@ -638,7 +655,7 @@ fn write_pages(
         page_content(page.marks(), page_paper, page.pdf.is_some(), &indices, names, &mut resources, &mut stacks, &mut content, settings)?;
         let own = numbering.and_then(|numbering| numbering.pages.get(page_index).copied().flatten());
         let stream = own.map_or_else(|| pdf.reserve(), |own| own.contents);
-        pdf.stream(stream, "", &[&content])?;
+        pdf.own_stream(stream, &content)?;
         let mut font_resources = font_entries(&resources, names.is_some(), &base, &resource_ids)?;
         if resources.space {
             font_resources.push_str(&stacks.space_entry(&mut pdf));
@@ -1522,7 +1539,12 @@ impl XObjects<'_> {
                 )
                 .as_bytes(),
             );
-            pdf.raw_stream(*object as usize, &head, &content)?;
+            // \pdfxform's own attr can name a filter: never a second one.
+            if [b"/Filter".as_slice(), b"/DecodeParms"].iter().any(|key| attr.windows(key.len()).any(|window| window == *key)) {
+                pdf.raw_stream(*object as usize, &head, &content)?;
+            } else {
+                pdf.own_raw_stream(*object as usize, head, &content)?;
+            }
         }
         if resources.images.is_empty() && resources.forms.is_empty() {
             return Ok(String::new());
@@ -1776,14 +1798,14 @@ fn font_objects<'a>(
         };
         let data = ptex_cmap_text(named.as_deref(), &mappings);
         let mapping = pdf.reserve();
-        pdf.stream(mapping, "", &[data.as_bytes()])?;
+        pdf.own_stream(mapping, data.as_bytes())?;
         format!(" /ToUnicode {mapping} 0 R")
     } else if mappings.is_empty() {
         String::new()
     } else {
         let data = cmap(&mappings);
         let mapping = pdf.reserve();
-        pdf.stream(mapping, "", &[data.as_bytes()])?;
+        pdf.own_stream(mapping, data.as_bytes())?;
         format!(" /ToUnicode {mapping} 0 R")
     };
     let font = number.unwrap_or_else(|| pdf.reserve());
@@ -1862,11 +1884,16 @@ fn bitmap_font_objects(
             None => write!(content, "{width} 0 0 0 0 0 d1\n").unwrap(),
         }
         let number = pdf.reserve();
-        let packed = deflate::zlib(&content);
-        if packed.len() + 21 < content.len() {
-            pdf.stream(number, "/Filter /FlateDecode ", &[&packed])?;
+        if pdf.format.is_some() {
+            pdf.own_stream(number, &content)?;
         } else {
-            pdf.stream(number, "", &[&content])?;
+            // Before NTPF 1.8, at whatever level the job had.
+            let packed = deflate::zlib(&content);
+            if packed.len() + FLATE.len() < content.len() {
+                pdf.stream(number, FLATE, &[&packed])?;
+            } else {
+                pdf.stream(number, "", &[&content])?;
+            }
         }
         numbers.insert(code, number);
     }
@@ -1922,8 +1949,8 @@ fn bitmap_font_objects(
 /// it has a descriptor.
 fn write_space_font(pdf: &mut Pdf, number: usize) -> Result<(), PdfError> {
     let [space, unicode, descriptor] = [pdf.reserve(), pdf.reserve(), pdf.reserve()];
-    pdf.stream(space, "", &[b"333 0 0 0 0 0 d1"])?;
-    pdf.stream(unicode, "", &[cmap(&[(32, " ".into())]).as_bytes()])?;
+    pdf.own_stream(space, b"333 0 0 0 0 0 d1")?;
+    pdf.own_stream(unicode, cmap(&[(32, " ".into())]).as_bytes())?;
     pdf.object(
         descriptor,
         "<<\n/Type /FontDescriptor\n/FontName /NovaTeX-Space\n/Flags 4\n/FontBBox [0 -250 1000 750]\n/ItalicAngle 0\n/Ascent 750\n/Descent -250\n/CapHeight 0\n/StemV 0\n>>",
@@ -2691,11 +2718,20 @@ pub(crate) struct Pdf {
     spare: Vec<usize>,
     /// NTPF 1.4: the alpha group, until it is written.
     pub(crate) alpha_group: Option<usize>,
+    /// NTPF 1.8: None in earlier jobs and in XeTeX mode's part.
+    format: Option<FileFormat>,
+    packed: Option<Arc<Mutex<packed::PackedStreams>>>,
 }
 
+/// What a compressed stream's dictionary has more than a plain one's.
+const FLATE: &str = "/Filter /FlateDecode ";
+
 impl Pdf {
-    fn new() -> Self {
-        Self::with_header(b"%PDF-1.5\n%\xD0\xD4\xC5\xD8\n")
+    fn new(format: Option<FileFormat>) -> Self {
+        let (major, minor) = format.map_or((1, 5), |format| format.version);
+        let mut header = format!("%PDF-{major}.{minor}\n").into_bytes();
+        header.extend_from_slice(b"%\xD0\xD4\xC5\xD8\n");
+        Self { format, ..Self::with_header(&header) }
     }
 
     fn with_header(header: &[u8]) -> Self {
@@ -2707,6 +2743,27 @@ impl Pdf {
             free_gaps: false,
             spare: Vec::new(),
             alpha_group: None,
+            format: None,
+            packed: None,
+        }
+    }
+
+    /// `data` compressed at the job's level, if that makes the file shorter.
+    fn pack(&self, data: &[u8]) -> Option<Arc<[u8]>> {
+        let level = self.format?.level;
+        // Two bytes of header, one block, four of checksum.
+        if level == 0 || data.len() <= FLATE.len() + 8 {
+            return None;
+        }
+        // miniz_oxide's levels are zlib's. deflate.rs, for fonts, has no
+        // levels, and its output is a quarter longer for a page of text.
+        let pack = |data: &[u8]| {
+            let packed = miniz_oxide::deflate::compress_to_vec_zlib(data, level);
+            (packed.len() + FLATE.len() < data.len()).then_some(packed)
+        };
+        match self.packed.as_ref().and_then(|packed| packed.lock().ok()) {
+            Some(mut packed) => packed.of(data, pack),
+            None => pack(data).map(Arc::from),
         }
     }
 
@@ -2782,6 +2839,27 @@ impl Pdf {
         }
         self.data.extend_from_slice(b"\nendstream\nendobj\n");
         Ok(())
+    }
+
+    /// A stream that the backend makes itself: compressed as the job's
+    /// level says (NTPF 1.8). `stream` and `raw_stream` write data as given.
+    fn own_stream(&mut self, id: usize, data: &[u8]) -> Result<(), PdfError> {
+        match self.pack(data) {
+            Some(packed) => self.stream(id, FLATE, &[&packed]),
+            None => self.stream(id, "", &[data]),
+        }
+    }
+
+    /// own_stream with the entries `head`, which name no filter, as
+    /// raw_stream takes them.
+    pub(crate) fn own_raw_stream(&mut self, id: usize, mut head: Vec<u8>, data: &[u8]) -> Result<(), PdfError> {
+        match self.pack(data) {
+            Some(packed) => {
+                head.extend_from_slice(b"/Filter /FlateDecode\n");
+                self.raw_stream(id, &head, &packed)
+            }
+            None => self.raw_stream(id, &head, data),
+        }
     }
 
     /// A stream object whose dictionary entries `head` (each ended by a
