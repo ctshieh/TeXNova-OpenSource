@@ -30,9 +30,15 @@ nothing sends a `last` of 0, no ID, no banner and an empty producer.
   level 0 these are written as they are. (Before 1.8 Type 3 characters were
   compressed in every job, the others in none.) A form or included
   page whose attr names a /Filter or /DecodeParms is written as it is.
-- Font programs, bitmap pictures and all else of an included PDF file are
-  written as before at every level. So contents in one stream are copied
-  with the filters they have.
+- So are the samples of a PNG that the backend unpacks (one with an alpha
+  channel, a palette or a transparent color, an interlaced one, one of 16 bits
+  without `\pdfimagehicolor`, and so on): the picture, its /SMask and its
+  palette, each a stream of its own, with plain /FlateDecode and no
+  predictor, as pdfTeX writes them. An attr that names a /Filter or
+  /DecodeParms leaves the picture and its /SMask as they are.
+- Font programs, pictures whose data is copied from their file (JPEG, other
+  PNGs) and all else of an included PDF file are written as before at every
+  level. So contents in one stream are copied with the filters they have.
 - A `\pdfobj` stream is the job's own data: it is written as sent, at every
   level, and never gets a second filter. (Packages set level 0 around such an
   object, for example XMP metadata, and the message does not carry that.)

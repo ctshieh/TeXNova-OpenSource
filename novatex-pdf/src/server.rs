@@ -282,6 +282,9 @@ impl Server {
             }
             wire::JOB => {
                 self.job = Job::default();
+                if let Ok(mut packed) = self.packed.lock() {
+                    packed.forget_pictures();
+                }
                 // Programs whose blobs the caller forgot or replaced.
                 self.programs.retain(|_, (program, text, _)| {
                     Arc::strong_count(program) > 1 && text.as_ref().map_or(true, |text| Arc::strong_count(text) > 1)

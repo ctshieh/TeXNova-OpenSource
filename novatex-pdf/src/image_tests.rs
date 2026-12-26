@@ -13,7 +13,7 @@ fn zlib(data: &[u8]) -> Vec<u8> {
 }
 
 /// A PNG of these chunks (their CRCs are not read).
-fn png(size: (u32, u32), depth: u8, color: u8, interlace: u8, more: &[(&[u8; 4], &[u8])], idat: &[u8]) -> Vec<u8> {
+pub(crate) fn png(size: (u32, u32), depth: u8, color: u8, interlace: u8, more: &[(&[u8; 4], &[u8])], idat: &[u8]) -> Vec<u8> {
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
     let mut chunk = |kind: &[u8; 4], body: &[u8]| {
         out.extend((body.len() as u32).to_be_bytes());
@@ -55,7 +55,7 @@ pub(crate) fn page_file(contents: Vec<u8>, times: usize) -> Vec<u8> {
 }
 
 /// With \pdfimagehicolor.
-fn hicolor(job: &mut Job) {
+pub(crate) fn hicolor(job: &mut Job) {
     let settings = &mut job.messages.iter_mut().find(|(kind, _)| *kind == wire::SETTINGS).unwrap().1;
     let at = settings.windows(15).position(|part| part == b"2026.12.17:1200").unwrap() + 15;
     settings[at] = 1;

@@ -2723,6 +2723,11 @@ pub(crate) struct Pdf {
 /// What a compressed stream's dictionary has more than a plain one's.
 const FLATE: &str = "/Filter /FlateDecode ";
 
+/// Whether dictionary entries of the job may name a filter.
+fn names_filter(attr: &[u8]) -> bool {
+    [b"/Filter".as_slice(), b"/DecodeParms"].iter().any(|key| attr.windows(key.len()).any(|window| window == *key))
+}
+
 impl Pdf {
     fn new(format: Option<FileFormat>) -> Self {
         let (major, minor) = format.map_or((1, 5), |format| format.version);
@@ -2850,8 +2855,7 @@ impl Pdf {
     /// own_stream with the entries `head`, as raw_stream takes them. The
     /// job's text among them, `attr`, can name a filter: never a second one.
     pub(crate) fn own_raw_stream(&mut self, id: usize, mut head: Vec<u8>, attr: &[u8], data: &[u8]) -> Result<(), PdfError> {
-        let filtered = [b"/Filter".as_slice(), b"/DecodeParms"].iter().any(|key| attr.windows(key.len()).any(|window| window == *key));
-        match self.pack(data).filter(|_| !filtered) {
+        match self.pack(data).filter(|_| !names_filter(attr)) {
             Some(packed) => {
                 head.extend_from_slice(b"/Filter /FlateDecode\n");
                 self.raw_stream(id, &head, &packed)

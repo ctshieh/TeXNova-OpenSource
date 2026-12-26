@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! NTPF 1.8: the compress level and the PDF version of SETTINGS.
 
-use crate::image_tests::{page_file, stream};
+use crate::image_tests::{hicolor, page_file, png, stream};
 use crate::ntpf16_tests::{bitmap_blob, error, fuzz, plain_font, send_bitmaps};
 use crate::ntpf17_tests::{fake_space, objects, send_form, FormObject};
 use crate::ntpf_tests::{image14, md5_hex, need, stream_object, tfm, Job, Marks, Settings, PT};
@@ -193,6 +193,176 @@ fn an_included_page_with_a_filter_in_its_attr() {
     assert!(run(b"/A 1").contains("/Filter /FlateDecode"));
     let head = run(b"/Filter []");
     assert!(head.matches("/Filter").count() == 1 && !head.contains("/FlateDecode"), "{head}");
+}
+
+/// A job of one PNG; `format` counts from 1.8.
+fn png_job(minor: u16, format: [u8; 3], file: &[u8], high: bool, attr: &[u8]) -> Job {
+    let mut job = Job::new(minor);
+    settings(&mut job, minor, format, Settings::default());
+    if high {
+        hicolor(&mut job);
+    }
+    send_page(&mut job, 1, file);
+    job.messages.last_mut().unwrap().1.splice(5..9, [&(attr.len() as u32).to_le_bytes(), attr].concat());
+    let mut marks = Marks::default();
+    marks.image(0, 60 * PT, 1, 10 * PT, 10 * PT);
+    job.page(0, &marks, None).render(0, 0, 1);
+    job
+}
+
+/// What `pngs` gives: a name, the file, and how many of its streams a
+/// level compresses (samples, alpha channel or palette).
+type Png = (&'static str, Vec<u8>, usize);
+
+/// PNGs that are unpacked: with an alpha channel, of 16 bits, interlaced,
+/// with a palette or a transparent color. 40 by 40 pixels of few colors.
+fn pngs() -> Vec<Png> {
+    let file = |depth: u8, color: u8, interlace: u8, more: &[(&[u8; 4], &[u8])]| {
+        let bits = usize::from(depth) * [1, 0, 3, 1, 2, 0, 4][usize::from(color)];
+        let passes: &[(u32, u32, u32, u32)] =
+            if interlace == 1 { &[(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)] } else { &[(0, 0, 1, 1)] };
+        let mut raw = Vec::new();
+        for &(x, y, dx, dy) in passes {
+            for row in 0..(40 - y).div_ceil(dy) {
+                raw.push(0);
+                raw.extend((0..((40 - x).div_ceil(dx) as usize * bits).div_ceil(8)).map(|at| (at / 16 * 3 + row as usize / 8) as u8));
+            }
+        }
+        png((40, 40), depth, color, interlace, more, &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6))
+    };
+    let palette: Vec<u8> = (0..=255).flat_map(|index| [index / 32, 0, 255]).collect();
+    vec![
+        ("rgba", file(8, 6, 0, &[]), 2),
+        ("gray and alpha", file(8, 4, 0, &[]), 2),
+        ("rgba 16", file(16, 6, 0, &[]), 2),
+        ("gray and alpha 16", file(16, 4, 0, &[]), 2),
+        ("rgb 16", file(16, 2, 0, &[]), 1),
+        ("rgb interlaced", file(8, 2, 1, &[]), 1),
+        ("rgba interlaced", file(8, 6, 1, &[]), 2),
+        ("palette", file(8, 3, 0, &[(b"PLTE", &palette)]), 2),
+        ("transparent", file(8, 3, 0, &[(b"PLTE", &palette), (b"tRNS", &[0, 9])]), 2),
+        ("transparent gray", file(8, 0, 0, &[(b"tRNS", &[0, 1])]), 2),
+    ]
+}
+
+/// The samples the backend unpacks are compressed as pdfTeX does it: plain
+/// Flate, for the picture, its alpha channel and its palette.
+#[test]
+fn unpacked_pictures_follow_the_level() {
+    for (name, file, count) in pngs() {
+        for high in [false, true] {
+            let pdf = |minor, level| png_job(minor, [level, 1, 5], &file, high, b"").pdf();
+            let (old, none) = (pdf(7, 0), pdf(8, 0));
+            let copied = flate(&none);
+            assert!(old == none, "{name}");
+            // hicolor copies a 16-bit RGB as it is.
+            assert_eq!(copied, usize::from(name == "rgb 16" && high), "{name}");
+            for level in [1, 9] {
+                let best = pdf(8, level);
+                check_table(&best);
+                if copied == 1 {
+                    assert!(best == none);
+                    continue;
+                }
+                assert_eq!(flate(&best), count, "{name} {high} {level}");
+                assert!(plain(&best) == plain(&none), "{name} {high} {level}");
+                assert!(!best.windows(12).any(|w| w == b"/DecodeParms"));
+            }
+        }
+    }
+}
+
+/// A part that would get longer stays as it is, also from what was kept,
+/// and an attr with a filter gets no second one.
+#[test]
+fn pictures_that_do_not_shrink_stay() {
+    let mut state = 1u32;
+    let mut noise = |alpha: bool| -> Vec<u8> {
+        let mut raw = Vec::new();
+        for _ in 0..40 {
+            raw.push(0);
+            for at in 0..160 {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                raw.push(if (at % 4 == 3) == alpha { (state >> 16) as u8 } else { 7 });
+            }
+        }
+        png((40, 40), 8, 6, 0, &[], &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6))
+    };
+    for file in [noise(true), noise(false)] {
+        let (mut job, none) = (png_job(8, [9, 1, 5], &file, false, b""), png_job(8, [0, 1, 5], &file, false, b"").pdf());
+        job.render(0, 0, 1);
+        let both: Vec<_> = job.run().into_iter().map(Result::unwrap).collect();
+        assert_eq!(flate(&both[0]), 1);
+        assert!(plain(&both[0]) == plain(&none) && both[0] == both[1]);
+    }
+    let pdf = png_job(8, [9, 1, 5], &pngs()[0].1, false, b"/Filter []").pdf();
+    assert_eq!(flate(&pdf), 0);
+}
+
+/// Pictures kept by a server: by file, \pdfimagehicolor and level, and not
+/// after the file has gone.
+#[test]
+fn kept_pictures_change_nothing() {
+    let pngs = pngs();
+    let mut server = Server::new();
+    for round in 0..3 {
+        for (name, file, _) in &pngs {
+            for (high, level) in [(false, 9), (true, 9), (true, 9), (true, 1), (false, 0)] {
+                let job = png_job(8, [level, 1, 5], file, high, b"");
+                let want = job.pdf();
+                for (kind, payload) in job.messages {
+                    if let Step::Reply(kind, reply) = server.handle(kind, payload) {
+                        assert!(kind != wire::ERROR);
+                        assert!(kind != wire::DONE || reply[5..][..want.len()] == want, "{round} {name}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The ceiling is for what is written, also of a picture whose samples
+/// are longer.
+#[test]
+fn a_picture_under_the_ceiling() {
+    for (name, file, _) in pngs() {
+        let mut job = png_job(8, [9, 1, 5], &file, false, b"");
+        let pdf = job.pdf();
+        let run = |job: &Job, most: usize| job.run_on(Server::with_max_pdf(Some(most as u64)));
+        assert!(run(&job, pdf.len()) == [Ok(pdf.clone())], "{name}");
+        for most in [pdf.len() - 1, 200, 20] {
+            assert_eq!(run(&job, most), [Err((6, Vec::new()))], "{name} {most}");
+        }
+        job.render(0, 0, 1);
+        fuzz(&job, 60);
+    }
+}
+
+/// Timing (not a check) of the PNG that PNG_FILE names, with the first and
+/// later renders.
+#[test]
+#[ignore = "needs TeX Live; a timing"]
+fn picture_cost() {
+    let Some(file) = std::env::var_os("PNG_FILE") else { return };
+    let file = std::fs::read(file).unwrap();
+    for level in [0, 1, 6, 9] {
+        let mut job = png_job(8, [level, 1, 5], &file, false, b"");
+        job.record(&format!("picture-{level}"));
+        let render = job.messages.pop().unwrap();
+        let mut server = Server::new();
+        for (kind, payload) in job.messages {
+            server.handle(kind, payload);
+        }
+        let mut times = Vec::new();
+        let mut size = 0;
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            let Step::Reply(wire::DONE, reply) = server.handle(render.0, render.1.clone()) else { panic!("no PDF") };
+            size = reply.len();
+            times.push(format!("{:.1}", start.elapsed().as_secs_f64() * 1000.0));
+        }
+        eprintln!("level {level}: {} ms, {size} bytes", times.join(" "));
+    }
 }
 
 /// A job that numbers its objects as pdfTeX does: contents, resources of a

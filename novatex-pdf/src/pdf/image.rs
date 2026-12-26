@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::inflate;
+use super::packed::Packer;
 use super::reader::{self, Dict, Files, Obj, PdfFile};
 use super::{Pdf, PdfError, PdfObject};
 
@@ -646,6 +647,10 @@ fn write_png(
     options: ImageOptions,
 ) -> Result<(), PdfError> {
     let bad = |_| Err(PdfError::Image("libpng: internal error".to_owned()));
+    // NTPF 1.8, pdfTeX mode: the job's level. Its attr, all `head` has so
+    // far, can name a filter.
+    let level = pdf.format.map_or(0, |format| format.level);
+    let level = if super::names_filter(&head) { 0 } else { level };
     // A stream of decoded samples, compressed in XeTeX mode.
     let decoded = |pdf: &mut Pdf, number: usize, head: &[u8], body: &[u8]| {
         if options.compress {
@@ -772,102 +777,174 @@ fn write_png(
         }
     }
     let alpha_size = if color_channels < channels_out { (width * alpha_depth).div_ceil(8) * height } else { 0 };
-    // The rows go into the PDF one by one; only what is compressed again,
-    // and the alpha channel, waits in memory of its own.
     let size = (width * color_channels * depth_out).div_ceil(8) * height;
-    pdf.room(size + alpha_size)?;
-    let mut samples_apart = Vec::new();
-    let color = if options.compress {
-        samples_apart.reserve_exact(size);
-        &mut samples_apart
-    } else {
-        pdf.open_stream(number, &head, size)?
-    };
-    let mut alpha = Vec::with_capacity(alpha_size);
     let key: Vec<u16> = match &info.transparency {
         Some(trns) if info.color_type != 3 => trns.chunks(2).map(|pair| u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)])).collect(),
         _ => Vec::new(),
     };
-    let (mut samples, mut colors, mut alphas) = (Vec::new(), Vec::new(), Vec::new());
-    let mut write_row = |row: &[u8]| {
-        // One u16 for each channel of each pixel, at the file's depth.
-        samples.clear();
-        read_samples(row, width * channels, depth, &mut samples);
-        if let Some(trns) = &info.transparency {
-            samples = match info.color_type {
-                3 => {
-                    let mut expanded = Vec::with_capacity(width * 4);
-                    for &index in &samples {
-                        let index = usize::from(index);
-                        for channel in 0..3 {
-                            expanded.push(u16::from(info.palette.get(index * 3 + channel).copied().unwrap_or(0)));
-                        }
-                        expanded.push(u16::from(trns.get(index).copied().unwrap_or(255)));
-                    }
-                    expanded
-                }
-                0 | 2 => {
-                    let mut expanded = Vec::with_capacity(width * (channels + 1));
-                    let opaque = if depth == 16 { 65_535 } else { (1 << depth) - 1 };
-                    for pixel in samples.chunks(channels) {
-                        let transparent = pixel.iter().zip(&key).all(|(a, b)| a == b) && key.len() >= channels;
-                        if depth < 8 {
-                            // Expanded to 8 bits.
-                            for &value in pixel {
-                                expanded.push(value * 255 / opaque);
+    // Gives the rows of the samples and of the alpha channel to `color` and
+    // `alpha`.
+    let decode = |mut color: Rows<'_>, mut alpha: Rows<'_>| {
+        let (mut samples, mut colors, mut alphas) = (Vec::new(), Vec::new(), Vec::new());
+        let mut write_row = |row: &[u8]| {
+            // One u16 for each channel of each pixel, at the file's depth.
+            samples.clear();
+            read_samples(row, width * channels, depth, &mut samples);
+            if let Some(trns) = &info.transparency {
+                samples = match info.color_type {
+                    3 => {
+                        let mut expanded = Vec::with_capacity(width * 4);
+                        for &index in &samples {
+                            let index = usize::from(index);
+                            for channel in 0..3 {
+                                expanded.push(u16::from(info.palette.get(index * 3 + channel).copied().unwrap_or(0)));
                             }
-                            expanded.push(if transparent { 0 } else { 255 });
-                        } else {
-                            expanded.extend_from_slice(pixel);
-                            expanded.push(if transparent { 0 } else { opaque });
+                            expanded.push(u16::from(trns.get(index).copied().unwrap_or(255)));
                         }
+                        expanded
                     }
-                    expanded
+                    0 | 2 => {
+                        let mut expanded = Vec::with_capacity(width * (channels + 1));
+                        let opaque = if depth == 16 { 65_535 } else { (1 << depth) - 1 };
+                        for pixel in samples.chunks(channels) {
+                            let transparent = pixel.iter().zip(&key).all(|(a, b)| a == b) && key.len() >= channels;
+                            if depth < 8 {
+                                // Expanded to 8 bits.
+                                for &value in pixel {
+                                    expanded.push(value * 255 / opaque);
+                                }
+                                expanded.push(if transparent { 0 } else { 255 });
+                            } else {
+                                expanded.extend_from_slice(pixel);
+                                expanded.push(if transparent { 0 } else { opaque });
+                            }
+                        }
+                        expanded
+                    }
+                    _ => std::mem::take(&mut samples),
+                };
+            }
+            if depth == 16 && depth_out == 8 {
+                for value in &mut samples {
+                    *value >>= 8;
                 }
-                _ => std::mem::take(&mut samples),
-            };
-        }
-        if depth == 16 && depth_out == 8 {
-            for value in &mut samples {
-                *value >>= 8;
+            }
+            if color_channels == channels_out {
+                color.row(&samples, depth_out);
+                return;
+            }
+            colors.clear();
+            alphas.clear();
+            for pixel in samples.chunks(channels_out) {
+                colors.extend_from_slice(&pixel[..color_channels]);
+                alphas.push(if depth_out == 16 { pixel[color_channels] >> 8 } else { pixel[color_channels] });
+            }
+            color.row(&colors, depth_out);
+            alpha.row(&alphas, alpha_depth);
+        };
+        png_rows(&idat, info, &mut write_row).or_else(bad)
+    };
+    // The rows are compressed one by one, and kept for the next renders.
+    let [packed_color, packed_alpha] = if level > 0 {
+        let kept = pdf.packed.as_ref().and_then(|packed| packed.lock().ok()?.picture(&image.data, options.hicolor));
+        match kept {
+            Some(parts) => parts,
+            None => {
+                let left = pdf.left();
+                let packer = |size: usize| Packer::new(level, size.saturating_sub(super::FLATE.len() + 1).min(left));
+                let (mut color, mut alpha) = (packer(size), packer(alpha_size));
+                decode(Rows::Packed(&mut color, Vec::new()), Rows::Packed(&mut alpha, Vec::new()))?;
+                let parts = [color.finish(), alpha.finish()];
+                // Too long for this PDF, not just no shorter.
+                for (part, size) in parts.iter().zip([size, alpha_size]) {
+                    pdf.room(part.as_ref().map_or(size, |part| part.len()))?;
+                }
+                if let Some(mut packed) = pdf.packed.as_ref().and_then(|packed| packed.lock().ok()) {
+                    packed.keep_picture(&image.data, options.hicolor, parts.clone());
+                }
+                parts
             }
         }
-        if color_channels == channels_out {
-            pack(&samples, depth_out, color);
-            return;
-        }
-        colors.clear();
-        alphas.clear();
-        for pixel in samples.chunks(channels_out) {
-            colors.extend_from_slice(&pixel[..color_channels]);
-            alphas.push(if depth_out == 16 { pixel[color_channels] >> 8 } else { pixel[color_channels] });
-        }
-        pack(&colors, depth_out, color);
-        pack(&alphas, alpha_depth, &mut alpha);
+    } else {
+        [None, None]
     };
-    if let Err(error) = png_rows(&idat, info, &mut write_row) {
-        return bad(error);
+    pdf.room(packed_color.as_ref().map_or(size, |part| part.len()) + packed_alpha.as_ref().map_or(alpha_size, |part| part.len()))?;
+    // What is not compressed goes into the PDF row by row; only what XeTeX
+    // mode compresses, and the alpha channel, waits in memory of its own.
+    let mut samples_apart = Vec::new();
+    let mut alpha = Vec::new();
+    if packed_alpha.is_none() {
+        alpha.reserve_exact(alpha_size);
+    }
+    match &packed_color {
+        Some(packed) => {
+            head.extend_from_slice(b"/Filter /FlateDecode\n");
+            pdf.raw_stream(number, &head, packed)?;
+            if packed_alpha.is_none() && alpha_size > 0 {
+                decode(Rows::None, Rows::Plain(&mut alpha))?;
+            }
+        }
+        None => {
+            let color = if options.compress {
+                samples_apart.reserve_exact(size);
+                &mut samples_apart
+            } else {
+                pdf.open_stream(number, &head, size)?
+            };
+            decode(Rows::Plain(color), if packed_alpha.is_none() { Rows::Plain(&mut alpha) } else { Rows::None })?;
+        }
     }
     drop(idat);
     if options.compress {
         decoded(pdf, number, &head, &samples_apart)?;
         drop(samples_apart);
-    } else {
+    } else if packed_color.is_none() {
         pdf.close_stream();
     }
     if palette != 0 {
-        decoded(pdf, palette, b"", &info.palette)?;
+        if level > 0 {
+            pdf.own_raw_stream(palette, Vec::new(), b"", &info.palette)?;
+        } else {
+            decoded(pdf, palette, b"", &info.palette)?;
+        }
     }
     if smask != 0 {
-        let mask_head = format!(
+        let mut mask_head = format!(
             "/Type /XObject\n/Subtype /Image\n/Width {width}\n/Height {height}\n/BitsPerComponent {alpha_depth}\n/ColorSpace /DeviceGray\n"
         );
-        decoded(pdf, smask, mask_head.as_bytes(), &alpha)?;
+        if let Some(packed) = &packed_alpha {
+            mask_head.push_str("/Filter /FlateDecode\n");
+            pdf.raw_stream(smask, mask_head.as_bytes(), packed)?;
+        } else {
+            decoded(pdf, smask, mask_head.as_bytes(), &alpha)?;
+        }
         if image.alpha_group != 0 {
             pdf.write_alpha_group()?;
         }
     }
     Ok(())
+}
+
+/// Where the rows of a picture's samples go.
+enum Rows<'a> {
+    None,
+    Plain(&'a mut Vec<u8>),
+    /// With a row's bytes.
+    Packed(&'a mut Packer, Vec<u8>),
+}
+
+impl Rows<'_> {
+    fn row(&mut self, samples: &[u16], depth: usize) {
+        match self {
+            Rows::None => {}
+            Rows::Plain(out) => pack(samples, depth, out),
+            Rows::Packed(packer, row) => {
+                row.clear();
+                pack(samples, depth, row);
+                packer.write(row);
+            }
+        }
+    }
 }
 
 /// `count` samples of a row of `depth` bits each.
