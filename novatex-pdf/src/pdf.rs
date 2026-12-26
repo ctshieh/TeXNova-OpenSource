@@ -1513,7 +1513,7 @@ impl XObjects<'_> {
                 continue;
             };
             let [width, height, depth] = *size;
-            let paper = Paper { width, height: height + depth, horizontal_origin: 0, vertical_origin: 0 };
+            let paper = Paper { width, height: height.saturating_add(depth), horizontal_origin: 0, vertical_origin: 0 };
             let mut inner = Resources { fonts: vec![false; fonts.len()], ..Resources::default() };
             let mut content = Vec::new();
             page_content(marks, paper, false, indices, document.names.as_ref(), &mut inner, stacks, &mut content, settings)?;

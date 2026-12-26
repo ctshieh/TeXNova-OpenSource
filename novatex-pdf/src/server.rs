@@ -821,6 +821,9 @@ fn decode_settings(payload: &[u8], server: &Server) -> Result<Settings, Failure>
         None
     } else {
         let last = r.u32()? as usize;
+        if last > MAX_NUMBER {
+            return Err(Failure::protocol(format!("last number {last} is above {MAX_NUMBER}")));
+        }
         let id = r.opt(|r| r.bytes().map(<[u8]>::to_vec))?;
         // NTPF 1.4: /PTEX.Fullbanner's value, absent when suppressed.
         // NTPF 1.4: /PTEX.Fullbanner's text, absent when suppressed; the

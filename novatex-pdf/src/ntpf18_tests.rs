@@ -368,6 +368,44 @@ fn a_picture_under_the_ceiling() {
     }
 }
 
+/// `last` has the limit of the other numbers, in every minor version.
+#[test]
+fn a_last_number_above_the_limit() {
+    for (minor, xetex) in [(1, false), (7, false), (8, false), (8, true)] {
+        let run = |last| {
+            let mut job = Job::new(minor);
+            settings(&mut job, minor, [0, 1, 5], Settings { numbering: Some((last, None)), ..Settings::default() });
+            let at = settings_at(&job);
+            job.messages[at].1[0] = u8::from(xetex);
+            job.render(0, 0, 1);
+            job
+        };
+        for last in [(1 << 20) + 1, 20_000_000, u32::MAX] {
+            assert_eq!(error(&run(last)), (14, format!("last number {last} is above 1048576")));
+        }
+        // The largest one: nothing about it.
+        assert!(!matches!(run(1 << 20).run().pop(), Some(Err((_, fields))) if fields.concat().contains("last number")));
+    }
+}
+
+/// A form whose height and depth are together too large for TeX.
+#[test]
+fn a_form_of_the_largest_size() {
+    let mut inner = Marks::default();
+    inner.rule(0, 0, PT, PT);
+    for size in [[i32::MAX; 3], [i32::MIN; 3], [0, i32::MAX, 1], [0, -1, i32::MIN]] {
+        for minor in [7, 8] {
+            let mut job = Job::new(minor);
+            settings(&mut job, minor, [9, 1, 5], Settings::default());
+            send_form(&mut job, 1, &FormObject { size, ..FormObject::default() }, &inner);
+            let mut marks = Marks::default();
+            marks.form(0, 50 * PT, 1, &inner);
+            job.page(0, &marks, None).render(0, 0, 1);
+            assert!(job.run().pop().unwrap().is_ok(), "{size:?}");
+        }
+    }
+}
+
 /// Timing (not a check) of the PNG that PNG_FILE names, with the first and
 /// later renders.
 #[test]

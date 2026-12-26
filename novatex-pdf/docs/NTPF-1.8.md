@@ -50,6 +50,10 @@ nothing sends a `last` of 0, no ID, no banner and an empty producer.
   bytes of a PDF do not depend on earlier renders.
 - The marks, numbers, lengths of the lists and all replies are those of 1.7.
 
+SETTINGS' `last` (1.1) is at most 1048576, like the numbers of OBJECT and
+PAGE; a larger one is ERROR 14. This backend refuses it in every minor
+version.
+
 ## 2. XeTeX mode: the version specials
 
 In a job of minor version 8, RENDER mode 0, the specials `pdf:majorversion
