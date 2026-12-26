@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Every Type 1 font of a folder against pdfTeX, to be repeated for each
 //! release and each new TeX Live:
 //!

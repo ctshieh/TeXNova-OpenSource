@@ -29,6 +29,22 @@ GPL-2.0-or-later (see [COPYING](COPYING)). The writer ports parts of:
 - the virtual-font and TFM handling of TeX and pdfTeX (tex.web by Donald
   E. Knuth).
 
+Each file under `src/` that ports or follows a file of these programs names
+that file at its top, with the copyright lines of the file as TeX Live 2026
+has them, and says between which dates TeXNova changed it. The files are not
+the original programs: they were rewritten in Rust and changed, first on
+2026-12-16. The authors and holders those lines name are:
+
+- pdfTeX: Copyright 1996-2026 Han The Thanh;
+- dvipdfmx: Copyright (C) 2002-2025 by Jin-Hwan Cho, Matthias Franz, and
+  Shunsaku Hirata, the dvipdfmx project team; Copyright (C) 2012-2015 by
+  Khaled Hosny; Copyright (C) 1998, 1999 by Mark A. Wicks;
+- TeX: copyright (C) 1982 by D. E. Knuth;
+- xpdf, whose behaviour `src/pdf/reader.rs` follows in places: Copyright
+  1996-2013 Glyph & Cog, LLC, GPL version 2 or 3;
+- zlib's puff.c, which `src/pdf/inflate.rs` follows: Copyright (C) 2002-2013
+  Mark Adler, under the zlib licence, whose text is in that file.
+
 ## Layout
 
 | Path | What |

@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Ported to Rust from parts of these files, and changed:
+//   dvipdfmx, cff.c, cff_dict.c, cff_stdstr.h:
+//     Copyright (C) 2002-2020 by Jin-Hwan Cho and Shunsaku Hirata, the dvipdfmx project team.
+// Changed by TeXNova between 2026-12-17 and 2026-12-24.
 //! CFF fonts as xdvipdfmx reads and writes them (cff.c, cff_dict.c,
 //! cff_stdstr.h): INDEXes, DICTs, charsets and FDSelect of the "CFF "
 //! table of an OpenType font, and their packing for a subset.

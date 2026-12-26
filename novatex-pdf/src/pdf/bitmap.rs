@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Written in Rust; what it reads or writes follows these files:
+//   pdfTeX, writet3.c:
+//     Copyright 1996-2019 Han The Thanh, <thanh@pdftex.org>
+//   dvipdfmx, pkfont.c:
+//     Copyright (C) 2002-2021 by Jin-Hwan Cho and Shunsaku Hirata, the dvipdfmx project team.
+//     Copyright (C) 1998, 1999 by Mark A. Wicks <mwicks@kettering.edu>
+// Changed by TeXNova between 2026-12-23 and 2026-12-24.
 //! NTPF 1.6 BITMAP_FONT: a font drawn from the bitmaps of its PK file, as
 //! a Type 3 font. The dictionaries are laid out as pdfTeX's (writet3.c)
 //! and the XDV driver's (pkfont.c), measured on TeX Live 2026.

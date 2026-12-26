@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Ported to Rust from parts of these files, and changed:
+//   pdfTeX, writet1.c:
+//     Copyright 1996-2023 Han The Thanh <thanh@pdftex.org>
+//   pdfTeX, writefont.c:
+//     Copyright 1996-2021 Han The Thanh, <thanh@pdftex.org>
+// Changed by TeXNova between 2026-12-17 and 2026-12-24.
 //! Type 1 font subsetting as pdfTeX's writet1.c does it: the program
 //! keeps the glyphs a document shows (with .notdef and the parts of
 //! `seac` accented glyphs) and the Subrs they call, unused Subrs become

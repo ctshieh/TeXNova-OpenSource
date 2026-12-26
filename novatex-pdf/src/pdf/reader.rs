@@ -1,3 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Ported to Rust from parts of these files, and changed:
+//   pdfTeX, pdftoepdf.cc:
+//     Copyright 1996-2024 Han The Thanh, <thanh@pdftex.org>
+// What the comments below say of xpdf follows xpdf, which is under the GNU
+// General Public License, version 2 or 3:
+//   xpdf, XRef.cc:
+//     Copyright 1996-2003 Glyph & Cog, LLC
+//   xpdf, Page.cc:
+//     Copyright 1996-2007 Glyph & Cog, LLC
+//   xpdf, Catalog.cc:
+//     Copyright 1996-2013 Glyph & Cog, LLC
+// Changed by TeXNova between 2026-12-16 and 2026-12-24.
 //! Reading PDF files for \pdfximage (pdftoepdf.cc's job, which pdfTeX
 //! does with xpdf): objects, the cross-reference table or stream, object
 //! streams, the page tree with its inherited attributes, and stream

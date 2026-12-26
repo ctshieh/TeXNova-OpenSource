@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Ported to Rust from parts of these files, and changed:
+//   pdfTeX, pdftex.web, writepng.c:
+//     Copyright 1996-2026 Han The Thanh, <thanh@pdftex.org>
+//   pdfTeX, writeimg.c:
+//     Copyright 1996-2021 Han The Thanh, <thanh@pdftex.org>
+//   pdfTeX, writejpg.c:
+//     Copyright 1996-2025 Han The Thanh, <thanh@pdftex.org>
+//   pdfTeX, pdftoepdf.cc:
+//     Copyright 1996-2024 Han The Thanh, <thanh@pdftex.org>
+// Changed by TeXNova between 2026-12-16 and 2026-12-26.
 //! Images for \pdfximage: reading (writeimg.c read_image, writepng.c
 //! read_png_info, writejpg.c read_jpg_info, pdftoepdf.cc read_pdf_info)
 //! and writing them as XObjects (write_png, write_jpg, write_epdf).
