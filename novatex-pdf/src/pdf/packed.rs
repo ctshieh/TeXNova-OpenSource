@@ -12,8 +12,8 @@ use miniz_oxide::deflate::core::{compress_to_output, create_comp_flags_from_zip_
 const MOST: usize = 32 << 20;
 /// What an entry takes besides its bytes, about.
 const ENTRY: usize = 128;
-/// The most bytes of compressed pictures kept. Each takes about what its
-/// file takes, which the server holds too; its samples are not kept.
+/// The most bytes kept for pictures, their files and compressed samples.
+/// The files are the server's own as long as it holds them.
 const MOST_PICTURES: usize = 128 << 20;
 
 #[derive(Debug, Default)]
@@ -25,10 +25,15 @@ pub(crate) struct PackedStreams {
     swept: u64,
     bytes: usize,
     streams: HashMap<Box<[u8]>, Kept>,
-    /// By the address of the file's bytes, which `Picture` holds, and
-    /// \pdfimagehicolor.
-    pictures: HashMap<(usize, bool), Picture>,
+    pictures: HashMap<PictureKey, Picture>,
+    picture_bytes: usize,
+    /// `swept` for the pictures.
+    pictures_swept: u64,
 }
+
+/// The address of the file's bytes, which `Picture` holds; whether 16-bit
+/// samples and whether the alpha channel are kept.
+type PictureKey = (usize, bool, bool);
 
 /// A decoded picture's samples and alpha channel.
 #[derive(Debug)]
@@ -44,7 +49,7 @@ pub(crate) type PictureParts = [Option<Arc<[u8]>>; 2];
 
 impl Picture {
     fn cost(&self) -> usize {
-        ENTRY + self.parts.iter().flatten().map(|part| part.len()).sum::<usize>()
+        ENTRY + self.file.len() + self.parts.iter().flatten().map(|part| part.len()).sum::<usize>()
     }
 }
 
@@ -108,26 +113,44 @@ impl PackedStreams {
 
     /// Pictures whose files nobody else holds any more go.
     pub(crate) fn forget_pictures(&mut self) {
-        self.pictures.retain(|_, picture| Arc::strong_count(&picture.file) > 1);
+        let mut own: HashMap<usize, usize> = HashMap::new();
+        for (file, ..) in self.pictures.keys() {
+            *own.entry(*file).or_default() += 1;
+        }
+        self.retain_pictures(|(file, ..), picture| Arc::strong_count(&picture.file) > own[file]);
+    }
+
+    fn retain_pictures(&mut self, keep: impl Fn(&PictureKey, &Picture) -> bool) {
+        let bytes = &mut self.picture_bytes;
+        self.pictures.retain(|key, picture| {
+            let keep = keep(key, picture);
+            if !keep {
+                *bytes -= picture.cost();
+            }
+            keep
+        });
     }
 
     /// What an earlier render made of a picture.
-    pub(crate) fn picture(&mut self, file: &Arc<[u8]>, hicolor: bool) -> Option<PictureParts> {
-        let picture = self.pictures.get_mut(&(file.as_ptr() as usize, hicolor))?;
+    pub(crate) fn picture(&mut self, file: &Arc<[u8]>, hicolor: bool, alpha: bool) -> Option<PictureParts> {
+        let picture = self.pictures.get_mut(&(file.as_ptr() as usize, hicolor, alpha))?;
         picture.round = self.round;
         Some(picture.parts.clone())
     }
 
-    pub(crate) fn keep_picture(&mut self, file: &Arc<[u8]>, hicolor: bool, parts: PictureParts) {
+    pub(crate) fn keep_picture(&mut self, file: &Arc<[u8]>, hicolor: bool, alpha: bool, parts: PictureParts) {
         let picture = Picture { file: file.clone(), parts, round: self.round };
-        let room = MOST_PICTURES.saturating_sub(picture.cost());
-        let taken = |pictures: &HashMap<_, Picture>| pictures.values().map(Picture::cost).sum::<usize>();
-        if taken(&self.pictures) > room {
+        let cost = picture.cost();
+        if self.picture_bytes.saturating_add(cost) > MOST_PICTURES && self.pictures_swept != self.round {
+            self.pictures_swept = self.round;
             let round = self.round;
-            self.pictures.retain(|_, picture| picture.round == round);
+            self.retain_pictures(|_, picture| picture.round == round);
         }
-        if picture.cost() <= MOST_PICTURES && taken(&self.pictures) <= room {
-            self.pictures.insert((file.as_ptr() as usize, hicolor), picture);
+        if self.picture_bytes.saturating_add(cost) <= MOST_PICTURES {
+            self.picture_bytes += cost;
+            if let Some(old) = self.pictures.insert((file.as_ptr() as usize, hicolor, alpha), picture) {
+                self.picture_bytes -= old.cost();
+            }
         }
     }
 
@@ -191,29 +214,46 @@ mod tests {
         let part = |size: usize| [Some(Arc::from(vec![0u8; size])), None];
         let files: Vec<Arc<[u8]>> = (0..4u8).map(|byte| Arc::from([byte])).collect();
         streams.start(9);
-        streams.keep_picture(&files[0], false, part(MOST_PICTURES / 2));
-        assert!(streams.picture(&files[0], true).is_none() && streams.picture(&files[1], false).is_none());
+        streams.keep_picture(&files[0], false, true, part(MOST_PICTURES / 2));
+        assert!(streams.picture(&files[0], true, true).is_none() && streams.picture(&files[1], false, true).is_none());
         streams.start(9);
-        assert!(streams.picture(&files[0], false).is_some());
+        assert!(streams.picture(&files[0], false, true).is_some());
         // No room while both are of this render; the unused one goes later.
-        streams.keep_picture(&files[1], false, part(MOST_PICTURES / 2));
-        assert!(streams.picture(&files[0], false).is_some() && streams.picture(&files[1], false).is_none());
+        streams.keep_picture(&files[1], false, true, part(MOST_PICTURES / 2));
+        assert!(streams.picture(&files[0], false, true).is_some() && streams.picture(&files[1], false, true).is_none());
         streams.start(9);
-        streams.keep_picture(&files[1], false, part(MOST_PICTURES / 2));
-        streams.keep_picture(&files[2], false, part(100));
-        streams.keep_picture(&files[3], false, part(MOST_PICTURES));
-        assert_eq!(files.iter().map(|file| streams.picture(file, false).is_some()).collect::<Vec<_>>(), [false, true, true, false]);
+        streams.keep_picture(&files[1], false, true, part(MOST_PICTURES / 2));
+        streams.keep_picture(&files[2], false, true, part(100));
+        streams.keep_picture(&files[3], false, true, part(MOST_PICTURES));
+        assert_eq!(files.iter().map(|file| streams.picture(file, false, true).is_some()).collect::<Vec<_>>(), [false, true, true, false]);
         let mut files = files;
         files.remove(1);
         streams.forget_pictures();
         assert_eq!(streams.pictures.len(), 1);
+        let bytes = |streams: &PackedStreams| streams.pictures.values().map(Picture::cost).sum::<usize>();
+        assert_eq!(streams.picture_bytes, bytes(&streams));
+        // One file kept in several ways goes like any other, and what is
+        // kept again is counted once.
+        for (hicolor, alpha) in [(false, false), (true, true), (true, true)] {
+            streams.keep_picture(&files[1], hicolor, alpha, part(100));
+        }
+        assert_eq!((streams.pictures.len(), streams.picture_bytes), (3, bytes(&streams)));
+        streams.forget_pictures();
+        assert_eq!(streams.pictures.len(), 3);
+        files.clear();
+        streams.forget_pictures();
+        assert_eq!((streams.pictures.len(), streams.picture_bytes), (0, 0));
+        // A file counts too.
+        let file: Arc<[u8]> = Arc::from(vec![0; MOST_PICTURES]);
+        streams.keep_picture(&file, false, true, [None, None]);
+        assert!(streams.pictures.is_empty());
         streams.start(1);
         assert!(streams.pictures.is_empty());
     }
 
     #[test]
     fn a_packer_stops_at_its_size() {
-        let data: Vec<u8> = (0..200_000u32).map(|index| (index * index >> 7) as u8).collect();
+        let data: Vec<u8> = (0..200_000u32).map(|index| (index.wrapping_mul(index) >> 7) as u8).collect();
         let run = |most| {
             let mut packer = Packer::new(9, most);
             data.chunks(777).for_each(|part| packer.write(part));

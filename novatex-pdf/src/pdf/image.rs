@@ -648,8 +648,12 @@ fn write_png(
     mut head: Vec<u8>,
     image: &Image,
     info: &PngInfo,
-    options: ImageOptions,
+    mut options: ImageOptions,
 ) -> Result<(), PdfError> {
+    // NTPF 1.8: 16 bits need PDF 1.5 and an alpha channel 1.4, as in pdfTeX.
+    let version = pdf.format.map_or((1, 5), |format| format.version);
+    options.hicolor &= version >= (1, 5);
+    let with_alpha = version >= (1, 4);
     let bad = |_| Err(PdfError::Image("libpng: internal error".to_owned()));
     // NTPF 1.8, pdfTeX mode: the job's level. Its attr, all `head` has so
     // far, can name a filter.
@@ -757,6 +761,7 @@ fn write_png(
         return Err(PdfError::Image(format!("PNG image of {width} by {height} pixels unpacks to too much data")));
     }
     let color_channels = channels_out - usize::from(matches!(color_type, 4 | 6));
+    let color_type = if with_alpha { color_type } else { color_type & !4 };
     // The SMask is 8-bit when the image is 16-bit.
     let alpha_depth = depth_out.min(8);
     let mut palette = 0;
@@ -780,8 +785,15 @@ fn write_png(
             head.extend_from_slice(format!("/SMask {smask} 0 R\n").as_bytes());
         }
     }
-    let alpha_size = if color_channels < channels_out { (width * alpha_depth).div_ceil(8) * height } else { 0 };
+    let alpha_size = if with_alpha && color_channels < channels_out { (width * alpha_depth).div_ceil(8) * height } else { 0 };
     let size = (width * color_channels * depth_out).div_ceil(8) * height;
+    // Before anything is unpacked, and also for what is kept, so that no
+    // render depends on another.
+    if level > 0 {
+        // An interlaced picture is put together at the file's depth.
+        let whole = if info.interlace != 0 { info.row_bytes(width) * height } else { 0 };
+        pdf.room_unpacked((size + alpha_size).max(whole))?;
+    }
     let key: Vec<u16> = match &info.transparency {
         Some(trns) if info.color_type != 3 => trns.chunks(2).map(|pair| u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)])).collect(),
         _ => Vec::new(),
@@ -850,7 +862,7 @@ fn write_png(
     };
     // The rows are compressed one by one, and kept for the next renders.
     let [packed_color, packed_alpha] = if level > 0 {
-        let kept = pdf.packed.as_ref().and_then(|packed| packed.lock().ok()?.picture(&image.data, options.hicolor));
+        let kept = pdf.packed.as_ref().and_then(|packed| packed.lock().ok()?.picture(&image.data, options.hicolor, with_alpha));
         match kept {
             Some(parts) => parts,
             None => {
@@ -864,7 +876,7 @@ fn write_png(
                     pdf.room(part.as_ref().map_or(size, |part| part.len()))?;
                 }
                 if let Some(mut packed) = pdf.packed.as_ref().and_then(|packed| packed.lock().ok()) {
-                    packed.keep_picture(&image.data, options.hicolor, parts.clone());
+                    packed.keep_picture(&image.data, options.hicolor, with_alpha, parts.clone());
                 }
                 parts
             }
@@ -875,6 +887,11 @@ fn write_png(
     pdf.room(packed_color.as_ref().map_or(size, |part| part.len()) + packed_alpha.as_ref().map_or(alpha_size, |part| part.len()))?;
     // What is not compressed goes into the PDF row by row; only what XeTeX
     // mode compresses, and the alpha channel, waits in memory of its own.
+    for (packed, size) in [(&packed_color, size), (&packed_alpha, alpha_size)] {
+        if let Some(packed) = packed {
+            pdf.note_saved(size, packed.len());
+        }
+    }
     let mut samples_apart = Vec::new();
     let mut alpha = Vec::new();
     if packed_alpha.is_none() {
@@ -895,7 +912,7 @@ fn write_png(
             } else {
                 pdf.open_stream(number, &head, size)?
             };
-            decode(Rows::Plain(color), if packed_alpha.is_none() { Rows::Plain(&mut alpha) } else { Rows::None })?;
+            decode(Rows::Plain(color), if packed_alpha.is_none() && alpha_size > 0 { Rows::Plain(&mut alpha) } else { Rows::None })?;
         }
     }
     drop(idat);
@@ -1262,7 +1279,7 @@ fn write_pdf_page(
             for (index, item) in items.iter().enumerate() {
                 if let Ok(Obj::Stream(dict, raw)) = file.resolve(item) {
                     stored = stored.saturating_add(raw.len());
-                    let left = pdf.left().saturating_sub(body.len());
+                    let left = pdf.left_unpacked().saturating_sub(body.len());
                     let data = reader::decode_up_to(&dict, &raw, Some(file), left).map_err(|error| match error {
                         reader::TOO_LONG if left < inflate::limit(raw.len()) => PdfError::SizeLimit,
                         error => fail(error),

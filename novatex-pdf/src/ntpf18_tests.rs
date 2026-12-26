@@ -325,8 +325,11 @@ fn pictures_that_do_not_shrink_stay() {
         assert_eq!(flate(&both[0]), 1);
         assert!(plain(&both[0]) == plain(&none) && both[0] == both[1]);
     }
-    let pdf = png_job(8, [9, 1, 5], &pngs()[0].1, false, b"/Filter []").pdf();
-    assert_eq!(flate(&pdf), 0);
+    for attr in [&b"/Filter []"[..], b"/F#69lter []", b"/#46#69#6c#74er []", b"/Decode#50arms []"] {
+        assert_eq!(flate(&png_job(8, [9, 1, 5], &pngs()[0].1, false, attr).pdf()), 0);
+    }
+    // Not an escape, so another name.
+    assert_eq!(flate(&png_job(8, [9, 1, 5], &pngs()[0].1, false, b"/F#6 /#zz /A#").pdf()), 2);
 }
 
 /// Pictures kept by a server: by file, \pdfimagehicolor and level, and not
@@ -351,20 +354,126 @@ fn kept_pictures_change_nothing() {
     }
 }
 
-/// The ceiling is for what is written, also of a picture whose samples
-/// are longer.
+/// A picture's samples count for the ceiling as at level 0, what is written
+/// as it is.
 #[test]
 fn a_picture_under_the_ceiling() {
     for (name, file, _) in pngs() {
         let mut job = png_job(8, [9, 1, 5], &file, false, b"");
         let pdf = job.pdf();
         let run = |job: &Job, most: usize| job.run_on(Server::with_max_pdf(Some(most as u64)));
-        assert!(run(&job, pdf.len()) == [Ok(pdf.clone())], "{name}");
-        for most in [pdf.len() - 1, 200, 20] {
+        let none = png_job(8, [0, 1, 5], &file, false, b"").pdf();
+        assert!(run(&job, none.len()) == [Ok(pdf.clone())], "{name}");
+        // 40 by 40 samples of one byte at least.
+        for most in [pdf.len() - 1, 1599, 200, 20] {
             assert_eq!(run(&job, most), [Err((6, Vec::new()))], "{name} {most}");
         }
         job.render(0, 0, 1);
         fuzz(&job, 60);
+    }
+}
+
+/// A small file of a large picture is refused before it is unpacked: the
+/// data here is none, which would be another error.
+#[test]
+fn a_large_picture_is_refused_at_once() {
+    for interlace in [0, 1] {
+        let file = png((20_000, 25_000), 8, 6, interlace, &[], &vec![0; 2_000_000]);
+        for (minor, level) in [(7, 0), (8, 0), (8, 9)] {
+            let run = |most: u64| png_job(minor, [level, 1, 5], &file, false, b"").run_on(Server::with_max_pdf(Some(most))).pop().unwrap();
+            assert_eq!(run(1 << 30), Err((6, Vec::new())), "{interlace} {level}");
+            assert_eq!(run(50 << 20), Err((6, Vec::new())));
+        }
+    }
+    // Interlaced, 16 bits: put together at 8 bytes a pixel, written at 4.
+    let file = png((1000, 1000), 16, 6, 1, &[], &vec![0; 10_000]);
+    let run = |most: u64| png_job(8, [9, 1, 5], &file, false, b"").run_on(Server::with_max_pdf(Some(most))).pop().unwrap();
+    assert_eq!(run(7_900_000), Err((6, Vec::new())));
+    assert_eq!(run(8_100_000).unwrap_err().0, 9);
+}
+
+/// All pictures of a render share the ceiling, kept ones too.
+#[test]
+fn the_pictures_of_a_render_share_the_ceiling() {
+    // 4 MB each.
+    let raw = vec![0; 1000 * 4001];
+    let mut job = Job::new(8);
+    settings(&mut job, 8, [9, 1, 5], Settings::default());
+    for number in 1..=3u32 {
+        let file = png((1000, 1000), 8, 6, 0, &[(b"tEXt", &[number as u8])], &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1));
+        send_page(&mut job, number, &file);
+        let mut marks = Marks::default();
+        marks.image(0, 60 * PT, number as i32, 10 * PT, 10 * PT);
+        job.page(number - 1, &marks, None);
+    }
+    job.render(0, 0, 1).render(0, 1, 2).render(0, 2, 3).render(0, 0, 3);
+    let run = |most: u64| job.run_on(Server::with_max_pdf(Some(most)));
+    let replies = run(12_100_000);
+    assert!(replies.iter().all(|reply| reply.as_ref().is_ok_and(|pdf| pdf.len() < 100_000)));
+    let replies = run(11_900_000);
+    assert!(replies[..3].iter().all(Result::is_ok));
+    assert_eq!(replies[3], Err((6, Vec::new())));
+}
+
+/// So do the joined contents of included pages.
+#[test]
+fn joined_contents_share_the_ceiling() {
+    let page = page_file(stream("/Filter /FlateDecode", &miniz_oxide::deflate::compress_to_vec_zlib(&vec![b' '; 1_000_000], 9)), 2);
+    for level in [0, 9] {
+        let mut job = Job::new(8);
+        settings(&mut job, 8, [level, 1, 5], Settings::default());
+        let mut marks = Marks::default();
+        for number in 1..=3 {
+            send_page(&mut job, number, &page);
+            marks.image(0, 60 * PT, number as i32, 10 * PT, 10 * PT);
+        }
+        job.page(0, &marks, None).render(0, 0, 1);
+        let run = |most: u64| job.run_on(Server::with_max_pdf(Some(most))).pop().unwrap();
+        assert!(run(6_100_000).is_ok());
+        assert_eq!(run(5_900_000), Err((6, Vec::new())), "{level}");
+    }
+}
+
+/// Below PDF 1.5 no 16-bit samples, below 1.4 no alpha channel, as pdfTeX
+/// of TeX Live 2026 writes them.
+#[test]
+fn old_versions_have_no_wide_samples_and_no_alpha() {
+    let pngs = pngs();
+    let head = |pdf: &[u8]| {
+        let head = stream_object(pdf, 1).0;
+        (head.contains("/BitsPerComponent 16"), head.contains("/SMask"))
+    };
+    let mut server = Server::new();
+    for name in ["rgba 16", "gray and alpha 16", "rgb 16", "rgba", "transparent"] {
+        let file = &pngs.iter().find(|png| png.0 == name).unwrap().1;
+        let (wide, alpha) = (name.ends_with("16"), name != "rgb 16");
+        let samples = |pdf: &[u8]| {
+            let (head, data) = stream_object(pdf, 1);
+            if head.contains("/FlateDecode") { inflate_zlib(&data, false, 1 << 20).unwrap() } else { data }
+        };
+        for high in [false, true] {
+            for level in [0, 9] {
+                // One server: what it keeps is kept by version too.
+                let mut run = |major, minor| {
+                    let job = png_job(8, [level, major, minor], file, high, b"");
+                    let pdf = job.pdf();
+                    for (kind, payload) in job.messages {
+                        if let Step::Reply(wire::DONE, reply) = server.handle(kind, payload) {
+                            assert!(reply[5..][..pdf.len()] == pdf);
+                        }
+                    }
+                    pdf
+                };
+                for (major, minor) in [(1, 5), (2, 0)] {
+                    assert_eq!(head(&run(major, minor)), (wide && high, alpha), "{name}");
+                }
+                assert_eq!(head(&run(1, 4)), (false, alpha), "{name}");
+                let old = run(1, 3);
+                assert_eq!(head(&old), (false, false), "{name}");
+                check_table(&old);
+                assert!(samples(&old) == samples(&run(1, 4)));
+            }
+        }
     }
 }
 

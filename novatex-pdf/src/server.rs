@@ -368,6 +368,9 @@ impl Server {
                 self.job.pages.truncate(count);
             }
             wire::RENDER => {
+                if let Ok(mut packed) = self.packed.lock() {
+                    packed.forget_pictures();
+                }
                 let mode = r.u8()?;
                 let start = r.u32()? as usize;
                 let end = r.u32()? as usize;

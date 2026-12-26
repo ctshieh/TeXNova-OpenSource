@@ -20,8 +20,8 @@ the three. The fields before them are required too: a job that numbers
 nothing sends a `last` of 0, no ID, no banner and an empty producer.
 
 - **Engine 0 (pdfTeX mode).** The file starts with `%PDF-<major>.<minor>`.
-  This backend writes the rest of the file alike for every version. (pdfTeX
-  leaves out /ProcSet in 2.0 and writes `/PTEX_` for `/PTEX.` in its keys.)
+  Of the rest of the file only the samples of PNGs depend on it, see below.
+  (pdfTeX leaves out /ProcSet in 2.0 and writes `/PTEX_` for `/PTEX.` in its keys.)
 - With a level above 0 the streams that the backend makes itself are written
   with /FlateDecode, each only when that makes the file shorter, its
   `/Filter` entry included: page contents, form contents, /ToUnicode maps,
@@ -38,6 +38,17 @@ nothing sends a `last` of 0, no ID, no banner and an empty producer.
   at level 6 when the job's level is higher: 9 takes about three times as long
   and saves less than 1 %. An attr that names a /Filter or
   /DecodeParms leaves the picture and its /SMask as they are.
+- As in pdfTeX, samples have 16 bits only from PDF 1.5 on, whatever
+  `\pdfimagehicolor` is, and a picture has an /SMask only from 1.4 on. Below
+  1.4 the alpha channel is dropped. (For a transparent color or palette
+  pdfTeX leaves the alpha values between the samples there, which gives a
+  damaged picture; this backend writes the colors only.)
+- What is unpacked of PNGs and of joined page contents counts for the PDF's
+  ceiling (`--max-pdf-bytes`) with its unpacked size, as at level 0, for all
+  of a render together, whether an earlier render had it or not. (With a
+  level above 0 an interlaced PNG counts at its file's depth if that is
+  more.) A picture that does not fit is ERROR 6 before it is unpacked. All else counts as it
+  is written.
 - Font programs, pictures whose data is copied from their file (JPEG, other
   PNGs) and all else of an included PDF file are written as before at every
   level. So contents in one stream are copied with the filters they have.

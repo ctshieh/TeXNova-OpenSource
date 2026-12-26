@@ -2718,14 +2718,32 @@ pub(crate) struct Pdf {
     /// NTPF 1.8: None in earlier jobs and in XeTeX mode's part.
     format: Option<FileFormat>,
     packed: Option<Arc<Mutex<packed::PackedStreams>>>,
+    /// How much longer `data` would be at level 0.
+    saved: u64,
 }
 
 /// What a compressed stream's dictionary has more than a plain one's.
 const FLATE: &str = "/Filter /FlateDecode ";
 
-/// Whether dictionary entries of the job may name a filter.
+/// Whether dictionary entries of the job may name a filter; a name can have
+/// any of its characters as `#` and two hexadecimal digits.
 fn names_filter(attr: &[u8]) -> bool {
-    [b"/Filter".as_slice(), b"/DecodeParms"].iter().any(|key| attr.windows(key.len()).any(|window| window == *key))
+    let hex = |at: usize| attr.get(at).and_then(|&byte| char::from(byte).to_digit(16));
+    let mut plain = Vec::with_capacity(attr.len());
+    let mut at = 0;
+    while let Some(&byte) = attr.get(at) {
+        match (byte, hex(at + 1), hex(at + 2)) {
+            (b'#', Some(high), Some(low)) => {
+                plain.push((high * 16 + low) as u8);
+                at += 3;
+            }
+            _ => {
+                plain.push(byte);
+                at += 1;
+            }
+        }
+    }
+    [b"/Filter".as_slice(), b"/DecodeParms"].iter().any(|key| plain.windows(key.len()).any(|window| window == *key))
 }
 
 impl Pdf {
@@ -2747,6 +2765,7 @@ impl Pdf {
             alpha_group: None,
             format: None,
             packed: None,
+            saved: 0,
         }
     }
 
@@ -2803,6 +2822,26 @@ impl Pdf {
         Ok(())
     }
 
+    /// `room` for `size` unpacked bytes of a picture or page as at level 0, where
+    /// nothing is compressed: a small file can unpack to gigabytes, and what
+    /// a render unpacks is bounded by the PDF's ceiling at every level.
+    fn room_unpacked(&self, size: usize) -> Result<(), PdfError> {
+        if size > self.left_unpacked() {
+            return Err(PdfError::SizeLimit);
+        }
+        Ok(())
+    }
+
+    /// The bytes the PDF could still take at level 0.
+    fn left_unpacked(&self) -> usize {
+        (self.left() as u64).saturating_sub(self.saved) as usize
+    }
+
+    /// `size` bytes are written as `packed` ones and a filter's name.
+    fn note_saved(&mut self, size: usize, packed: usize) {
+        self.saved += (size - packed).saturating_sub(FLATE.len()) as u64;
+    }
+
     /// The bytes the PDF can still take.
     pub(crate) fn left(&self) -> usize {
         self.most.saturating_sub(self.data.len() as u64) as usize
@@ -2847,7 +2886,10 @@ impl Pdf {
     /// level says (NTPF 1.8). `stream` and `raw_stream` write data as given.
     fn own_stream(&mut self, id: usize, data: &[u8]) -> Result<(), PdfError> {
         match self.pack(data) {
-            Some(packed) => self.stream(id, FLATE, &[&packed]),
+            Some(packed) => {
+                self.note_saved(data.len(), packed.len());
+                self.stream(id, FLATE, &[&packed])
+            }
             None => self.stream(id, "", &[data]),
         }
     }
@@ -2857,6 +2899,7 @@ impl Pdf {
     pub(crate) fn own_raw_stream(&mut self, id: usize, mut head: Vec<u8>, attr: &[u8], data: &[u8]) -> Result<(), PdfError> {
         match self.pack(data).filter(|_| !names_filter(attr)) {
             Some(packed) => {
+                self.note_saved(data.len(), packed.len());
                 head.extend_from_slice(b"/Filter /FlateDecode\n");
                 self.raw_stream(id, &head, &packed)
             }
