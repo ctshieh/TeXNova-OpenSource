@@ -272,6 +272,36 @@ fn unpacked_pictures_follow_the_level() {
     }
 }
 
+/// Levels above 6 are 6 for a picture's samples and its alpha channel;
+/// lower ones are as given.
+#[test]
+fn pictures_are_compressed_at_level_6_at_most() {
+    // Text-like rows, for which every level finds something else.
+    let mut state = 1u32;
+    let mut raw = Vec::new();
+    for _ in 0..200 {
+        raw.push(0);
+        for _ in 0..100 {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            raw.extend_from_slice(&b"the quick brown fox jumps over a lazy dog, again"[(state >> 16) as usize % 11 * 4..][..8]);
+        }
+    }
+    let file = png((200, 200), 8, 6, 0, &[], &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6));
+    let pdf = |level| png_job(8, [level, 1, 5], &file, false, b"").pdf();
+    let six = pdf(6);
+    // The page's own content is too short to be compressed.
+    assert_eq!(flate(&six), 2);
+    for level in 7..=9 {
+        assert!(pdf(level) == six, "{level}");
+    }
+    let lower: Vec<Vec<u8>> = (1..=5).map(pdf).collect();
+    assert!(lower[0].len() > six.len() && lower.iter().all(|pdf| *pdf != six));
+    // Compressing at 9 would give other bytes.
+    let written = stream_object(&six, 1).1;
+    let samples = inflate_zlib(&written, false, 1 << 20).unwrap();
+    assert!(miniz_oxide::deflate::compress_to_vec_zlib(&samples, 9) != written);
+}
+
 /// A part that would get longer stays as it is, also from what was kept,
 /// and an attr with a filter gets no second one.
 #[test]

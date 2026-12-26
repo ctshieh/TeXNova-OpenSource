@@ -638,6 +638,10 @@ pub(crate) fn write_image(
     }
 }
 
+/// The level of a picture's samples at most: 9, pdfTeX's default, takes three
+/// times as long as 6 for a screenshot and saves less than 1 %.
+const MOST_LEVEL: u8 = 6;
+
 fn write_png(
     pdf: &mut Pdf,
     number: usize,
@@ -650,7 +654,7 @@ fn write_png(
     // NTPF 1.8, pdfTeX mode: the job's level. Its attr, all `head` has so
     // far, can name a filter.
     let level = pdf.format.map_or(0, |format| format.level);
-    let level = if super::names_filter(&head) { 0 } else { level };
+    let level = if super::names_filter(&head) { 0 } else { level.min(MOST_LEVEL) };
     // A stream of decoded samples, compressed in XeTeX mode.
     let decoded = |pdf: &mut Pdf, number: usize, head: &[u8], body: &[u8]| {
         if options.compress {

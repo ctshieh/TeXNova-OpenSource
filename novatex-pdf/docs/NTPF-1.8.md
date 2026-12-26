@@ -34,7 +34,9 @@ nothing sends a `last` of 0, no ID, no banner and an empty producer.
   channel, a palette or a transparent color, an interlaced one, one of 16 bits
   without `\pdfimagehicolor`, and so on): the picture, its /SMask and its
   palette, each a stream of its own, with plain /FlateDecode and no
-  predictor, as pdfTeX writes them. An attr that names a /Filter or
+  predictor, as pdfTeX writes them. The picture and its /SMask are compressed
+  at level 6 when the job's level is higher: 9 takes about three times as long
+  and saves less than 1 %. An attr that names a /Filter or
   /DecodeParms leaves the picture and its /SMask as they are.
 - Font programs, pictures whose data is copied from their file (JPEG, other
   PNGs) and all else of an included PDF file are written as before at every
