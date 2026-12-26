@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Ported to Rust from parts of these files, and changed:
+//   dvipdfmx, pdfencoding.c:
+//     Copyright (C) 2002-2021 by Jin-Hwan Cho, Matthias Franz, and Shunsaku Hirata, the dvipdfmx project team.
+//     Copyright (C) 1998, 1999 by Mark A. Wicks <mwicks@kettering.edu>
+// Changed by TeXNova between 2026-12-17 and 2026-12-24.
 //! The XeTeX PDF backend: a port of xdvipdfmx (dvipdfm-x) driven by page
 //! marks, so XeTeX mode writes the PDF xelatex writes.
 

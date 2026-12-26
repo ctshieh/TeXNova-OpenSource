@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Ported to Rust from parts of these files, and changed:
+//   dvipdfmx, sfnt.c, tt_table.c, tt_aux.c:
+//     Copyright (C) 2002-2020 by Jin-Hwan Cho and Shunsaku Hirata, the dvipdfmx project team.
+//   dvipdfmx, cidtype2.c:
+//     Copyright (C) 2002-2021 by Jin-Hwan Cho and Shunsaku Hirata, the dvipdfmx project team.
+// Changed by TeXNova between 2026-12-17 and 2026-12-18.
 //! sfnt containers as xdvipdfmx reads them (sfnt.c, tt_table.c): the
 //! table directory of a TrueType, OpenType or collection face, and the
 //! FontFile2 writer.

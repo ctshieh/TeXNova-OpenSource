@@ -1,3 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Ported to Rust from parts of these files, and changed:
+//   dvipdfmx, spc_color.c, spc_pdfm.c:
+//     Copyright (C) 2002-2020 by Jin-Hwan Cho and Shunsaku Hirata, the dvipdfmx project team.
+//     Copyright (C) 1998, 1999 by Mark A. Wicks <mwicks@kettering.edu>
+//   dvipdfmx, dvi.c:
+//     Copyright (C) 2002-2021 by Jin-Hwan Cho and Shunsaku Hirata, the dvipdfmx project team.
+//     Copyright (C) 2012-2015 by Khaled Hosny <khaledhosny@eglug.org>
+//     Copyright (C) 1998, 1999 by Mark A. Wicks <mwicks@kettering.edu>
+// Changed by TeXNova between 2026-12-17 and 2026-12-26.
 //! The specials xelatex documents use: spc_color.c, spc_pdfm.c (code,
 //! literal, colors, transforms, content, objects, put, stream), and the
 //! page size scan of dvi.c.

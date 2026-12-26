@@ -1,4 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Adapted to Rust from parts of tex.web (TeX), whose own notice is:
+//   This program is copyright (C) 1982 by D. E. Knuth; all rights are reserved.
+//   Modifications are permitted, but only if the resulting file is not
+//   named tex.web.
+// This file is not tex.web.
+// Changed by TeXNova between 2026-12-16 and 2026-12-24.
 #![allow(dead_code)]
 //! TeX WEB §30. Parse the metrics used by box packing and DVI positioning.
 

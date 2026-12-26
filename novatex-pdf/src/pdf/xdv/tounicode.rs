@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Ported to Rust from parts of these files, and changed:
+//   dvipdfmx, tt_cmap.c, tt_gsub.c, cmap_write.c:
+//     Copyright (C) 2002-2020 by Jin-Hwan Cho and Shunsaku Hirata, the dvipdfmx project team.
+// Changed by TeXNova between 2026-12-17 and 2026-12-24.
 //! ToUnicode CMaps: xdvipdfmx's reverse lookup of an OpenType font's cmap,
 //! GSUB and glyph names (tt_cmap.c otf_create_ToUnicode_stream, tt_gsub.c
 //! otl_gsub_add_ToUnicode), and the CMap writer (cmap_write.c).
