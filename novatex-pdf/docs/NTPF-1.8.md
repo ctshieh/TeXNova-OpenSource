@@ -36,7 +36,20 @@ nothing sends a `last` of 0, no ID, no banner and an empty producer.
   level, and never gets a second filter. (Packages set level 0 around such an
   object, for example XMP metadata, and the message does not carry that.)
 - **Engine 1 (XeTeX mode).** The three fields are read and checked, and
-  otherwise ignored: the XDV driver's rules hold.
+  otherwise ignored: the XDV driver's rules hold (part 2).
 - RENDER mode 1 and the renders of a page range follow the same rules. The
   bytes of a PDF do not depend on earlier renders.
 - The marks, numbers, lengths of the lists and all replies are those of 1.7.
+
+## 2. XeTeX mode: the version specials
+
+In a job of minor version 8, RENDER mode 0, the specials `pdf:majorversion
+<n>` and `pdf:minorversion <n>` of the job's first page set the version in
+the file's header, also when the range rendered begins later. The last of
+each counts; without them they are 1 and 7. Specials on other pages are
+ignored, as by the XDV driver.
+
+Versions 1.5 to 1.9 and 2.0 are written. Any other leaves `%PDF-1.7`. That
+includes 1.3 and 1.4, for which the XDV driver writes a file without object
+streams and with a cross-reference table; this backend does not. Earlier
+minor versions ignore both specials.

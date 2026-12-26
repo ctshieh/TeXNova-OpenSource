@@ -119,6 +119,45 @@ pub(crate) fn form_special(text: &[u8]) -> Option<FormSpecial<'_>> {
     }
 }
 
+/// The PDF version that the first page's pdf:majorversion and
+/// pdf:minorversion ask for, the last of each: 1.5 to 1.9 or 2.0. None for
+/// others: 1.3 and 1.4 have no object streams, which this driver writes.
+pub(crate) fn pdf_version<'t>(texts: impl Iterator<Item = &'t [u8]>) -> Option<(u8, u8)> {
+    let (mut major, mut minor) = (1, 7);
+    for text in texts {
+        let mut at = 0;
+        skip_white(text, &mut at);
+        let Some(mut rest) = text[at..].strip_prefix(b"pdf:") else { continue };
+        let mut word = || {
+            let mut at = 0;
+            skip_white(rest, &mut at);
+            let word = c_ident(rest, &mut at);
+            rest = &rest[at..];
+            word
+        };
+        let slot = match word().as_deref() {
+            Some("majorversion") => &mut major,
+            Some("minorversion") => &mut minor,
+            _ => continue,
+        };
+        let mut at = 0;
+        skip_white(rest, &mut at);
+        if matches!(rest.get(at), Some(b'=')) {
+            at += 1;
+            skip_white(rest, &mut at);
+        }
+        if matches!(rest.get(at), Some(b'+')) {
+            at += 1;
+        }
+        let digits = rest[at..].iter().take_while(|byte| byte.is_ascii_digit());
+        // A larger number is no version either.
+        if rest.get(at).is_some_and(u8::is_ascii_digit) {
+            *slot = digits.fold(0u8, |value, digit| value.saturating_mul(10).saturating_add(digit - b'0'));
+        }
+    }
+    matches!((major, minor), (1, 5..=9) | (2, 0)).then_some((major, minor))
+}
+
 /// spc_util_read_dimtrns: a size and a transformation.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Dimensions {

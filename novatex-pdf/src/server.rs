@@ -652,6 +652,7 @@ impl Server {
                     xetex: settings.xetex,
                     xetex_producer: settings.producer.filter(|_| settings.xetex),
                     xetex_page_attr: settings.xetex && self.minor >= 6,
+                    xetex_version: settings.xetex && self.minor >= 8,
                     info_omit_date: settings.info_omit_date,
                     names: tables.font_names(),
                     form_page,

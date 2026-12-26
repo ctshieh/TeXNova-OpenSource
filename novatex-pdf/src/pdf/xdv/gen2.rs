@@ -66,8 +66,20 @@ pub(crate) fn write(
     // The job's objects, links, destinations, outlines and images, as the
     // pdfTeX-mode writer writes them.
     let prelude = crate::pdf::xetex_records(pages, &interp, range.clone(), document)?;
-    let pdf = super::doc::write_document(&mut interp, &glyph_list(), range.clone(), Some(&document.settings.clock), prelude.as_ref(), &page_attrs)
+    let mut pdf = super::doc::write_document(&mut interp, &glyph_list(), range.clone(), Some(&document.settings.clock), prelude.as_ref(), &page_attrs)
         .map_err(|(font, reason)| PdfError::NativeFontFile { font, reason })?;
+    // NTPF 1.8: the whole job's first page says the version; nothing else
+    // in the file depends on it.
+    if document.xetex_version {
+        let specials = pages.first().into_iter().flat_map(|page| page.marks()).filter_map(|mark| match mark {
+            Mark::Special { text, .. } => Some(&text[..]),
+            _ => None,
+        });
+        if let Some((major, minor)) = super::specials::pdf_version(specials).filter(|_| pdf.starts_with(super::obj::HEADER)) {
+            pdf[5] = b'0' + major;
+            pdf[7] = b'0' + minor;
+        }
+    }
     let own = forms.iter().filter_map(|mark| match mark {
         Mark::Form { object, marks, .. } => Some((*object, marks.as_slice())),
         _ => None,

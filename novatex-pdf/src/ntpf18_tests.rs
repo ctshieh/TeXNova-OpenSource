@@ -253,6 +253,52 @@ fn xetex_mode_ignores_the_fields() {
     }
 }
 
+/// pdf:majorversion and pdf:minorversion, as xdvipdfmx of TeX Live 2026
+/// reads them; what it writes for 1.4 and for versions it does not know is
+/// not done.
+#[test]
+fn version_specials_in_xetex_mode() {
+    let run = |minor, first: &[&str], second: &[&str], range: (u32, u32)| {
+        let mut job = Job::new(minor);
+        settings(&mut job, minor, [9, 1, 5], Settings::default());
+        let at = settings_at(&job);
+        job.messages[at].1[0] = 1;
+        for (index, specials) in [first, second].into_iter().enumerate() {
+            let mut marks = Marks::default();
+            marks.rule(0, 5 * PT, 90 * PT, PT);
+            for special in specials {
+                marks.special(special.as_bytes());
+            }
+            job.page(index as u32, &marks, None);
+        }
+        job.render(0, range.0, range.1);
+        job.pdf()
+    };
+    let base = run(8, &[], &[], (0, 2));
+    assert!(base == run(7, &[], &[], (0, 2)) && base.starts_with(b"%PDF-1.7\n"));
+    for (specials, version) in [
+        (&["pdf:majorversion 2", "pdf:minorversion 0"][..], "2.0"),
+        (&["pdf:minorversion 5", "pdf:minorversion 6"], "1.6"),
+        (&[" pdf: minorversion =5.9 x"], "1.5"),
+        (&["pdf:minorversion +05"], "1.5"),
+        (&["pdf:minorversion 6", "pdf:minorversion x", "pdf:minorversion"], "1.6"),
+        (&["pdf:majorversion 2", "pdf:minorversion 0", "pdf:minorversion 5", "pdf:majorversion 1"], "1.5"),
+        (&["pdf:minorversion5", "pdf:MinorVersion 5", "x:minorversion 5", "pdf:"], "1.7"),
+        (&["pdf:minorversion 4"], "1.7"),
+        (&["pdf:majorversion 2"], "1.7"),
+        (&["pdf:majorversion 3", "pdf:minorversion 0"], "1.7"),
+        (&["pdf:minorversion 261"], "1.7"),
+        (&["pdf:minorversion 99999999999999999999"], "1.7"),
+    ] {
+        let pdf = run(8, specials, &[], (0, 2));
+        assert_eq!(String::from_utf8_lossy(&pdf[..8]), format!("%PDF-{version}"), "{specials:?}");
+        assert!(pdf[8..] == base[8..], "{specials:?}");
+        assert!(run(7, specials, &[], (0, 2)) == base);
+    }
+    assert!(run(8, &[], &["pdf:minorversion 5"], (0, 2)) == base);
+    assert!(run(8, &["pdf:minorversion 5"], &[], (1, 2)).starts_with(b"%PDF-1.5\n"));
+}
+
 /// Mode 1 and a range of a preview follow the fields too.
 #[test]
 fn other_renders_follow_the_fields() {

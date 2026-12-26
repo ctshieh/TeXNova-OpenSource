@@ -183,6 +183,8 @@ pub struct Document {
     /// XeTeX mode, NTPF 1.6: a page's page_attr goes into its page object
     /// and nothing else of its PDF record counts.
     pub(crate) xetex_page_attr: bool,
+    /// XeTeX mode, NTPF 1.8: pdf:majorversion and pdf:minorversion count.
+    pub(crate) xetex_version: bool,
     /// \pdfinfoomitdate was positive at the end of the job.
     pub(crate) info_omit_date: bool,
     /// The numbers the job assigned beyond its object table (NTPF 1.1).
