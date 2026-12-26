@@ -1666,7 +1666,7 @@ fn a_program_in_unusual_writing() {
         let at = private.windows(list.len()).position(|part| part == list.as_bytes()).unwrap();
         [&private[..at], new.as_bytes(), &private[at + list.len()..]].concat()
     };
-    let subrs = |count: &str| format!("/Subrs {count} dup 0 5 RD abcde NP\rdup 1 5 RD fghij NP\rND\r2 index {list}");
+    let subrs = |count: &str| format!("/Subrs {count} dup 0 5 RD abcde NP\rdup 1 5 RD fghij NP\rND\u{d}2 index {list}");
     for new in [
         "/CharStrings 2. dict dup begin\r",
         "/CharStrings 2.0 dict dup begin\r",
