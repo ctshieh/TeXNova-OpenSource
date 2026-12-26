@@ -68,8 +68,8 @@ pub(crate) fn write(
     let prelude = crate::pdf::xetex_records(pages, &interp, range.clone(), document)?;
     let mut pdf = super::doc::write_document(&mut interp, &glyph_list(), range.clone(), Some(&document.settings.clock), prelude.as_ref(), &page_attrs)
         .map_err(|(font, reason)| PdfError::NativeFontFile { font, reason })?;
-    // NTPF 1.8: the whole job's first page says the version; nothing else
-    // in the file depends on it.
+    // NTPF 1.8: the whole job's first page says the version. Only the
+    // header follows it.
     if document.xetex_version {
         let specials = pages.first().into_iter().flat_map(|page| page.marks()).filter_map(|mark| match mark {
             Mark::Special { text, .. } => Some(&text[..]),

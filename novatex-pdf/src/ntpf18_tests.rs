@@ -11,10 +11,14 @@ use crate::wire::{self, Writer};
 
 /// SETTINGS of a job of `minor`, with 1.8's fields if it has them.
 fn settings(job: &mut Job, minor: u16, format: [u8; 3], settings: Settings<'_>) {
+    let numbered = settings.numbering.is_some();
     job.settings(settings);
     let payload = &mut job.messages.last_mut().unwrap().1;
-    // No numbers, no ID; no banner, no producer.
-    payload.extend_from_slice(&[0; 5]);
+    // No numbers, no ID.
+    if !numbered {
+        payload.extend_from_slice(&[0; 5]);
+    }
+    // No banner, no producer.
     payload.extend_from_slice(&[0; 5]);
     if minor >= 8 {
         payload.extend_from_slice(&format);
@@ -169,6 +173,65 @@ fn raw_streams_stay_as_sent() {
         // No stream has two.
         assert!(objects(&pdf).values().all(|(text, _)| text.matches("/Filter").count() <= 1));
     }
+}
+
+/// A picture's attr with a filter: the joined contents get no second one.
+#[test]
+fn an_included_page_with_a_filter_in_its_attr() {
+    let content = "q 1 0 0 rg 1 1 3 3 re f Q\n".repeat(8);
+    let run = |attr: &[u8]| {
+        let mut job = Job::new(8);
+        settings(&mut job, 8, [9, 1, 5], Settings::default());
+        send_page(&mut job, 1, &page_file(stream("", content.as_bytes()), 3));
+        let payload = &mut job.messages.last_mut().unwrap().1;
+        payload.splice(5..9, [&(attr.len() as u32).to_le_bytes(), attr].concat());
+        let mut marks = Marks::default();
+        marks.image(0, 60 * PT, 1, 10 * PT, 10 * PT);
+        job.page(0, &marks, None).render(0, 0, 1);
+        stream_object(&job.pdf(), 1).0
+    };
+    assert!(run(b"/A 1").contains("/Filter /FlateDecode"));
+    let head = run(b"/Filter []");
+    assert!(head.matches("/Filter").count() == 1 && !head.contains("/FlateDecode"), "{head}");
+}
+
+/// A job that numbers its objects as pdfTeX does: contents, resources of a
+/// form and the pages' group under the job's numbers.
+#[test]
+fn a_numbered_job_follows_the_fields() {
+    let run = |minor, format| {
+        let mut job = Job::new(minor);
+        settings(&mut job, minor, format, Settings { numbering: Some((12, Some(b"[<00> <00>]"))), ..Settings::default() });
+        send_stream(&mut job, 1, RAW, b"");
+        let mut inner = Marks::default();
+        for index in 0..30 {
+            inner.rule(index * PT, 0, PT / 2, PT);
+        }
+        send_form(&mut job, 2, &FormObject { number: 5, ..FormObject::default() }, &inner);
+        send_page(&mut job, 3, &page_file(stream("", &b"0 0 1 rg 1 1 3 3 re f\n".repeat(8)), 3));
+        job.page_object(4, 1).page_object(9, 2);
+        for (index, numbers) in [(0, (6, 7, Some(8))), (1, (10, 11, None))] {
+            let mut marks = Marks::default();
+            for line in 0..20 {
+                marks.rule(0, line * 5 * PT, 90 * PT, PT);
+            }
+            marks.form(0, 50 * PT, 2, &inner).image(0, 60 * PT, 3, 10 * PT, 10 * PT);
+            job.page(index, &marks, Some(numbers));
+            // 1.4: the alpha group.
+            job.messages.last_mut().unwrap().1.extend_from_slice(&[12, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        job.render(0, 0, 2);
+        job.record(&format!("numbered-{minor}-{}", format[0]));
+        job.pdf()
+    };
+    let (old, none, best) = (run(7, [0; 3]), run(8, [0, 1, 5]), run(8, [9, 1, 5]));
+    assert!(old == none);
+    check_table(&best);
+    assert!(plain(&best) == plain(&none));
+    let all = objects(&best);
+    assert!(all[&2].0.contains("/Resources 5 0 R") && all[&4].0.contains("/Group 12 0 R /Resources 6 0 R /Contents 7 0 R"), "{all:?}");
+    let packed: Vec<usize> = all.iter().filter(|(_, (text, _))| text.contains("/FlateDecode")).map(|(number, _)| *number).collect();
+    assert_eq!(packed, [2, 3, 7, 11]);
 }
 
 #[test]

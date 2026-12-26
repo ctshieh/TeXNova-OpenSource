@@ -1541,12 +1541,7 @@ impl XObjects<'_> {
                 )
                 .as_bytes(),
             );
-            // \pdfxform's own attr can name a filter: never a second one.
-            if [b"/Filter".as_slice(), b"/DecodeParms"].iter().any(|key| attr.windows(key.len()).any(|window| window == *key)) {
-                pdf.raw_stream(*object as usize, &head, &content)?;
-            } else {
-                pdf.own_raw_stream(*object as usize, head, &content)?;
-            }
+            pdf.own_raw_stream(*object as usize, head, attr, &content)?;
         }
         if resources.images.is_empty() && resources.forms.is_empty() {
             return Ok(String::new());
@@ -2852,10 +2847,11 @@ impl Pdf {
         }
     }
 
-    /// own_stream with the entries `head`, which name no filter, as
-    /// raw_stream takes them.
-    pub(crate) fn own_raw_stream(&mut self, id: usize, mut head: Vec<u8>, data: &[u8]) -> Result<(), PdfError> {
-        match self.pack(data) {
+    /// own_stream with the entries `head`, as raw_stream takes them. The
+    /// job's text among them, `attr`, can name a filter: never a second one.
+    pub(crate) fn own_raw_stream(&mut self, id: usize, mut head: Vec<u8>, attr: &[u8], data: &[u8]) -> Result<(), PdfError> {
+        let filtered = [b"/Filter".as_slice(), b"/DecodeParms"].iter().any(|key| attr.windows(key.len()).any(|window| window == *key));
+        match self.pack(data).filter(|_| !filtered) {
             Some(packed) => {
                 head.extend_from_slice(b"/Filter /FlateDecode\n");
                 self.raw_stream(id, &head, &packed)

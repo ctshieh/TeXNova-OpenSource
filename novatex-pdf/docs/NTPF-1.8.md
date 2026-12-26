@@ -20,15 +20,16 @@ the three. The fields before them are required too: a job that numbers
 nothing sends a `last` of 0, no ID, no banner and an empty producer.
 
 - **Engine 0 (pdfTeX mode).** The file starts with `%PDF-<major>.<minor>`.
-  Nothing else in the file depends on the version.
+  This backend writes the rest of the file alike for every version. (pdfTeX
+  leaves out /ProcSet in 2.0 and writes `/PTEX_` for `/PTEX.` in its keys.)
 - With a level above 0 the streams that the backend makes itself are written
   with /FlateDecode, each only when that makes the file shorter, its
   `/Filter` entry included: page contents, form contents, /ToUnicode maps,
   the contents of Type 3 characters, and the contents of an included PDF
   page that are an array of streams, which the backend joins into one. With
   level 0 these are written as they are. (Before 1.8 Type 3 characters were
-  compressed in every job, the others in none.) A form whose attr names a
-  /Filter or /DecodeParms is written as it is.
+  compressed in every job, the others in none.) A form or included
+  page whose attr names a /Filter or /DecodeParms is written as it is.
 - Font programs, bitmap pictures and all else of an included PDF file are
   written as before at every level. So contents in one stream are copied
   with the filters they have.
@@ -52,4 +53,5 @@ ignored, as by the XDV driver.
 Versions 1.5 to 1.9 and 2.0 are written. Any other leaves `%PDF-1.7`. That
 includes 1.3 and 1.4, for which the XDV driver writes a file without object
 streams and with a cross-reference table; this backend does not. Earlier
-minor versions ignore both specials.
+minor versions ignore both specials. Only the header changes; the XDV driver
+also leaves out /CIDSet in 2.0.

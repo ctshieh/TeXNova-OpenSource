@@ -633,7 +633,7 @@ pub(crate) fn write_image(
             pdf.raw_stream(number, &head, &image.data)
         }
         ImageKind::Png(info) => write_png(pdf, number, head, image, info, options),
-        ImageKind::Pdf(included) => write_pdf_page(pdf, imports, number, head, image, included),
+        ImageKind::Pdf(included) => write_pdf_page(pdf, imports, number, head, image, included, attr),
     }
 }
 
@@ -1066,6 +1066,7 @@ fn write_pdf_page(
     mut head: Vec<u8>,
     image: &Image,
     included: &PdfImage,
+    attr: &[u8],
 ) -> Result<(), PdfError> {
     let file = &included.file;
     let key = Arc::as_ptr(file) as *const u8 as usize;
@@ -1201,7 +1202,7 @@ fn write_pdf_page(
                 }
             }
             // Joined here, so the backend's own, as pdfTeX takes it.
-            pdf.own_raw_stream(number, head, &body)?;
+            pdf.own_raw_stream(number, head, attr, &body)?;
         }
         _ => pdf.raw_stream(number, &head, b"")?,
     }
