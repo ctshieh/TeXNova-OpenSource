@@ -43,12 +43,19 @@ nothing sends a `last` of 0, no ID, no banner and an empty producer.
   1.4 the alpha channel is dropped. (For a transparent color or palette
   pdfTeX leaves the alpha values between the samples there, which gives a
   damaged picture; this backend writes the colors only.)
-- What is unpacked of PNGs and of joined page contents counts for the PDF's
-  ceiling (`--max-pdf-bytes`) with its unpacked size, as at level 0, for all
-  of a render together, whether an earlier render had it or not. (With a
-  level above 0 an interlaced PNG counts at its file's depth if that is
-  more.) A picture that does not fit is ERROR 6 before it is unpacked. All else counts as it
-  is written.
+- What is written counts for the PDF's ceiling (`--max-pdf-bytes`) as it is
+  written. At a level above 0 there are two more limits, on what is unpacked
+  to be compressed:
+  - The samples of one PNG, its alpha channel included, are at most as long
+    as the ceiling. An interlaced PNG is put together at its file's depth
+    and counts with that size if it is larger. The joined contents of one
+    included page have the same limit.
+  - All of these in one render together are at most 16 times the ceiling. A
+    PNG counts once, however many objects use it and whether an earlier
+    render had it or not; one that is not kept and is unpacked again counts
+    again.
+
+  What is over a limit is ERROR 6; a PNG is refused before it is unpacked.
 - Font programs, pictures whose data is copied from their file (JPEG, other
   PNGs) and all else of an included PDF file are written as before at every
   level. So contents in one stream are copied with the filters they have.

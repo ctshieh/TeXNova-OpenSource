@@ -354,8 +354,8 @@ fn kept_pictures_change_nothing() {
     }
 }
 
-/// A picture's samples count for the ceiling as at level 0, what is written
-/// as it is.
+/// The samples of one picture have to fit under the ceiling, and what is
+/// written.
 #[test]
 fn a_picture_under_the_ceiling() {
     for (name, file, _) in pngs() {
@@ -392,46 +392,76 @@ fn a_large_picture_is_refused_at_once() {
     assert_eq!(run(8_100_000).unwrap_err().0, 9);
 }
 
-/// All pictures of a render share the ceiling, kept ones too.
+/// All pictures of a render together may unpack to 16 times the ceiling, and
+/// each file counts once, kept from an earlier render or not.
 #[test]
-fn the_pictures_of_a_render_share_the_ceiling() {
-    // 4 MB each.
-    let raw = vec![0; 1000 * 4001];
-    let mut job = Job::new(8);
-    settings(&mut job, 8, [9, 1, 5], Settings::default());
-    for number in 1..=3u32 {
-        let file = png((1000, 1000), 8, 6, 0, &[(b"tEXt", &[number as u8])], &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1));
-        send_page(&mut job, number, &file);
-        let mut marks = Marks::default();
-        marks.image(0, 60 * PT, number as i32, 10 * PT, 10 * PT);
-        job.page(number - 1, &marks, None);
-    }
-    job.render(0, 0, 1).render(0, 1, 2).render(0, 2, 3).render(0, 0, 3);
-    let run = |most: u64| job.run_on(Server::with_max_pdf(Some(most)));
-    let replies = run(12_100_000);
+fn the_pictures_of_a_render_share_a_budget() {
+    // 1 MB each.
+    let raw = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0; 500 * 2001], 1);
+    let job = |files: u32, pages: u32| {
+        let mut job = Job::new(8);
+        settings(&mut job, 8, [9, 1, 5], Settings::default());
+        for number in 1..=pages {
+            let file = (number - 1) % files + 1;
+            send_page(&mut job, number, &png((500, 500), 8, 6, 0, &[(b"tEXt", &[file as u8])], &raw));
+            let mut marks = Marks::default();
+            marks.image(0, 60 * PT, number as i32, 10 * PT, 10 * PT);
+            job.page(number - 1, &marks, None);
+        }
+        job.render(0, 0, 1).render(0, 0, pages - 1).render(0, pages - 1, pages).render(0, 0, pages).render(0, 0, pages);
+        job
+    };
+    let run = |job: &Job, most: u64| job.run_on(Server::with_max_pdf(Some(most)));
+    let replies = run(&job(17, 17), 1_070_000);
     assert!(replies.iter().all(|reply| reply.as_ref().is_ok_and(|pdf| pdf.len() < 100_000)));
-    let replies = run(11_900_000);
+    let replies = run(&job(17, 17), 1_050_000);
     assert!(replies[..3].iter().all(Result::is_ok));
-    assert_eq!(replies[3], Err((6, Vec::new())));
+    assert_eq!(replies[3..], [Err((6, Vec::new())), Err((6, Vec::new()))]);
+    // One alone over the ceiling.
+    assert!(run(&job(2, 2), 990_000).iter().all(|reply| *reply == Err((6, Vec::new()))));
 }
 
-/// So do the joined contents of included pages.
+/// One file sent once and used by many objects is unpacked, and counts, once.
+#[test]
+fn a_picture_used_again_counts_once() {
+    let raw = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0; 500 * 2001], 1);
+    let mut job = png_job(8, [9, 1, 5], &png((500, 500), 8, 6, 0, &[], &raw), false, b"");
+    let object = job.messages.iter().rfind(|(kind, _)| *kind == wire::OBJECT).unwrap().1.clone();
+    let mut marks = Marks::default();
+    for number in 1..=40u32 {
+        let mut object = object.clone();
+        object[..4].copy_from_slice(&number.to_le_bytes());
+        job.messages.push((wire::OBJECT, object));
+        marks.image(0, 60 * PT, number as i32, 10 * PT, 10 * PT);
+    }
+    job.page(0, &marks, None).render(0, 0, 1).render(0, 0, 1);
+    let replies = job.run_on(Server::with_max_pdf(Some(1_050_000)));
+    for reply in &replies[replies.len() - 2..] {
+        assert_eq!(flate(reply.as_ref().unwrap()) / 80, 1);
+    }
+}
+
+/// Joined contents of included pages: at level 0 they are written as long
+/// as they are; else each page has the ceiling and all together the budget.
 #[test]
 fn joined_contents_share_the_ceiling() {
+    // 2 MB each.
     let page = page_file(stream("/Filter /FlateDecode", &miniz_oxide::deflate::compress_to_vec_zlib(&vec![b' '; 1_000_000], 9)), 2);
-    for level in [0, 9] {
+    let run = |level, pages: u32, most: u64| {
         let mut job = Job::new(8);
         settings(&mut job, 8, [level, 1, 5], Settings::default());
         let mut marks = Marks::default();
-        for number in 1..=3 {
+        for number in 1..=pages {
             send_page(&mut job, number, &page);
             marks.image(0, 60 * PT, number as i32, 10 * PT, 10 * PT);
         }
         job.page(0, &marks, None).render(0, 0, 1);
-        let run = |most: u64| job.run_on(Server::with_max_pdf(Some(most))).pop().unwrap();
-        assert!(run(6_100_000).is_ok());
-        assert_eq!(run(5_900_000), Err((6, Vec::new())), "{level}");
-    }
+        job.run_on(Server::with_max_pdf(Some(most))).pop().unwrap().map(|_| ())
+    };
+    let refused = Err((6, Vec::new()));
+    assert_eq!([run(0, 3, 6_100_000), run(0, 3, 5_900_000)], [Ok(()), refused.clone()]);
+    assert_eq!([run(9, 3, 2_100_000), run(9, 3, 1_900_000)], [Ok(()), refused.clone()]);
+    assert_eq!([run(9, 17, 2_150_000), run(9, 17, 2_100_000)], [Ok(()), refused]);
 }
 
 /// Below PDF 1.5 no 16-bit samples, below 1.4 no alpha channel, as pdfTeX

@@ -2,7 +2,8 @@
 //! writes the same pages again on every keystroke, and compressing them
 //! takes longer than all the rest of a long document's render.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use miniz_oxide::deflate::core::{compress_to_output, create_comp_flags_from_zip_params, CompressorOxide, TDEFLFlush, TDEFLStatus};
@@ -12,8 +13,8 @@ use miniz_oxide::deflate::core::{compress_to_output, create_comp_flags_from_zip_
 const MOST: usize = 32 << 20;
 /// What an entry takes besides its bytes, about.
 const ENTRY: usize = 128;
-/// The most bytes kept for pictures, their files and compressed samples.
-/// The files are the server's own as long as it holds them.
+/// The most bytes kept for the compressed samples of pictures. Their files
+/// are the server's own; a picture goes with its file (`forget_pictures`).
 const MOST_PICTURES: usize = 128 << 20;
 
 #[derive(Debug, Default)]
@@ -27,13 +28,23 @@ pub(crate) struct PackedStreams {
     streams: HashMap<Box<[u8]>, Kept>,
     pictures: HashMap<PictureKey, Picture>,
     picture_bytes: usize,
-    /// `swept` for the pictures.
-    pictures_swept: u64,
+    /// The part of `picture_bytes` that this round used.
+    round_bytes: usize,
+    /// Counts the uses of pictures.
+    uses: u64,
+    /// The pictures in the order in which they make room: the oldest round
+    /// first, and in a round the last used first. A render that goes
+    /// through the pages again then misses few pictures, not all.
+    order: BTreeSet<(u64, Reverse<u64>, PictureKey)>,
 }
 
 /// The address of the file's bytes, which `Picture` holds; whether 16-bit
 /// samples and whether the alpha channel are kept.
-type PictureKey = (usize, bool, bool);
+pub(crate) type PictureKey = (usize, bool, bool);
+
+pub(crate) fn picture_key(file: &Arc<[u8]>, hicolor: bool, alpha: bool) -> PictureKey {
+    (file.as_ptr() as usize, hicolor, alpha)
+}
 
 /// A decoded picture's samples and alpha channel.
 #[derive(Debug)]
@@ -41,6 +52,7 @@ struct Picture {
     file: Arc<[u8]>,
     parts: PictureParts,
     round: u64,
+    used: u64,
 }
 
 /// None for a part that compressing does not make shorter, or that the
@@ -49,8 +61,12 @@ pub(crate) type PictureParts = [Option<Arc<[u8]>>; 2];
 
 impl Picture {
     fn cost(&self) -> usize {
-        ENTRY + self.file.len() + self.parts.iter().flatten().map(|part| part.len()).sum::<usize>()
+        parts_cost(&self.parts)
     }
+}
+
+fn parts_cost(parts: &PictureParts) -> usize {
+    ENTRY + parts.iter().flatten().map(|part| part.len()).sum::<usize>()
 }
 
 /// Compresses data that comes in pieces, up to a size.
@@ -109,6 +125,7 @@ impl PackedStreams {
             *self = Self { level, round: self.round, ..Self::default() };
         }
         self.round += 1;
+        self.round_bytes = 0;
     }
 
     /// Pictures whose files nobody else holds any more go.
@@ -117,41 +134,57 @@ impl PackedStreams {
         for (file, ..) in self.pictures.keys() {
             *own.entry(*file).or_default() += 1;
         }
-        self.retain_pictures(|(file, ..), picture| Arc::strong_count(&picture.file) > own[file]);
+        let gone: Vec<PictureKey> = (self.pictures.iter())
+            .filter(|((file, ..), picture)| Arc::strong_count(&picture.file) <= own[file])
+            .map(|(key, _)| *key)
+            .collect();
+        for key in gone {
+            self.take_picture(key);
+        }
     }
 
-    fn retain_pictures(&mut self, keep: impl Fn(&PictureKey, &Picture) -> bool) {
-        let bytes = &mut self.picture_bytes;
-        self.pictures.retain(|key, picture| {
-            let keep = keep(key, picture);
-            if !keep {
-                *bytes -= picture.cost();
-            }
-            keep
-        });
+    fn take_picture(&mut self, key: PictureKey) -> Option<Picture> {
+        let picture = self.pictures.remove(&key)?;
+        self.order.remove(&(picture.round, Reverse(picture.used), key));
+        self.picture_bytes -= picture.cost();
+        if picture.round == self.round {
+            self.round_bytes -= picture.cost();
+        }
+        Some(picture)
+    }
+
+    /// Puts in a picture that is not there, as used now.
+    fn put_picture(&mut self, key: PictureKey, file: Arc<[u8]>, parts: PictureParts) {
+        self.uses += 1;
+        let picture = Picture { file, parts, round: self.round, used: self.uses };
+        self.order.insert((picture.round, Reverse(picture.used), key));
+        self.picture_bytes += picture.cost();
+        self.round_bytes += picture.cost();
+        self.pictures.insert(key, picture);
     }
 
     /// What an earlier render made of a picture.
     pub(crate) fn picture(&mut self, file: &Arc<[u8]>, hicolor: bool, alpha: bool) -> Option<PictureParts> {
-        let picture = self.pictures.get_mut(&(file.as_ptr() as usize, hicolor, alpha))?;
-        picture.round = self.round;
-        Some(picture.parts.clone())
+        let key = picture_key(file, hicolor, alpha);
+        let Picture { file, parts, .. } = self.take_picture(key)?;
+        self.put_picture(key, file, parts.clone());
+        Some(parts)
     }
 
+    /// Keeps a picture if there is room beside those of this round. Others
+    /// go for it, no more than it needs.
     pub(crate) fn keep_picture(&mut self, file: &Arc<[u8]>, hicolor: bool, alpha: bool, parts: PictureParts) {
-        let picture = Picture { file: file.clone(), parts, round: self.round };
-        let cost = picture.cost();
-        if self.picture_bytes.saturating_add(cost) > MOST_PICTURES && self.pictures_swept != self.round {
-            self.pictures_swept = self.round;
-            let round = self.round;
-            self.retain_pictures(|_, picture| picture.round == round);
+        let key = picture_key(file, hicolor, alpha);
+        self.take_picture(key);
+        let cost = parts_cost(&parts);
+        if self.round_bytes.saturating_add(cost) > MOST_PICTURES {
+            return;
         }
-        if self.picture_bytes.saturating_add(cost) <= MOST_PICTURES {
-            self.picture_bytes += cost;
-            if let Some(old) = self.pictures.insert((file.as_ptr() as usize, hicolor, alpha), picture) {
-                self.picture_bytes -= old.cost();
-            }
+        while self.picture_bytes + cost > MOST_PICTURES {
+            let Some(&(.., oldest)) = self.order.first() else { break };
+            self.take_picture(oldest);
         }
+        self.put_picture(key, file.clone(), parts);
     }
 
     /// What `pack` made of `data` in this render or an earlier one.
@@ -243,12 +276,45 @@ mod tests {
         files.clear();
         streams.forget_pictures();
         assert_eq!((streams.pictures.len(), streams.picture_bytes), (0, 0));
-        // A file counts too.
+        // The file is the server's own and does not count.
         let file: Arc<[u8]> = Arc::from(vec![0; MOST_PICTURES]);
         streams.keep_picture(&file, false, true, [None, None]);
-        assert!(streams.pictures.is_empty());
+        assert_eq!((streams.pictures.len(), streams.picture_bytes, streams.order.len()), (1, ENTRY, 1));
         streams.start(1);
-        assert!(streams.pictures.is_empty());
+        assert!(streams.pictures.is_empty() && streams.order.is_empty());
+    }
+
+    /// All pages, one page, all pages again: only what never had room is
+    /// compressed again.
+    #[test]
+    fn a_preview_drops_no_pictures() {
+        let files: Vec<Arc<[u8]>> = (0..70u8).map(|byte| Arc::from([byte])).collect();
+        // As the compressed samples of a screenshot of 2880 by 1800 pixels.
+        let samples: Arc<[u8]> = Arc::from(vec![0u8; 1_960_000]);
+        let fit = MOST_PICTURES / (samples.len() + ENTRY);
+        let render = |streams: &mut PackedStreams, files: &[Arc<[u8]>]| {
+            streams.start(6);
+            let mut missed = 0;
+            for file in files {
+                if streams.picture(file, false, true).is_none() {
+                    missed += 1;
+                    streams.keep_picture(file, false, true, [Some(samples.clone()), None]);
+                }
+            }
+            let cost = |round| streams.pictures.values().filter(|picture| picture.round >= round).map(Picture::cost).sum::<usize>();
+            assert_eq!((streams.picture_bytes, streams.round_bytes), (cost(0), cost(streams.round)));
+            assert!(streams.picture_bytes <= MOST_PICTURES && streams.order.len() == streams.pictures.len());
+            missed
+        };
+        let mut streams = PackedStreams::default();
+        assert_eq!([&files[..60], &files[30..31], &files[..60]].map(|files| render(&mut streams, files)), [60, 0, 0]);
+        // Too many: those over stay over, and one shown alone takes the place of one.
+        let over = files.len() - fit;
+        let mut streams = PackedStreams::default();
+        assert_eq!([&files[..], &files[..], &files[69..], &files[..]].map(|files| render(&mut streams, files)), [70, over, 1, over + 1]);
+        // A new picture on the first page takes the place of one.
+        let mut streams = PackedStreams::default();
+        assert_eq!([&files[1..=fit], &files[..=fit]].map(|files| render(&mut streams, files)), [fit, 2]);
     }
 
     #[test]

@@ -2718,9 +2718,14 @@ pub(crate) struct Pdf {
     /// NTPF 1.8: None in earlier jobs and in XeTeX mode's part.
     format: Option<FileFormat>,
     packed: Option<Arc<Mutex<packed::PackedStreams>>>,
-    /// How much longer `data` would be at level 0.
-    saved: u64,
+    /// At a level above 0: the bytes this render unpacked to compress them,
+    /// and the pictures counted in them.
+    unpacked: u64,
+    unpacked_pictures: std::collections::HashSet<packed::PictureKey>,
 }
+
+/// How many times the PDF's ceiling a render may unpack to compress it.
+const UNPACKED: u64 = 16;
 
 /// What a compressed stream's dictionary has more than a plain one's.
 const FLATE: &str = "/Filter /FlateDecode ";
@@ -2765,7 +2770,8 @@ impl Pdf {
             alpha_group: None,
             format: None,
             packed: None,
-            saved: 0,
+            unpacked: 0,
+            unpacked_pictures: std::collections::HashSet::new(),
         }
     }
 
@@ -2822,24 +2828,32 @@ impl Pdf {
         Ok(())
     }
 
-    /// `room` for `size` unpacked bytes of a picture or page as at level 0, where
-    /// nothing is compressed: a small file can unpack to gigabytes, and what
-    /// a render unpacks is bounded by the PDF's ceiling at every level.
-    fn room_unpacked(&self, size: usize) -> Result<(), PdfError> {
+    /// How many bytes one picture or page may unpack to, to be compressed: a
+    /// small file can unpack to gigabytes. Each has the PDF's ceiling, and
+    /// all of a render together `UNPACKED` times as much.
+    fn left_unpacked(&self) -> usize {
+        let all = self.most.saturating_mul(UNPACKED).saturating_sub(self.unpacked);
+        usize::try_from(self.most.min(all)).unwrap_or(usize::MAX)
+    }
+
+    /// Counts `size` bytes before they are unpacked.
+    fn unpack(&mut self, size: usize) -> Result<(), PdfError> {
         if size > self.left_unpacked() {
             return Err(PdfError::SizeLimit);
         }
+        self.unpacked += size as u64;
         Ok(())
     }
 
-    /// The bytes the PDF could still take at level 0.
-    fn left_unpacked(&self) -> usize {
-        (self.left() as u64).saturating_sub(self.saved) as usize
-    }
-
-    /// `size` bytes are written as `packed` ones and a filter's name.
-    fn note_saved(&mut self, size: usize, packed: usize) {
-        self.saved += (size - packed).saturating_sub(FLATE.len()) as u64;
+    /// `unpack` for a picture, the first time it is written, kept from an
+    /// earlier render or not: so no render depends on another.
+    /// Says whether it is the first time.
+    fn unpack_picture(&mut self, key: packed::PictureKey, size: usize) -> Result<bool, PdfError> {
+        let first = self.unpacked_pictures.insert(key);
+        if first {
+            self.unpack(size)?;
+        }
+        Ok(first)
     }
 
     /// The bytes the PDF can still take.
@@ -2887,7 +2901,6 @@ impl Pdf {
     fn own_stream(&mut self, id: usize, data: &[u8]) -> Result<(), PdfError> {
         match self.pack(data) {
             Some(packed) => {
-                self.note_saved(data.len(), packed.len());
                 self.stream(id, FLATE, &[&packed])
             }
             None => self.stream(id, "", &[data]),
@@ -2899,7 +2912,6 @@ impl Pdf {
     pub(crate) fn own_raw_stream(&mut self, id: usize, mut head: Vec<u8>, attr: &[u8], data: &[u8]) -> Result<(), PdfError> {
         match self.pack(data).filter(|_| !names_filter(attr)) {
             Some(packed) => {
-                self.note_saved(data.len(), packed.len());
                 head.extend_from_slice(b"/Filter /FlateDecode\n");
                 self.raw_stream(id, &head, &packed)
             }

@@ -787,13 +787,10 @@ fn write_png(
     }
     let alpha_size = if with_alpha && color_channels < channels_out { (width * alpha_depth).div_ceil(8) * height } else { 0 };
     let size = (width * color_channels * depth_out).div_ceil(8) * height;
-    // Before anything is unpacked, and also for what is kept, so that no
-    // render depends on another.
-    if level > 0 {
-        // An interlaced picture is put together at the file's depth.
-        let whole = if info.interlace != 0 { info.row_bytes(width) * height } else { 0 };
-        pdf.room_unpacked((size + alpha_size).max(whole))?;
-    }
+    // An interlaced picture is put together at the file's depth.
+    let whole = if info.interlace != 0 { info.row_bytes(width) * height } else { 0 };
+    let unpacked = (size + alpha_size).max(whole);
+    let first = level > 0 && pdf.unpack_picture(super::packed::picture_key(&image.data, options.hicolor, with_alpha), unpacked)?;
     let key: Vec<u16> = match &info.transparency {
         Some(trns) if info.color_type != 3 => trns.chunks(2).map(|pair| u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)])).collect(),
         _ => Vec::new(),
@@ -866,6 +863,10 @@ fn write_png(
         match kept {
             Some(parts) => parts,
             None => {
+                // One that was not kept is unpacked again.
+                if !first {
+                    pdf.unpack(unpacked)?;
+                }
                 let left = pdf.left();
                 let packer = |size: usize| Packer::new(level, size.saturating_sub(super::FLATE.len() + 1).min(left));
                 let (mut color, mut alpha) = (packer(size), packer(alpha_size));
@@ -887,11 +888,6 @@ fn write_png(
     pdf.room(packed_color.as_ref().map_or(size, |part| part.len()) + packed_alpha.as_ref().map_or(alpha_size, |part| part.len()))?;
     // What is not compressed goes into the PDF row by row; only what XeTeX
     // mode compresses, and the alpha channel, waits in memory of its own.
-    for (packed, size) in [(&packed_color, size), (&packed_alpha, alpha_size)] {
-        if let Some(packed) = packed {
-            pdf.note_saved(size, packed.len());
-        }
-    }
     let mut samples_apart = Vec::new();
     let mut alpha = Vec::new();
     if packed_alpha.is_none() {
@@ -1276,10 +1272,13 @@ fn write_pdf_page(
             let mut body = Vec::new();
             let most = inflate::limit(image.data.len());
             let mut stored = 0usize;
+            // What is not compressed is written as long as it is.
+            let compress = pdf.format.is_some_and(|format| format.level > 0) && !super::names_filter(attr);
+            let room = if compress { pdf.left_unpacked() } else { pdf.left() };
             for (index, item) in items.iter().enumerate() {
                 if let Ok(Obj::Stream(dict, raw)) = file.resolve(item) {
                     stored = stored.saturating_add(raw.len());
-                    let left = pdf.left_unpacked().saturating_sub(body.len());
+                    let left = room.saturating_sub(body.len());
                     let data = reader::decode_up_to(&dict, &raw, Some(file), left).map_err(|error| match error {
                         reader::TOO_LONG if left < inflate::limit(raw.len()) => PdfError::SizeLimit,
                         error => fail(error),
@@ -1298,6 +1297,9 @@ fn write_pdf_page(
                 if body.len().max(stored) > most {
                     return Err(PdfError::Image("PDF inclusion: the page's contents unpack to too much data".to_owned()));
                 }
+            }
+            if compress {
+                pdf.unpack(body.len())?;
             }
             // Joined here, so the backend's own, as pdfTeX takes it.
             pdf.own_raw_stream(number, head, attr, &body)?;
