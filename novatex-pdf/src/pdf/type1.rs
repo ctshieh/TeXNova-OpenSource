@@ -76,9 +76,16 @@ pub struct Type1Program {
     pub(crate) packed: std::sync::Mutex<Option<(u8, std::sync::Arc<[u8]>)>>,
     pub(crate) program: std::sync::OnceLock<Option<super::subset::Program>>,
     cut_short: std::sync::OnceLock<bool>,
-    /// The last subset written, by its glyph names: a later PDF of the
-    /// same glyphs reuses it.
-    pub(crate) last_subset: std::sync::Mutex<Option<(Vec<String>, std::sync::Arc<super::subset::Subset>)>>,
+    /// The last subset written: a later PDF of the same glyphs reuses it.
+    last_subset: std::sync::Mutex<Option<LastSubset>>,
+}
+
+/// A subset and what it was made from.
+struct LastSubset {
+    names: Vec<String>,
+    /// The codes that show them, which its /Encoding lists.
+    codes: Vec<(u8, String)>,
+    subset: std::sync::Arc<super::subset::Subset>,
 }
 
 /// Where a glyph name is: at a range of the clear text or of the encoding
@@ -176,17 +183,22 @@ impl<'a> Type1Font<'a> {
         }
         let program = self.program()?;
         let mut last = self.shared.last_subset.lock().unwrap();
-        if let Some((names, subset)) = last.as_ref() {
+        if let Some(LastSubset { names, codes: kept, subset }) = last.as_ref() {
             let tag = subset.name.split('+').next().unwrap_or("");
             // Only when a new subset would get the same tag: the output
             // must not depend on what was written before.
-            if subset.level == level && names.len() == shown.len() && names.iter().zip(shown).all(|(a, b)| a == b) && program.next_tag(shown, taken) == tag {
+            let same_codes = kept.len() == codes.len() && kept.iter().zip(codes).all(|(a, b)| a.0 == b.0 && a.1 == b.1);
+            if subset.level == level && same_codes && names.len() == shown.len() && names.iter().zip(shown).all(|(a, b)| a == b) && program.next_tag(shown, taken) == tag {
                 taken.insert(tag.to_owned());
                 return Some(subset.clone());
             }
         }
         let subset = std::sync::Arc::new(program.subset(shown, codes, taken, level));
-        *last = Some((shown.iter().map(|name| (*name).to_owned()).collect(), subset.clone()));
+        *last = Some(LastSubset {
+            names: shown.iter().map(|name| (*name).to_owned()).collect(),
+            codes: codes.iter().map(|&(code, name)| (code, name.to_owned())).collect(),
+            subset: subset.clone(),
+        });
         Some(subset)
     }
 

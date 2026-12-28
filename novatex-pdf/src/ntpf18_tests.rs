@@ -950,3 +950,41 @@ fn level_cost() {
         }
     }
 }
+
+/// Jobs of one server with the same Type 1 program: each PDF is a new
+/// server's, whatever the level before it was and whichever code showed a
+/// glyph that the program's own encoding has twice (cmr10's Gamma, 0 and 161).
+#[test]
+#[ignore = "needs TeX Live"]
+fn a_program_kept_does_not_change_the_next_pdf() {
+    let font = plain_font(5 * PT);
+    let job = |text: &[u8], level: u8, whole: bool, first: bool| {
+        let mut job = Job::new(8);
+        if first {
+            job.blob(1, &need("cmr10.pfb"));
+        }
+        settings(&mut job, 8, [level, 1, 5], Settings::default());
+        job.font(1, &font, &[0, 1]).type1(1, 1, None, Some("cmr10"), whole, b"\0\0");
+        let mut marks = Marks::default();
+        marks.text(0, 10 * PT, 1, &font, text);
+        job.page(0, &marks, None).render(0, 0, 1);
+        job
+    };
+    for whole in [false, true] {
+        let steps: [(&[u8], u8); 6] = [(b"\x00", 0), (b"\xa1", 0), (b"\xa1", 9), (b"\x00", 9), (b"\x00\xa1", 9), (b"\x00", 1)];
+        let mut chain = Job::new(8);
+        for (index, (text, level)) in steps.into_iter().enumerate() {
+            let next = job(text, level, whole, index == 0).messages;
+            if index == 0 {
+                chain.messages = next;
+            } else {
+                chain.messages.extend(next);
+            }
+        }
+        let pdfs = chain.run();
+        assert_eq!(pdfs.len(), steps.len());
+        for (index, (pdf, (text, level))) in pdfs.into_iter().zip(steps).enumerate() {
+            assert!(pdf.unwrap() == job(text, level, whole, true).pdf(), "{index} {whole}");
+        }
+    }
+}
