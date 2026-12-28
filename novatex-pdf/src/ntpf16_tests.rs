@@ -1681,7 +1681,7 @@ fn a_program_in_unusual_writing() {
         let encrypted = eexec(&private, 55665);
         let program = crate::pdf::subset::Program::parse(&[&clear, &encrypted], [clear.len(), encrypted.len(), 0]).unwrap();
         assert_eq!(program.glyph_names(), [&b".notdef"[..], b"A"].into(), "{new:?}");
-        let subset = program.subset(&["A"].into(), &[(65, "A")], &mut Default::default());
+        let subset = program.subset(&["A"].into(), &[(65, "A")], &mut Default::default(), 0);
         // The subset can be read again, and has them too.
         let plain = crate::pdf::inflate::inflate_zlib(&subset.packed, false, 1 << 20).unwrap();
         let again = crate::pdf::subset::Program::parse(&[&plain], subset.lengths).unwrap();

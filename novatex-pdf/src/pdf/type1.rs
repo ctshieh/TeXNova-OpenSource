@@ -72,7 +72,8 @@ pub struct Type1Font<'a> {
 #[derive(Default)]
 pub struct Type1Program {
     parsed: Option<ParsedProgram>,
-    pub(crate) packed: std::sync::OnceLock<Vec<u8>>,
+    /// With the compress level.
+    pub(crate) packed: std::sync::Mutex<Option<(u8, std::sync::Arc<[u8]>)>>,
     pub(crate) program: std::sync::OnceLock<Option<super::subset::Program>>,
     cut_short: std::sync::OnceLock<bool>,
     /// The last subset written, by its glyph names: a later PDF of the
@@ -168,6 +169,7 @@ impl<'a> Type1Font<'a> {
         shown: &std::collections::BTreeSet<&str>,
         codes: &[(u8, &str)],
         taken: &mut std::collections::HashSet<String>,
+        level: u8,
     ) -> Option<std::sync::Arc<super::subset::Subset>> {
         if !self.subset {
             return None;
@@ -178,14 +180,27 @@ impl<'a> Type1Font<'a> {
             let tag = subset.name.split('+').next().unwrap_or("");
             // Only when a new subset would get the same tag: the output
             // must not depend on what was written before.
-            if names.len() == shown.len() && names.iter().zip(shown).all(|(a, b)| a == b) && program.next_tag(shown, taken) == tag {
+            if subset.level == level && names.len() == shown.len() && names.iter().zip(shown).all(|(a, b)| a == b) && program.next_tag(shown, taken) == tag {
                 taken.insert(tag.to_owned());
                 return Some(subset.clone());
             }
         }
-        let subset = std::sync::Arc::new(program.subset(shown, codes, taken));
+        let subset = std::sync::Arc::new(program.subset(shown, codes, taken, level));
         *last = Some((shown.iter().map(|name| (*name).to_owned()).collect(), subset.clone()));
         Some(subset)
+    }
+
+    /// The whole program, compressed at `level` as pack_font takes it.
+    pub(crate) fn whole_packed(&self, level: u8) -> std::sync::Arc<[u8]> {
+        let mut last = self.shared.packed.lock().unwrap();
+        match last.as_ref() {
+            Some((kept, packed)) if *kept == level => packed.clone(),
+            _ => {
+                let packed: std::sync::Arc<[u8]> = super::pack_font(&self.segments.concat(), level).into();
+                *last = Some((level, packed.clone()));
+                packed
+            }
+        }
     }
 
     /// The parsed program; None for one that is embedded whole as it is

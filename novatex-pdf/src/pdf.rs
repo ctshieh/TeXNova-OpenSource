@@ -651,6 +651,7 @@ fn write_pages(
     let mut leaves: Vec<(usize, Vec<usize>)> = Vec::new();
     let mut content = Vec::new();
     let mut stacks = ColorStacks::new(settings);
+    stacks.short = document.format.is_some();
     let mut first_paper = None;
     let mut first_page_object = None;
     for page in &pages[..range.start] {
@@ -1762,7 +1763,8 @@ fn font_objects<'a>(
             (descriptor, resource.name.to_owned())
         }
         None => {
-            let subset = resource.subset_for(&shared.shown, &shared.codes, tags);
+            let level = pdf.font_level();
+            let subset = resource.subset_for(&shared.shown, &shared.codes, tags, level);
             let file = pdf.reserve();
             let (name, charset) = match &subset {
                 Some(subset) => {
@@ -1776,11 +1778,11 @@ fn font_objects<'a>(
                 }
                 None => {
                     let [length1, length2, length3] = resource.lengths;
-                    let packed = resource.shared.packed.get_or_init(|| deflate::zlib(&resource.segments.concat()));
+                    let packed = resource.whole_packed(level);
                     pdf.stream(
                         file,
                         &format!("/Filter /FlateDecode /Length1 {length1} /Length2 {length2} /Length3 {length3} "),
-                        &[packed],
+                        &[&packed],
                     )?;
                     (resource.name.to_owned(), String::new())
                 }
@@ -2068,6 +2070,8 @@ fn ptex_cmap_text(ordering: Option<&str>, mappings: &[(usize, std::borrow::Cow<'
 pub(crate) struct ColorStacks {
     /// NTPF 1.7: \pdfinterwordspaceon is in force.
     interword: bool,
+    /// NTPF 1.8: contents have the short form of strings and numbers.
+    short: bool,
     /// The object of the back end's space font, once a stream uses it.
     space_font: Option<usize>,
     stacks: Vec<(crate::expand::pdf::ColorStackInit, Vec<u8>, Vec<Vec<u8>>)>,
@@ -2077,6 +2081,7 @@ impl ColorStacks {
     pub(crate) fn new(settings: &PdfSettings) -> Self {
         Self {
             interword: false,
+            short: false,
             space_font: None,
             stacks: settings
                 .color_stacks()
@@ -2140,7 +2145,8 @@ impl Content<'_> {
         if (x - self.origin.0).abs() >= MIN_BP_VAL || (y - self.origin.1).abs() >= MIN_BP_VAL {
             let (dx, dx_sp) = divide_scaled(x - self.origin.0, ONE_HUNDRED_BP, 5);
             let (dy, dy_sp) = divide_scaled(y - self.origin.1, ONE_HUNDRED_BP, 5);
-            writeln!(self.out, "1 0 0 1 {} {} cm", Decimal(dx, 3), Decimal(dy, 3)).unwrap();
+            let short = self.text.short;
+            writeln!(self.out, "1 0 0 1 {} {} cm", Number(dx, 3, short), Number(dy, 3, short)).unwrap();
             self.origin.0 += dx_sp;
             self.origin.1 += dy_sp;
         }
@@ -2201,7 +2207,7 @@ fn page_content<'a>(
     out: &mut Vec<u8>,
     settings: &PdfSettings,
 ) -> Result<(), PdfError> {
-    let mut content = Content { out, text: Text::default(), origin: (0, 0) };
+    let mut content = Content { out, text: Text::new(stacks.short), origin: (0, 0) };
     if page_start {
         // pdf_out_colorstack_startpage, at the page's origin.
         for (text, mode) in stacks.page_start() {
@@ -2230,7 +2236,7 @@ fn page_content<'a>(
             &Mark::Rule { h, v, width, height, .. } => {
                 content.end_text();
                 let (x, y) = pdf_coordinates(paper, h, v);
-                write_rule(content.out, x - content.origin.0, y - content.origin.1, width, height);
+                write_rule(content.out, x - content.origin.0, y - content.origin.1, width, height, stacks.short);
             }
             Mark::Pdf { h, v, whatsit } => {
                 let (x, y) = pdf_coordinates(paper, *h, *v);
@@ -2334,8 +2340,13 @@ fn print_bp(sp: i64) -> Real {
 
 #[derive(Default)]
 struct Text {
+    /// The short form of strings and numbers (NTPF 1.8).
+    short: bool,
     font: Option<usize>,
+    /// Inside a TJ's array.
     open_string: bool,
+    /// The codes of the array's last string, not written yet.
+    codes: Vec<u8>,
     line_x: i64,
     line_y: i64,
     advance: i64,
@@ -2346,6 +2357,43 @@ struct Text {
     scale: i32,
     /// NTPF 1.7: a fake space was the last thing set.
     fake: bool,
+}
+
+/// A font program for its /FlateDecode stream, which it has at level 0 too:
+/// there, and in jobs without a level, as deflate.rs packs it.
+pub(crate) fn pack_font(program: &[u8], level: u8) -> Vec<u8> {
+    match level {
+        0 => deflate::zlib(program),
+        _ => miniz_oxide::deflate::compress_to_vec_zlib(program, level),
+    }
+}
+
+/// `codes` as a string: hexadecimal or, when `short` and not longer, in
+/// parentheses, with the escapes pdfTeX writes there: a backslash before
+/// parentheses and backslashes, octal for all but printable ASCII.
+fn write_string(out: &mut Vec<u8>, codes: &[u8], short: bool) {
+    let length = |&code: &u8| match code {
+        b'(' | b')' | b'\\' => 2,
+        b' '..=b'~' => 1,
+        _ => 4,
+    };
+    if short && codes.iter().map(length).sum::<usize>() <= 2 * codes.len() {
+        out.push(b'(');
+        for code in codes {
+            match length(code) {
+                1 => out.push(*code),
+                2 => out.extend_from_slice(&[b'\\', *code]),
+                _ => write!(out, "\\{code:03o}").unwrap(),
+            }
+        }
+        out.push(b')');
+    } else {
+        out.push(b'<');
+        for code in codes {
+            write!(out, "{code:02X}").unwrap();
+        }
+        out.push(b'>');
+    }
 }
 
 /// NTPF 1.7: whether a move by `distance` before a glyph of `font`, on the
@@ -2359,6 +2407,36 @@ fn is_interword(font: &Font, distance: i64) -> bool {
 }
 
 impl Text {
+    fn new(short: bool) -> Self {
+        Self { short, ..Self::default() }
+    }
+
+    fn number(&self, value: i64, digits: u32) -> Number {
+        Number(value, digits, self.short)
+    }
+
+    /// Adds a character to the TJ, after a move by `adjustment`.
+    fn show(&mut self, out: &mut Vec<u8>, code: u8, adjustment: i64, advance: i64) {
+        if !self.open_string {
+            out.push(b'[');
+            self.open_string = true;
+        }
+        if adjustment != 0 {
+            self.end_codes(out);
+            write!(out, "{}", -adjustment).unwrap();
+            self.advance += advance;
+        }
+        self.codes.push(code);
+    }
+
+    /// Writes the codes since the last move as a string.
+    fn end_codes(&mut self, out: &mut Vec<u8>) {
+        if !self.codes.is_empty() {
+            write_string(out, &self.codes, self.short);
+            self.codes.clear();
+        }
+    }
+
     fn glyph(
         &mut self,
         out: &mut Vec<u8>,
@@ -2372,6 +2450,7 @@ impl Text {
             out.extend_from_slice(b"BT\n");
         }
         let (size_text, effective_size) = font_size(glyph.font);
+        let size_text = self.number(size_text.0, size_text.1);
         if self.font != Some(index) {
             self.end_string(out);
             writeln!(out, "/F{} {size_text} Tf", index + 1).unwrap();
@@ -2391,28 +2470,14 @@ impl Text {
         if new_text || dy != 0 || adjustment.abs() >= 32_768 {
             self.end_string(out);
             let (dx, dx_sp) = divide_scaled(x - self.line_x, ONE_HUNDRED_BP, 5);
-            writeln!(out, "{} {} Td", Decimal(dx, 3), Decimal(dy, 3)).unwrap();
+            writeln!(out, "{} {} Td", self.number(dx, 3), self.number(dy, 3)).unwrap();
             self.line_x += dx_sp;
             self.line_y += dy_sp;
             self.advance = 0;
             adjustment = 0;
             advance = 0;
         }
-        if !self.open_string {
-            out.push(b'[');
-            if adjustment == 0 {
-                out.push(b'<');
-            }
-        }
-        if adjustment != 0 {
-            if self.open_string {
-                out.push(b'>');
-            }
-            write!(out, "{}<", -adjustment).unwrap();
-            self.advance += advance;
-        }
-        write!(out, "{:02X}", glyph.code).unwrap();
-        self.open_string = true;
+        self.show(out, glyph.code, adjustment, advance);
 
         // Every painted slot was validated against its font before this pass.
         let width = glyph
@@ -2443,6 +2508,7 @@ impl Text {
             self.font = Some(0);
         }
         let (size_text, effective_size) = font_size(glyph.font);
+        let size_text = self.number(size_text.0, size_text.1);
         let key = font_key(glyph.font);
         if self.current != Some(key) {
             self.end_string(out);
@@ -2482,21 +2548,7 @@ impl Text {
             adjustment = 0;
             advance = 0;
         }
-        if !self.open_string {
-            out.push(b'[');
-            if adjustment == 0 {
-                out.push(b'<');
-            }
-        }
-        if adjustment != 0 {
-            if self.open_string {
-                out.push(b'>');
-            }
-            write!(out, "{}<", -adjustment).unwrap();
-            self.advance += advance;
-        }
-        write!(out, "{:02X}", glyph.code).unwrap();
-        self.open_string = true;
+        self.show(out, glyph.code, adjustment, advance);
         let width = i64::from(glyph.font.glyph(glyph.code).expect("validated glyph metrics").width);
         self.advance += if self.scale == 0 {
             divide_scaled(width, effective_size, 4).1
@@ -2515,13 +2567,13 @@ impl Text {
             // An absolute text matrix while either scale is not 1.
             let (tx, tx_sp) = divide_scaled(x - origin.0, ONE_HUNDRED_BP, 5);
             let (ty, ty_sp) = divide_scaled(y - origin.1, ONE_HUNDRED_BP, 5);
-            writeln!(out, "{} 0 0 1 {} {} Tm", Decimal(i64::from(1000 + expand), 3), Decimal(tx, 3), Decimal(ty, 3)).unwrap();
+            writeln!(out, "{} 0 0 1 {} {} Tm", self.number(i64::from(1000 + expand), 3), self.number(tx, 3), self.number(ty, 3)).unwrap();
             self.line_x = origin.0 + tx_sp;
             self.line_y = origin.1 + ty_sp;
             self.scale = expand;
         } else {
             let (dx, dx_sp) = divide_scaled(x - self.line_x, ONE_HUNDRED_BP, 5);
-            writeln!(out, "{} {} Td", Decimal(dx, 3), Decimal(dy, 3)).unwrap();
+            writeln!(out, "{} {} Td", self.number(dx, 3), self.number(dy, 3)).unwrap();
             self.line_x += dx_sp;
             self.line_y += dy_sp;
         }
@@ -2538,7 +2590,7 @@ impl Text {
         let line = if (y - self.line_y).abs() >= MIN_BP_VAL { divide_scaled(y - self.line_y, ONE_HUNDRED_BP, 5) } else { (0, 0) };
         self.move_to(out, 0, origin, x, y, line);
         let size = self.tf.map_or(655_360, |(_, size)| size);
-        writeln!(out, "/F0 {} Tf\n( )Tj", Decimal(divide_scaled(size, ONE_HUNDRED_BP, 6).0, 4)).unwrap();
+        writeln!(out, "/F0 {} Tf\n( )Tj", self.number(divide_scaled(size, ONE_HUNDRED_BP, 6).0, 4)).unwrap();
         self.current = None;
         self.tf = None;
         self.fake = true;
@@ -2546,7 +2598,8 @@ impl Text {
 
     fn end_string(&mut self, out: &mut Vec<u8>) {
         if self.open_string {
-            out.extend_from_slice(b">]TJ\n");
+            self.end_codes(out);
+            out.extend_from_slice(b"]TJ\n");
             self.open_string = false;
         }
     }
@@ -2555,7 +2608,7 @@ impl Text {
         if self.font.is_some() {
             self.end_string(out);
             out.extend_from_slice(b"ET\n");
-            *self = Self::default();
+            *self = Self::new(self.short);
         }
     }
 }
@@ -2638,17 +2691,18 @@ fn pdf_coordinates(paper: Paper, h: i32, v: i32) -> (i64, i64) {
     )
 }
 
-fn write_rule(content: &mut Vec<u8>, x: i64, y: i64, width: i32, height: i32) {
+fn write_rule(content: &mut Vec<u8>, x: i64, y: i64, width: i32, height: i32, short: bool) {
+    let bp = |sp: i64| Number(bp(sp, 3).0, 3, short);
     // Match pdfTeX's special handling of thin rules as butt-cap strokes.
-    let w = bp(i64::from(width), 3);
-    let h = bp(i64::from(height), 3);
+    let w = bp(i64::from(width));
+    let h = bp(i64::from(height));
     if height <= ONE_BP {
         let y = y + (i64::from(height) + 1) / 2;
         writeln!(
             content,
             "q 1 0 0 1 {} {} cm []0 d 0 J {h} w 0 0 m {w} 0 l S Q",
-            bp(x, 3),
-            bp(y, 3)
+            bp(x),
+            bp(y)
         )
         .unwrap();
     } else if width <= ONE_BP {
@@ -2656,12 +2710,22 @@ fn write_rule(content: &mut Vec<u8>, x: i64, y: i64, width: i32, height: i32) {
         writeln!(
             content,
             "q 1 0 0 1 {} {} cm []0 d 0 J {w} w 0 0 m 0 {h} l S Q",
-            bp(x, 3),
-            bp(y, 3)
+            bp(x),
+            bp(y)
         )
         .unwrap();
     } else {
-        writeln!(content, "{} {} {w} {h} re f", bp(x, 3), bp(y, 3)).unwrap();
+        writeln!(content, "{} {} {w} {h} re f", bp(x), bp(y)).unwrap();
+    }
+}
+
+/// A number of a content stream: m/10^d, with trailing zeros dropped
+/// (`Real`) when `short`, else with all d decimals (`Decimal`).
+struct Number(i64, u32, bool);
+
+impl fmt::Display for Number {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.2 { Real(self.0, self.1).fmt(f) } else { Decimal(self.0, self.1).fmt(f) }
     }
 }
 
@@ -2789,6 +2853,11 @@ impl Pdf {
         }
     }
 
+    /// The level of the font programs (pack_font): the job's, or 0.
+    pub(crate) fn font_level(&self) -> u8 {
+        self.format.map_or(0, |format| format.level)
+    }
+
     /// `data` compressed at the job's level, if that makes the file shorter.
     fn pack(&self, data: &[u8]) -> Option<Arc<[u8]>> {
         let level = self.format?.level;
@@ -2796,8 +2865,7 @@ impl Pdf {
         if level == 0 || data.len() <= FLATE.len() + 8 {
             return None;
         }
-        // miniz_oxide's levels are zlib's. deflate.rs, for fonts, has no
-        // levels, and its output is a quarter longer for a page of text.
+        // miniz_oxide's levels are zlib's. deflate.rs has no levels, and its output is a quarter longer for a page of text.
         let pack = |data: &[u8]| {
             let packed = miniz_oxide::deflate::compress_to_vec_zlib(data, level);
             (packed.len() + FLATE.len() < data.len()).then_some(packed)

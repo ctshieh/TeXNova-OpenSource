@@ -487,7 +487,7 @@ impl EpdfFonts {
                         Some((u8::try_from(code).ok()?, *shown.get(name)?))
                     })
                     .collect();
-                program.subset(&shown, &codes, &mut tags)
+                program.subset(&shown, &codes, &mut tags, pdf.font_level())
             });
             let file = pdf.reserve();
             let (ps_name_bytes, charset) = match &subset {

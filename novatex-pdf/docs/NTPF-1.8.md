@@ -56,7 +56,18 @@ nothing sends a `last` of 0, no ID, no banner and an empty producer.
     again.
 
   What is over a limit is ERROR 6; a PNG is refused before it is unpacked.
-- Font programs, pictures whose data is copied from their file (JPEG, other
+- Page and form contents have the short forms at every level. (Revised
+  2026-12-28; no field changed. Before, they had the forms of 1.7.)
+  - The characters shown are a string in parentheses, or hexadecimal where
+    that is shorter. In parentheses a backslash stands before `(`, `)` and
+    `\`, and all but printable ASCII (32 to 126) is `\` and three octal digits.
+  - The backend's own numbers have no zeros at the end of their decimals:
+    `0`, `733.09`. Their values are those of 1.7. The job's own literals are
+    written as sent.
+- The Type 1 programs that the backend compresses (they have /FlateDecode at
+  every level) are compressed at the job's level; at level 0 they are
+  packed as before 1.8.
+- Pictures whose data is copied from their file (JPEG, other
   PNGs) and all else of an included PDF file are written as before at every
   level. So contents in one stream are copied with the filters they have.
 - A `\pdfobj` stream is the job's own data: it is written as sent, at every

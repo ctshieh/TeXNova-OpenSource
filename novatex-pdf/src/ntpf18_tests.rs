@@ -109,11 +109,57 @@ fn plain(pdf: &[u8]) -> Vec<u8> {
         out.extend_from_slice(before.strip_suffix(*filter.unwrap_or(&"")).unwrap().as_bytes());
         match filter {
             Some(_) => out.extend(inflate_zlib(data, false, 1 << 26).unwrap()),
+            // A font program: its filter is not last.
+            None if before.contains("/Filter /FlateDecode /Length1") => out.extend(inflate_zlib(data, false, 1 << 26).unwrap()),
             None => out.extend_from_slice(data),
         }
     }
     out.extend_from_slice(&pdf[from..find(from, b"\nxref\n").unwrap()]);
     out
+}
+
+/// The words of a content stream, with numbers as thousandths.
+fn values(data: &str) -> Vec<String> {
+    data.split_ascii_whitespace().map(|word| word.parse::<f64>().map_or_else(|_| word.to_owned(), |value| format!("{:.0}", value * 1000.0))).collect()
+}
+
+/// What stands between `BT` and `ET` in the first page of a job of `minor`
+/// with one line of `text`.
+fn line_of(minor: u16, text: &[u8]) -> String {
+    let font = plain_font(5 * PT);
+    let mut job = Job::new(minor);
+    settings(&mut job, minor, [0, 1, 5], Settings::default());
+    let boxes = (0..=255).map(|code| (code, 1, 1, 0, 0, vec![true])).collect::<Vec<_>>();
+    job.font(1, &font, &[0, 41]).blob(2, &bitmap_blob(&boxes));
+    send_bitmaps(&mut job, 1, 600, 2);
+    let mut marks = Marks::default();
+    marks.text(0, 10 * PT, 1, &font, text);
+    job.page(0, &marks, None).render(0, 0, 1);
+    let pdf = job.pdf();
+    let at = |needle: &[u8]| pdf.windows(needle.len()).position(|w| w == needle).unwrap();
+    String::from_utf8(pdf[at(b"\nBT\n") + 4..at(b"\nET\n") + 1].to_vec()).unwrap()
+}
+
+/// NTPF 1.8: strings in parentheses, escaped, or in hexadecimal where that
+/// is shorter; numbers without trailing zeros. Before, neither.
+#[test]
+fn strings_and_numbers_are_short() {
+    for (text, string) in [
+        (&b"AB z~"[..], "(AB z~)"),
+        (b"a(b)c\\d", "(a\\(b\\)c\\\\d)"),
+        // A byte beyond ASCII takes four characters.
+        (b"abc\xe9", "(abc\\351)"),
+        (b"a\xe9", "<61E9>"),
+        (b"ab\x0a", "(ab\\012)"),
+        (b"ABCDEF\x01", "(ABCDEF\\001)"),
+        (b"\x01\x7f\xff", "<017FFF>"),
+    ] {
+        let line = line_of(8, text);
+        assert!(line.contains(string), "{string}: {line}");
+        assert!(line.lines().nth(1).unwrap().split(' ').all(|word| !word.contains('.') || !word.ends_with('0')), "{line}");
+    }
+    let old = line_of(7, b"AB");
+    assert!(old.contains("<4142>") && old.contains(".000 "), "{old}");
 }
 
 /// The cross-reference table names the place of each object.
@@ -602,7 +648,13 @@ fn a_numbered_job_follows_the_fields() {
         job.pdf()
     };
     let (old, none, best) = (run(7, [0; 3]), run(8, [0, 1, 5]), run(8, [9, 1, 5]));
-    assert!(old == none);
+    // The same objects under the same numbers; 1.8's contents have the
+    // short form of numbers.
+    let (old, short) = (objects(&old), objects(&none));
+    assert!(old.keys().eq(short.keys()));
+    for (number, (_, data)) in &old {
+        assert_eq!(values(data), values(&short[number].1), "{number}");
+    }
     check_table(&best);
     assert!(plain(&best) == plain(&none));
     let all = objects(&best);
@@ -798,11 +850,11 @@ fn damaged_jobs_do_not_panic() {
     fuzz(&job, 600);
 }
 
-/// cmr10 through the map with \pdfgentounicode: programs as before at
-/// every level, /ToUnicode by the level.
+/// cmr10 through the map with \pdfgentounicode: the program and
+/// /ToUnicode by the level.
 #[test]
 #[ignore = "needs TeX Live"]
-fn tounicode_follows_the_level_and_fonts_do_not() {
+fn tounicode_and_fonts_follow_the_level() {
     let r10 = tfm("cmr10", None);
     let run = |minor, level| {
         let mut job = Job::new(minor);
@@ -821,8 +873,6 @@ fn tounicode_follows_the_level_and_fonts_do_not() {
         job.run().into_iter().map(Result::unwrap).collect::<Vec<_>>()
     };
     let (old, none, best) = (run(7, 0), run(8, 0), run(8, 9));
-    // Level 0 at 1.5 is what 1.7 wrote, but for Type 3 characters.
-    assert!(old == none);
     for (none, best) in none.iter().zip(&best) {
         assert_eq!(flate(none), 1);
         assert!(plain(none) == plain(best));
@@ -832,7 +882,11 @@ fn tounicode_follows_the_level_and_fonts_do_not() {
         let number = *objects(pdf).iter().find(|(_, (text, _))| text.contains("/Length1")).unwrap().0;
         stream_object(pdf, number)
     };
-    assert!(program(&none[0]) == program(&best[0]));
+    // At level 0 a program is as 1.7 wrote it; else smaller, and the same.
+    let (kept, small) = (program(&none[0]), program(&best[0]));
+    assert!(program(&old[0]) == kept);
+    assert!(small.1.len() < kept.1.len(), "{} of {}", small.1.len(), kept.1.len());
+    assert!(inflate_zlib(&small.1, false, 1 << 26).unwrap() == inflate_zlib(&kept.1, false, 1 << 26).unwrap());
 }
 
 /// Timing (not a check): RENDER of whole jobs of 4 and 320 pages and of

@@ -25,6 +25,8 @@ pub(crate) struct Subset {
     pub(crate) lengths: [usize; 3],
     /// The program, zlib-compressed for /FlateDecode.
     pub(crate) packed: Vec<u8>,
+    /// Its compress level, as pack_font takes it.
+    pub(crate) level: u8,
 }
 
 const EEXEC_KEY: u16 = 55665;
@@ -408,7 +410,7 @@ impl Program {
     /// The program with the glyphs `shown` (by name), renamed with its
     /// subset tag; `taken` holds the tags already given in this PDF.
     /// `codes` are the codes shown and their glyph names, ascending.
-    pub(crate) fn subset(&self, shown: &BTreeSet<&str>, codes: &[(u8, &str)], taken: &mut HashSet<String>) -> Subset {
+    pub(crate) fn subset(&self, shown: &BTreeSet<&str>, codes: &[(u8, &str)], taken: &mut HashSet<String>, level: u8) -> Subset {
         let mut wanted: HashSet<Vec<u8>> = shown.iter().map(|name| name.as_bytes().to_vec()).collect();
         wanted.insert(b".notdef".to_vec());
         let mut subrs = HashSet::new();
@@ -502,7 +504,7 @@ impl Program {
         let lengths = [clear.len(), private.len(), 0];
         let mut program = clear;
         program.extend_from_slice(&private);
-        Subset { name, charset, lengths, packed: super::deflate::zlib(&program) }
+        Subset { name, charset, lengths, packed: super::pack_font(&program, level), level }
     }
 }
 
