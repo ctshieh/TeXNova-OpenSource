@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Ported to Rust from parts of these files, and changed:
+//   dvipdfmx, cs_type2.c:
+//     Copyright (C) 2002-2020 by Jin-Hwan Cho and Shunsaku Hirata, the dvipdfmx project team.
+// Changed by TeXNova between 2026-12-17 and 2026-12-18.
 //! Type 2 charstrings as xdvipdfmx copies them (cs_type2.c): every
 //! callsubr/callgsubr is replaced by the subroutine's contents and every
 //! operand is re-encoded, so the subset needs no Subrs.

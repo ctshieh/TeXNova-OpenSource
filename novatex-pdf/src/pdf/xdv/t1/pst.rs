@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Ported to Rust from parts of these files, and changed:
+//   dvipdfmx, pst.c, pst_obj.c, dpxutil.h:
+//     Copyright (C) 2002-2020 by Jin-Hwan Cho and Shunsaku Hirata, the dvipdfmx project team.
+//     Copyright (C) 1998, 1999 by Mark A. Wicks <mwicks@kettering.edu>
+//   dvipdfmx, dpxutil.c:
+//     Copyright (C) 2002-2023 by Jin-Hwan Cho and Shunsaku Hirata, the dvipdfmx project team.
+//     Copyright (C) 1998, 1999 by Mark A. Wicks <mwicks@kettering.edu>
+// Changed by TeXNova between 2026-12-17 and 2026-12-24.
 //! The PostScript tokenizer of dvipdfmx (pst.c, pst_obj.c), as far as
 //! t1_load.c uses it.
 //!

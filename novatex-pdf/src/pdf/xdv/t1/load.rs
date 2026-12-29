@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Ported to Rust from parts of these files, and changed:
+//   dvipdfmx, t1_load.c:
+//     Copyright (C) 2002-2021 by Jin-Hwan Cho and Shunsaku Hirata, the dvipdfmx project team.
+//     Copyright (C) 1998, 1999 by Mark A. Wicks <mwicks@kettering.edu>
+// Changed by TeXNova between 2026-12-17 and 2026-12-18.
 //! t1_load.c: reads a PFB into the cff_font shape dvipdfmx converts from
 //! (Top/Private DICTs, String INDEX, charset, decrypted charstrings and
 //! Subrs, and the built-in encoding).

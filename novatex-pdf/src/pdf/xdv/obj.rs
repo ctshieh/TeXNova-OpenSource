@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Ported to Rust from parts of these files, and changed:
+//   dvipdfmx, pdfobj.c:
+//     Copyright (C) 2002-2025 by Jin-Hwan Cho and Shunsaku Hirata, the dvipdfmx project team.
+//     Copyright (C) 1998, 1999 by Mark A. Wicks <mwicks@kettering.edu>
+// Changed by TeXNova between 2026-12-17 and 2026-12-18.
 //! PDF objects and the file writer as xdvipdfmx writes them (pdfobj.c):
 //! PDF 1.7, non-stream objects in compressed object streams, a
 //! cross-reference stream, Flate at level 9.

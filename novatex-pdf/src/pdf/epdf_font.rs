@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Ported to Rust from parts of these files, and changed:
+//   pdfTeX, pdftoepdf.cc:
+//     Copyright 1996-2024 Han The Thanh, <thanh@pdftex.org>
+//   pdfTeX, mapfile.c:
+//     Copyright 1996-2023 Han The Thanh, <thanh@pdftex.org>
+//   pdfTeX, writefont.c:
+//     Copyright 1996-2021 Han The Thanh, <thanh@pdftex.org>
+//   pdfTeX, writet1.c:
+//     Copyright 1996-2023 Han The Thanh <thanh@pdftex.org>
+// Changed by TeXNova between 2026-12-16 and 2026-12-25.
 //! pdfTeX's replacement of the Type 1 fonts embedded in an included PDF
 //! page by the fonts its map file names (pdftoepdf.cc copyFont and
 //! copyFontDict, mapfile.c lookup_fontmap, writefont.c's descriptor).

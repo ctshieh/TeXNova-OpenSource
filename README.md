@@ -70,13 +70,6 @@ The full guide, with installation into a TeX tree, a CJKutf8 example, the cwTeX 
 preset and troubleshooting, is [`ttf2type1/README.md`](ttf2type1/README.md)
 (Traditional Chinese and English).
 
-## Getting the source on request
-
-If you cannot download a release, write to the TeXNova developer (address on
-the TeXNova website) and you will be sent the same archive, for at least three
-years after that version was last distributed, at no more than the cost of
-sending it.
-
 ---
 
 ## 繁體中文
@@ -98,7 +91,3 @@ sending it.
 
 - **novatex-pdf**：需要 Rust（stable）。在 `novatex-pdf/` 執行 `cargo build --locked --release`。依賴由 `Cargo.lock` 固定。要讓 TeXNova 改用你修改後的版本，替換 `TeXNova.app/Contents/MacOS/novatex-pdf`，再以 `codesign --force --deep --sign - TeXNova.app` 重新簽章。
 - **ttf2type1**：需要 Python 3.9 以上（只用標準函式庫），可轉任何 TrueType 字型：`python3 -I ttf2type1/ttf2type1.py OUTDIR --font 字型.ttf`。安裝、CJKutf8 範例、cwTeX Q 預設與疑難排解見 [`ttf2type1/README.md`](ttf2type1/README.md)。
-
-### 來信索取原始碼
-
-無法下載 release 時，可寫信給 TeXNova 開發者（地址見 TeXNova 網站）索取同一份封存檔。自該版本最後一次散布起至少三年內有效，費用不超過寄送成本。

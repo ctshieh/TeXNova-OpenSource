@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Ported to Rust from parts of these files, and changed:
+//   dvipdfmx, cidtype2.c:
+//     Copyright (C) 2002-2021 by Jin-Hwan Cho and Shunsaku Hirata, the dvipdfmx project team.
+//   dvipdfmx, tt_glyf.c, sfnt.h:
+//     Copyright (C) 2002-2020 by Jin-Hwan Cho and Shunsaku Hirata, the dvipdfmx project team.
+// Changed by TeXNova between 2026-12-17 and 2026-12-18.
 //! TrueType glyph subsets as CIDFontType2 with Identity ordering
 //! (cidtype2.c CIDFont_type2_dofont, tt_glyf.c tt_build_tables).
 

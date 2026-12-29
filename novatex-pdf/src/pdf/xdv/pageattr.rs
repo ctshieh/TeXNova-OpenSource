@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! NTPF 1.6: the entries a XeTeX page's `pageattr` adds to its page
 //! object. Checked and split here, so that nothing in them can leave the
 //! page's dictionary.

@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Ported to Rust from parts of these files, and changed:
+//   pdfTeX, pdftex.web:
+//     Copyright 1996-2026 Han The Thanh, <thanh@pdftex.org>
+// Changed by TeXNova between 2026-12-16 and 2026-12-24.
 //! Virtual fonts as pdfTeX reads and ships them (pdftex.web, "Virtual
 //! fonts": vf_read, vf_def_font, do_vf_packet).
 //!

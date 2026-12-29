@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! A small zlib (RFC 1950/1951) compressor for /FlateDecode font
 //! programs: greedy LZ77 over a 32 KB window with hash chains, coded with
 //! the fixed Huffman tables. Font programs are compressed once and cached,

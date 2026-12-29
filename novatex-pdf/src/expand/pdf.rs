@@ -1,4 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Ported to Rust from parts of these files, and changed:
+//   pdfTeX, pdftex.web:
+//     Copyright 1996-2026 Han The Thanh, <thanh@pdftex.org>
+//   pdfTeX, utils.c:
+//     Copyright 1996-2017 Han The Thanh, <thanh@pdftex.org>
+// Changed by TeXNova between 2026-12-16 and 2026-12-24.
 //! The document-level PDF state the writer reads, as the backend decodes
 //! it from an NTPF job: the object table, outlines, color stacks and the
 //! catalog texts (pdfTeX's obj_tab and its pdf_* document variables).

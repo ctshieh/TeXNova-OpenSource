@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Compressed streams kept from render to render (NTPF 1.8): a live preview
 //! writes the same pages again on every keystroke, and compressing them
 //! takes longer than all the rest of a long document's render.
