@@ -9,7 +9,7 @@
 //     Copyright 1996-2021 Han The Thanh, <thanh@pdftex.org>
 //   pdfTeX, tounicode.c:
 //     Copyright 2006-2023 Han The Thanh, <thanh@pdftex.org>
-// Changed by TeXNova between 2026-12-16 and 2026-12-25.
+// Changed by TeXNova between 2026-12-16 and 2026-12-31.
 //! Original Type 1 font programs and their AFM character names.
 
 use std::collections::HashMap;

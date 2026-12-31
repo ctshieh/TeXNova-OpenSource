@@ -11,7 +11,7 @@
 //     Copyright 1996-2019 Han The Thanh, <thanh@pdftex.org>
 //   pdfTeX, utils.c:
 //     Copyright 1996-2017 Han The Thanh, <thanh@pdftex.org>
-// Changed by TeXNova between 2026-12-16 and 2026-12-26.
+// Changed by TeXNova between 2026-12-16 and 2026-12-31.
 //! Native PDF export from the same positioned marks used by the resident core.
 
 pub(crate) mod epdf_font;
