@@ -3,7 +3,7 @@
 // Ported to Rust from parts of these files, and changed:
 //   dvipdfmx, tt_cmap.c, tt_gsub.c, cmap_write.c:
 //     Copyright (C) 2002-2020 by Jin-Hwan Cho and Shunsaku Hirata, the dvipdfmx project team.
-// Changed by TeXNova between 2026-12-17 and 2026-12-24.
+// Changed by TeXNova between 2026-12-17 and 2026-12-31.
 //! ToUnicode CMaps: xdvipdfmx's reverse lookup of an OpenType font's cmap,
 //! GSUB and glyph names (tt_cmap.c otf_create_ToUnicode_stream, tt_gsub.c
 //! otl_gsub_add_ToUnicode), and the CMap writer (cmap_write.c).
@@ -114,6 +114,12 @@ fn is_pua_or_presentation(uni: u32) -> bool {
         || uni == 0x00AD
 }
 
+/// The presentation forms for vertical text: Vertical Forms and CJK
+/// Compatibility Forms.
+fn is_vertical_form(uni: u32) -> bool {
+    (0xFE10..=0xFE19).contains(&uni) || (0xFE30..=0xFE4F).contains(&uni)
+}
+
 /// The cmap subtable otf_create_ToUnicode_stream uses: the first of
 /// (3,10), (0,3), (0,0), (3,1), (0,1) in format 4 or 12.
 fn find_cmap<'a>(font: &Sfnt<'a>) -> Option<(u16, &'a [u8])> {
@@ -137,13 +143,18 @@ fn find_cmap<'a>(font: &Sfnt<'a>) -> Option<(u16, &'a [u8])> {
     None
 }
 
-/// create_inverse_cmap4 and create_inverse_cmap12.
+/// create_inverse_cmap4 and create_inverse_cmap12. Unlike TL 2026's
+/// xdvipdfmx, a vertical form does not take a glyph from an ordinary
+/// character: Songti TC and Kaiti TC have one glyph for U+3002 and U+FE12, and
+/// copied text would have the latter. The forms stay in `base`, not in
+/// `extra`: a glyph only they reach is theirs before GSUB is asked, which
+/// would give it the character of the horizontal glyph.
 fn inverse_cmap(format: u16, sub: &[u8], num_glyphs: usize, base: &mut [i64], extra: &mut [i64]) -> Option<()> {
     let mut put = |gid: usize, ch: u32| {
         if gid < num_glyphs {
             if is_pua_or_presentation(ch) {
                 extra[gid] = i64::from(ch);
-            } else {
+            } else if !(is_vertical_form(ch) && is_valid(base[gid]) && !is_vertical_form(base[gid] as u32)) {
                 base[gid] = i64::from(ch);
             }
         }
@@ -518,11 +529,20 @@ mod tests {
 
     /// The same with this cmap.
     fn font_with(cmap: &[u16], post: &[u8]) -> Vec<u8> {
+        font_with_gsub(cmap, post, &[])
+    }
+
+    /// The same with this GSUB table too, unless it is empty.
+    fn font_with_gsub(cmap: &[u16], post: &[u8], gsub: &[u16]) -> Vec<u8> {
         let words = |words: &[u16]| -> Vec<u8> { words.iter().flat_map(|word| word.to_be_bytes()).collect() };
         let mut maxp = vec![0; 32];
         maxp[1] = 1;
         maxp[5] = 6;
-        let tables = [(b"cmap", words(cmap)), (b"head", vec![0; 54]), (b"hhea", vec![0; 36]), (b"maxp", maxp), (b"post", post.to_vec())];
+        let mut tables =
+            vec![(b"cmap", words(cmap)), (b"head", vec![0; 54]), (b"hhea", vec![0; 36]), (b"maxp", maxp), (b"post", post.to_vec())];
+        if !gsub.is_empty() {
+            tables.insert(0, (b"GSUB", words(gsub)));
+        }
         let mut out = words(&[0, 1, tables.len() as u16, 0, 0, 0]);
         out[..4].copy_from_slice(&[0, 1, 0, 0]);
         let mut at = 12 + 16 * tables.len();
@@ -607,5 +627,94 @@ mod tests {
         post[1] = 2;
         assert_eq!(text(&post[..40]), ["<0001> <0041>"]);
         assert_eq!(text(&post[..32]), ["<0001> <0041>"]);
+    }
+
+    /// The text of each glyph of a font with these (character, glyph) pairs,
+    /// in this order in its cmap, by a subtable of format 4 or 12.
+    fn texts(format: u16, pairs: &[(u16, u16)]) -> Vec<String> {
+        texts_with_gsub(format, pairs, &[])
+    }
+
+    fn texts_with_gsub(format: u16, pairs: &[(u16, u16)], gsub: &[u16]) -> Vec<String> {
+        let mut sub: Vec<u16>;
+        if format == 4 {
+            let ends = || pairs.iter().map(|&(ch, _)| ch).chain([0xFFFF]);
+            let count = pairs.len() as u16 + 1;
+            sub = vec![4, 16 + 8 * count, 0, 2 * count, 0, 0, 0];
+            sub.extend(ends());
+            sub.push(0);
+            sub.extend(ends());
+            sub.extend(pairs.iter().map(|&(ch, gid)| gid.wrapping_sub(ch)).chain([1]));
+            sub.extend((0..count).map(|_| 0));
+        } else {
+            sub = vec![12, 0, 0, 16 + 12 * pairs.len() as u16, 0, 0, 0, pairs.len() as u16];
+            sub.extend(pairs.iter().flat_map(|&(ch, gid)| [0, ch, 0, ch, 0, gid]));
+        }
+        let mut cmap = vec![0, 1, 0, 3, 0, 12];
+        cmap.extend(sub);
+        let mut post = vec![0; 32];
+        post[1] = 3;
+        let font = font_with_gsub(&cmap, &post, gsub);
+        let used = (1..6).fold(UsedGlyphs::new(), |mut used, gid| {
+            used.insert(gid);
+            used
+        });
+        let info = GlyphInfo { gid_to_cid: Vec::new(), cff_name: None };
+        let make = || native(&Sfnt::open(&font, 0).unwrap(), "F", &used, &info, None).unwrap();
+        let text = make();
+        assert_eq!(text, make());
+        let text = String::from_utf8(text).unwrap();
+        text.lines().filter(|line| line.starts_with("<000") && !line.ends_with("<FFFF>")).map(str::to_owned).collect()
+    }
+
+    /// Of the characters of one glyph an ordinary one is taken before a
+    /// vertical form, a radical or a compatibility ideograph, wherever they
+    /// stand in the cmap; a glyph that only such a one reaches keeps it.
+    #[test]
+    fn ordinary_characters_before_compatibility_ones() {
+        // Glyph 1 is the full stop's, 2 one a vertical form alone has, 3 to 5
+        // those of a bracket, a radical and a compatibility ideograph.
+        let mut pairs =
+            vec![(0x2F00, 4), (0x3002, 1), (0x300C, 3), (0x4E00, 4), (0x8C48, 5), (0xF900, 5), (0xFE11, 2), (0xFE12, 1), (0xFE41, 3)];
+        for _ in 0..2 {
+            for format in [4, 12] {
+                assert_eq!(
+                    texts(format, &pairs),
+                    ["<0001> <3002>", "<0002> <FE11>", "<0003> <300C>", "<0004> <4E00>", "<0005> <8C48>"],
+                    "{format}: {pairs:X?}"
+                );
+            }
+            pairs.reverse();
+        }
+    }
+
+    /// A bracket's glyph for vertical text keeps the vertical form that alone
+    /// reaches it, though the font's vert feature leads there from the bracket.
+    #[test]
+    fn a_vertical_glyph_keeps_its_form() {
+        let mut gsub = vec![1, 0, 10, 30, 44];
+        // The default script and language, the feature vert, its one lookup.
+        gsub.extend([1, 0x4446, 0x4C54, 8, 4, 0, 0, 0xFFFF, 1, 0]);
+        gsub.extend([1, 0x7665, 0x7274, 8, 0, 1, 0]);
+        // Of type 1: glyph 1 becomes glyph 2.
+        gsub.extend([1, 4, 1, 0, 1, 8, 1, 6, 1, 1, 1, 1]);
+        for format in [4, 12] {
+            assert_eq!(texts_with_gsub(format, &[(0x300C, 1), (0xFE41, 2)], &gsub), ["<0001> <300C>", "<0002> <FE41>"]);
+            // Without a character of its own, the bracket's.
+            assert_eq!(texts_with_gsub(format, &[(0x300C, 1)], &gsub), ["<0001> <300C>", "<0002> <300C>"]);
+        }
+    }
+
+    /// Everything else is as in xdvipdfmx: of several ordinary characters, or
+    /// of several vertical forms alone, the last in the cmap is taken.
+    #[test]
+    fn the_last_of_equal_characters() {
+        let mut pairs = vec![(0x2026, 1), (0x22EF, 1), (0xF900, 3), (0xFE11, 2), (0xFE12, 2)];
+        for wanted in [["<0001> <22EF>", "<0002> <FE12>", "<0003> <F900>"], ["<0001> <2026>", "<0002> <FE11>", "<0003> <F900>"]] {
+            for format in [4, 12] {
+                assert_eq!(texts(format, &pairs), wanted, "{format}: {pairs:X?}");
+            }
+            pairs.reverse();
+        }
     }
 }
